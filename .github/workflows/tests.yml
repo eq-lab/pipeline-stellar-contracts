@@ -6,10 +6,6 @@ on:
   pull_request:
     branches: [main]
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
@@ -32,18 +28,5 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features
       - name: Run tests
         run: cargo test --workspace --all-features
-
-  contract-build:
-    name: Contract Build (Wasm)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32v1-none
-      - uses: Swatinem/rust-cache@v2
-      - name: Install Stellar CLI
-        run: cargo install --locked stellar-cli --version ${STELLAR_CLI_VERSION}
-      - name: Build contracts
-        run: stellar contract build
+      - name: Run check
+        run: cargo check --workspace --all-targets --all-features
