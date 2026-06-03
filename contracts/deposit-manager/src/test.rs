@@ -150,7 +150,7 @@ fn getters_and_request_lookup() {
     let request = s.client.deposit_request(&request_id);
     assert_eq!(request.user, s.user);
     assert_eq!(request.amount, 400);
-    assert_eq!(request.claimed, false);
+    assert!(!request.claimed);
 }
 
 #[test]
