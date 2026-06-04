@@ -2,7 +2,8 @@
 
 use super::*;
 use ed25519_dalek::{Signer, SigningKey};
-use soroban_sdk::{testutils::Address as _, token, Address, BytesN, Env, Symbol};
+use request_queue::RequestQueueError;
+use soroban_sdk::{testutils::Address as _, Address, BytesN, Env, Symbol};
 
 struct Setup<'a> {
     env: Env,
@@ -68,11 +69,11 @@ fn request_deposit_transfers_to_custodian_and_records_request() {
 
     assert_eq!(request_id, 0);
     assert_eq!(
-        token::TokenClient::new(&s.env, &s.asset.address).balance(&s.custodian),
+        TokenClient::new(&s.env, &s.asset.address).balance(&s.custodian),
         400
     );
     assert_eq!(
-        token::TokenClient::new(&s.env, &s.asset.address).balance(&s.user),
+        TokenClient::new(&s.env, &s.asset.address).balance(&s.user),
         600
     );
 
@@ -122,7 +123,7 @@ fn claim_request_cannot_be_claimed_twice() {
 
     assert_eq!(
         s.client.try_claim_request(&request_id, &sig),
-        Err(Ok(DepositManagerError::AlreadyClaimed.into()))
+        Err(Ok(RequestQueueError::AlreadyClaimed.into()))
     );
 }
 
@@ -163,7 +164,7 @@ fn set_custodian_and_verifier_redirect_deposits_and_signers() {
     assert_eq!(s.client.custodian(), new_custodian);
 
     let request_id = s.client.request_deposit(&s.user, &400);
-    let asset = token::TokenClient::new(&s.env, &s.asset.address);
+    let asset = TokenClient::new(&s.env, &s.asset.address);
     assert_eq!(asset.balance(&new_custodian), 400);
     assert_eq!(asset.balance(&s.custodian), 0);
 
