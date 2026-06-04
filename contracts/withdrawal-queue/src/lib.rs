@@ -72,7 +72,7 @@ impl WithdrawalQueue {
         sender.require_auth();
 
         let share = Self::share(e);
-        TokenClient::new(e, &share).transfer(&sender, &e.current_contract_address(), &amount);
+        TokenClient::new(e, &share).transfer(&sender, e.current_contract_address(), &amount);
 
         request_queue::enqueue_request(
             e,
