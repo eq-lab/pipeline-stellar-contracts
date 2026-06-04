@@ -5,6 +5,4 @@ use soroban_sdk::contracterror;
 #[repr(u32)]
 pub enum DepositManagerError {
     NotInitialized = 1,
-    RequestNotFound = 2,
-    AlreadyClaimed = 3,
 }
