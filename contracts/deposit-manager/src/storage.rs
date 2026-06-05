@@ -7,12 +7,20 @@ pub enum DataKey {
     Asset,
     Share,
     Custodian,
+    AccessManager,
 }
 
 pub fn asset(e: &Env) -> Address {
     e.storage()
         .instance()
         .get(&DataKey::Asset)
+        .unwrap_or_else(|| panic_with_error!(e, DepositManagerError::NotInitialized))
+}
+
+pub fn access_manager(e: &Env) -> Address {
+    e.storage()
+        .instance()
+        .get(&DataKey::AccessManager)
         .unwrap_or_else(|| panic_with_error!(e, DepositManagerError::NotInitialized))
 }
 
