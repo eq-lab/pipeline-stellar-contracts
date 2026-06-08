@@ -1,0 +1,308 @@
+# Pipeline Stellar Contracts — deployment recipes
+#
+# Config lives in   deployments/config.json   (edit it, or override per-call with an
+# UPPERCASED env var, e.g. `USDC=C... just deploy-deposit-manager`).
+# Deployed addresses are saved to  deployments/<network>.json  via jq.
+#
+# Run from this directory:  cd deployments && just <recipe>
+#
+# `account` is a named Stellar key (analogous to forge's --account); it signs, pays
+# fees, AND is the asset issuer. Manage keys with `stellar keys generate <name> --fund`.
+#
+# End-to-end order:
+#   deploy-usdc-mock                                  (underlying asset)
+#   deploy-asset [-> init-asset -> whitelist <addr>]  (PLUSD share; whitelist optional)
+#   deploy-access-manager                             (hands PLUSD admin to the AM)
+#   deploy-deposit-manager / deploy-withdrawal-queue  (core contracts)
+#   grant-executor / approve-usdc                     (wiring so claims work)
+
+root := justfile_directory() / ".."
+wasm := root / "target/wasm32v1-none/release"
+
+# Default recipe: show available commands (in logical/source order)
+default:
+    @just --list --unsorted
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Build
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Build all contract wasms into target/wasm32v1-none/release/.
+[group('build')]
+build:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd "{{ root }}"
+    stellar contract build
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Mock USDC — the managers' underlying `asset`
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Deploy USDC SAC to use as the underlying `asset`.
+# Issued by `account`; SAC id saved under `usdc` in <network>.json so the manager recipes
+# pick it up automatically (unless config.usdc points at a real USDC).
+[group('mock usdc')]
+deploy-usdc-mock:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source "{{ justfile_directory() }}/lib.sh"
+    account=$(cfg account); network=$(cfg network); code=$(cfg usdc_mock_code USDC)
+    issuer=$(stellar keys address "$account")
+    echo "Deploying mock $code SAC  issuer=$issuer  network=$network  (no auth flags -> no whitelist)"
+    stellar contract asset deploy --asset "$code:$issuer" --source-account "$account" --network "$network"
+    sac=$(stellar contract id asset --asset "$code:$issuer" --network "$network")
+    save_addr "$network" usdc "$sac"
+
+# Mint mock USDC to any address (no whitelist gating). amount is raw (7 decimals).
+# Note: a classic G-account recipient must hold a trustline first; contract (C...) recipients don't.
+[group('mock usdc')]
+mint-usdc to amount:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source "{{ justfile_directory() }}/lib.sh"
+    account=$(cfg account); network=$(cfg network); code=$(cfg usdc_mock_code USDC)
+    issuer=$(stellar keys address "$account")
+    sac=$(stellar contract id asset --asset "$code:$issuer" --network "$network")
+    echo "Minting {{ amount }} mock $code to {{ to }} on $sac"
+    stellar contract invoke --id "$sac" --source-account "$account" --network "$network" \
+        -- mint --to {{ to }} --amount {{ amount }}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# PLUSD — the share asset (SAC): deploy, optional whitelist, mint/burn
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Deploy the PLUSD Stellar Asset Contract (SAC), issued by `account`.
+[group('plusd')]
+deploy-asset:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source "{{ justfile_directory() }}/lib.sh"
+    account=$(cfg account); network=$(cfg network); code=$(cfg asset_code)
+    issuer=$(stellar keys address "$account")
+    echo "Deploying $code (Pipeline USD)  issuer=$issuer  network=$network"
+    stellar contract asset deploy --asset "$code:$issuer" --source-account "$account" --network "$network"
+    sac=$(stellar contract id asset --asset "$code:$issuer" --network "$network")
+    save_addr "$network" plusd "$sac"
+
+# Enable access control: AUTH_REQUIRED + AUTH_REVOCABLE on the issuer.
+# This is what makes PLUSD a whitelist asset. Run before any tokens exist.
+[group('plusd')]
+init-asset:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source "{{ justfile_directory() }}/lib.sh"
+    account=$(cfg account); network=$(cfg network)
+    echo "Enabling AUTH_REQUIRED + AUTH_REVOCABLE on issuer $account"
+    stellar tx new set-options --set-required --set-revocable --source-account "$account" --network "$network"
+
+# Whitelist (authorize) an address to hold/receive PLUSD.
+# PLUSD admin now lives in the access-manager, so this routes through
+# AM.execute(set_authorized) instead of calling the SAC directly. The SIGNER (`account`,
+# acting as `caller`) must hold the `executor` role on the AM — grant it once with
+# `just grant-executor <signer-address>`. Requires init-asset (AUTH_REQUIRED) on PLUSD.
+[group('plusd')]
+whitelist address:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source "{{ justfile_directory() }}/lib.sh"
+    account=$(cfg account); network=$(cfg network); code=$(cfg asset_code)
+    issuer=$(stellar keys address "$account")
+    caller=$(cfg admin); [ -z "$caller" ] && caller=$issuer
+    plusd=$(addr "$network" plusd); [ -z "$plusd" ] && plusd=$(stellar contract id asset --asset "$code:$issuer" --network "$network")
+    am=$(addr "$network" access_manager); [ -z "$am" ] && am=$(cfg access_manager)
+    zero="0000000000000000000000000000000000000000000000000000000000000000"
+    salt=$(openssl rand -hex 32)
+    op="{\"target\":\"$plusd\",\"function\":\"set_authorized\",\"args\":[{\"address\":\"{{ address }}\"},{\"bool\":true}],\"predecessor\":\"$zero\",\"salt\":\"$salt\"}"
+    echo "Whitelisting {{ address }} on PLUSD ($plusd) via access-manager ($am)  caller=$caller"
+    stellar contract invoke --id "$am" --source-account "$account" --network "$network" \
+        -- execute --operation "$op" --caller "$caller"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Core contracts — access-manager, deposit-manager, withdrawal-queue
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Deploy access-manager and hand it PLUSD admin rights.
+#   delay -> timelock min_delay (config `delay`, default 0). admin -> config `admin` or issuer.
+# Saves its id under `access_manager` in <network>.json.
+[group('core contracts')]
+deploy-access-manager: build
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source "{{ justfile_directory() }}/lib.sh"
+    account=$(cfg account); network=$(cfg network); code=$(cfg asset_code)
+    delay=$(cfg delay 0)
+    issuer=$(stellar keys address "$account")
+    admin=$(cfg admin); [ -z "$admin" ] && admin=$issuer
+    echo "Deploying access-manager  admin=$admin  min_delay=$delay"
+    am=$(stellar contract deploy \
+        --wasm "{{ wasm }}/access_manager.wasm" --alias access-manager \
+        --source-account "$account" --network "$network" \
+        -- --admin "$admin" --min_delay "$delay" | tail -n1)
+    echo "access-manager deployed: $am"
+    save_addr "$network" access_manager "$am"
+    sac=$(stellar contract id asset --asset "$code:$issuer" --network "$network")
+    echo "Transferring PLUSD admin ($sac) -> access-manager ($am)"
+    stellar contract invoke --id "$sac" --source-account "$account" --network "$network" \
+        -- set_admin --new_admin "$am"
+
+# Deploy deposit-manager. asset=USDC (config `usdc`), share=PLUSD (derived),
+# access_manager=saved address or config alias, custodian/admin default to issuer.
+[group('core contracts')]
+deploy-deposit-manager: build
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source "{{ justfile_directory() }}/lib.sh"
+    account=$(cfg account); network=$(cfg network); code=$(cfg asset_code)
+    usdc=$(cfg usdc); [ -z "$usdc" ] && usdc=$(addr "$network" usdc)
+    [ -n "$usdc" ] || { echo "ERROR: no USDC asset. Run deploy-usdc-mock, or set \"usdc\" in config.json (or USDC=C... env)"; exit 1; }
+    issuer=$(stellar keys address "$account")
+    admin=$(cfg admin); [ -z "$admin" ] && admin=$issuer
+    custodian=$(cfg custodian); [ -z "$custodian" ] && custodian=$issuer
+    verifier=$(cfg verifier)
+    share=$(stellar contract id asset --asset "$code:$issuer" --network "$network")
+    am=$(addr "$network" access_manager); [ -z "$am" ] && am=$(cfg access_manager)
+    echo "deposit-manager: admin=$admin asset(USDC)=$usdc share(PLUSD)=$share custodian=$custodian am=$am"
+    id=$(stellar contract deploy \
+        --wasm "{{ wasm }}/deposit_manager.wasm" --alias deposit-manager \
+        --source-account "$account" --network "$network" \
+        -- --admin "$admin" --asset "$usdc" --share "$share" \
+           --custodian "$custodian" --access_manager "$am" --verifier "$verifier" | tail -n1)
+    echo "deposit-manager deployed: $id"
+    save_addr "$network" deposit_manager "$id"
+
+# Deploy withdrawal-queue. Same wiring as deposit-manager but no access_manager param.
+[group('core contracts')]
+deploy-withdrawal-queue: build
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source "{{ justfile_directory() }}/lib.sh"
+    account=$(cfg account); network=$(cfg network); code=$(cfg asset_code)
+    usdc=$(cfg usdc); [ -z "$usdc" ] && usdc=$(addr "$network" usdc)
+    [ -n "$usdc" ] || { echo "ERROR: no USDC asset. Run deploy-usdc-mock, or set \"usdc\" in config.json (or USDC=C... env)"; exit 1; }
+    issuer=$(stellar keys address "$account")
+    admin=$(cfg admin); [ -z "$admin" ] && admin=$issuer
+    custodian=$(cfg custodian); [ -z "$custodian" ] && custodian=$issuer
+    verifier=$(cfg verifier)
+    share=$(stellar contract id asset --asset "$code:$issuer" --network "$network")
+    echo "withdrawal-queue: admin=$admin asset(USDC)=$usdc share(PLUSD)=$share custodian=$custodian"
+    id=$(stellar contract deploy \
+        --wasm "{{ wasm }}/withdrawal_queue.wasm" --alias withdrawal-queue \
+        --source-account "$account" --network "$network" \
+        -- --admin "$admin" --asset "$usdc" --share "$share" \
+           --custodian "$custodian" --verifier "$verifier" | tail -n1)
+    echo "withdrawal-queue deployed: $id"
+    save_addr "$network" withdrawal_queue "$id"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Wiring — runtime permissions that make deposit/withdrawal claims work
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Grant a contract the `executor` role on the access-manager so it can call execute()
+# (required for deposit-manager.claim_request to mint PLUSD shares). Defaults to the saved
+# deposit-manager; pass an id to grant another contract. Signed by the AM admin.
+[group('wiring')]
+grant-executor contract="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source "{{ justfile_directory() }}/lib.sh"
+    account=$(cfg account); network=$(cfg network)
+    issuer=$(stellar keys address "$account")
+    admin=$(cfg admin); [ -z "$admin" ] && admin=$issuer
+    am=$(addr "$network" access_manager); [ -z "$am" ] && am=$(cfg access_manager)
+    target="{{ contract }}"; [ -z "$target" ] && target=$(addr "$network" deposit_manager)
+    [ -n "$target" ] || { echo "ERROR: no target contract. Deploy deposit-manager first, or run 'just grant-executor <contract-id>'"; exit 1; }
+    echo "Granting 'executor' on access-manager ($am) to $target  (caller=$admin)"
+    stellar contract invoke --id "$am" --source-account "$account" --network "$network" \
+        -- grant_role --account "$target" --role executor --caller "$admin"
+
+# Custodian approves the withdrawal-queue to spend `amount` of USDC (raw), enabling
+# withdrawal-queue.claim_request's transfer_from(custodian -> user). The signer (`account`)
+# must own the custodian address. Expiration = latest ledger + allowance_ttl.
+[group('wiring')]
+approve-usdc amount:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source "{{ justfile_directory() }}/lib.sh"
+    account=$(cfg account); network=$(cfg network)
+    issuer=$(stellar keys address "$account")
+    custodian=$(cfg custodian); [ -z "$custodian" ] && custodian=$issuer
+    usdc=$(cfg usdc); [ -z "$usdc" ] && usdc=$(addr "$network" usdc)
+    [ -n "$usdc" ] || { echo "ERROR: no USDC asset. Run deploy-usdc-mock or set \"usdc\" in config.json"; exit 1; }
+    wq=$(addr "$network" withdrawal_queue)
+    [ -n "$wq" ] || { echo "ERROR: withdrawal-queue not deployed. Run deploy-withdrawal-queue first"; exit 1; }
+    exp=$(( $(latest_ledger "$network") + $(cfg allowance_ttl 518400) ))
+    echo "Custodian $custodian approves withdrawal-queue $wq to spend {{ amount }} USDC ($usdc) until ledger $exp"
+    stellar contract invoke --id "$usdc" --source-account "$account" --network "$network" \
+        -- approve --from "$custodian" --spender "$wq" --amount {{ amount }} --expiration_ledger "$exp"
+
+# ── manager admin/tech methods ──────────────────────────────────────────────
+# `contract` is a manager alias (deposit-manager / withdrawal-queue) or a C-address.
+# `caller` defaults to config admin/issuer and must hold that manager's admin role;
+# the signer (`account`) must own the caller address. Called directly (not via the AM).
+
+# Set the off-chain verifier ed25519 public key (BytesN<32>, 32-byte hex) on a manager.
+[group('wiring')]
+set-verifier contract verifier:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source "{{ justfile_directory() }}/lib.sh"
+    account=$(cfg account); network=$(cfg network)
+    caller=$(cfg admin); [ -z "$caller" ] && caller=$(stellar keys address "$account")
+    echo "set_verifier on {{ contract }}  caller=$caller"
+    stellar contract invoke --id "{{ contract }}" --source-account "$account" --network "$network" \
+        -- set_verifier --caller "$caller" --new_verifier {{ verifier }}
+
+# Set the custodian on a manager.
+[group('wiring')]
+set-custodian contract custodian:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source "{{ justfile_directory() }}/lib.sh"
+    account=$(cfg account); network=$(cfg network)
+    caller=$(cfg admin); [ -z "$caller" ] && caller=$(stellar keys address "$account")
+    echo "set_custodian on {{ contract }} -> {{ custodian }}  caller=$caller"
+    stellar contract invoke --id "{{ contract }}" --source-account "$account" --network "$network" \
+        -- set_custodian --caller "$caller" --new_custodian {{ custodian }}
+
+# Pause a manager (blocks request/claim until unpaused).
+[group('wiring')]
+pause contract:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source "{{ justfile_directory() }}/lib.sh"
+    account=$(cfg account); network=$(cfg network)
+    caller=$(cfg admin); [ -z "$caller" ] && caller=$(stellar keys address "$account")
+    echo "pause {{ contract }}  caller=$caller"
+    stellar contract invoke --id "{{ contract }}" --source-account "$account" --network "$network" \
+        -- pause --caller "$caller"
+
+# Unpause a manager.
+[group('wiring')]
+unpause contract:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source "{{ justfile_directory() }}/lib.sh"
+    account=$(cfg account); network=$(cfg network)
+    caller=$(cfg admin); [ -z "$caller" ] && caller=$(stellar keys address "$account")
+    echo "unpause {{ contract }}  caller=$caller"
+    stellar contract invoke --id "{{ contract }}" --source-account "$account" --network "$network" \
+        -- unpause --caller "$caller"
+
+# Upgrade a manager to a new wasm hash (BytesN<32>, 64-hex). Get the hash from
+# `stellar contract upload --wasm <file> ...` (e.g. the attested CI build).
+[group('wiring')]
+upgrade contract wasm_hash:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source "{{ justfile_directory() }}/lib.sh"
+    account=$(cfg account); network=$(cfg network)
+    caller=$(cfg admin); [ -z "$caller" ] && caller=$(stellar keys address "$account")
+    echo "upgrade {{ contract }} -> wasm {{ wasm_hash }}  caller=$caller"
+    stellar contract invoke --id "{{ contract }}" --source-account "$account" --network "$network" \
+        -- upgrade --new_wasm_hash {{ wasm_hash }} --caller "$caller"
