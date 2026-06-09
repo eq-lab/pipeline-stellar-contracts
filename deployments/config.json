@@ -10,5 +10,8 @@
   "verifier": "bb2a02ec8b95efad04d8c6c49b6039c9591460cf7a0e5a5eef6f89290de7a26f",
   "access_manager": "access-manager",
   "rpc_url": "",
-  "allowance_ttl": "518400"
+  "allowance_ttl": "518400",
+  "staked_name": "Staked Pipeline USD",
+  "staked_symbol": "sPLUSD",
+  "decimals_offset": "0"
 }
