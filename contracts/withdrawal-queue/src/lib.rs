@@ -1,6 +1,6 @@
 #![no_std]
 use soroban_sdk::{
-    contract, contractimpl,
+    contract, contractimpl, panic_with_error,
     token::{StellarAssetClient, TokenClient},
     Address, BytesN, Env, Symbol, Vec,
 };
@@ -14,8 +14,11 @@ use stellar_macros::{only_role, when_not_paused};
 use request_queue::{self, Request, RequestQueue};
 
 use crate::{
-    event::{CustodianSet, VerifierSet},
-    storage::{asset, custodian, set_custodian, share, DataKey},
+    event::{CustodianSet, VerifierSet, WithdrawalRequested},
+    storage::{
+        asset, custodian, increase_total_claimed, increase_total_queued, set_custodian,
+        set_request_queued, share, total_claimed, total_queued, withdrawal_request_queued, DataKey,
+    },
 };
 
 pub use crate::error::WithdrawalQueueError;
@@ -63,33 +66,65 @@ impl WithdrawalQueue {
         custodian(e)
     }
 
+    pub fn total_queued(e: &Env) -> i128 {
+        total_queued(e)
+    }
+
+    pub fn total_claimed(e: &Env) -> i128 {
+        total_claimed(e)
+    }
+
+    pub fn withdrawal_request_queued(e: &Env, request_id: u128) -> i128 {
+        withdrawal_request_queued(e, request_id)
+    }
+
     pub fn withdrawal_request(e: &Env, request_id: u128) -> Request {
         request_queue::get_request(e, request_id)
     }
 
     #[when_not_paused]
-    pub fn request_withdrawal(e: &Env, sender: Address, amount: i128) -> u128 {
+    pub fn request_withdrawal(e: &Env, sender: Address, amount: i128) -> (u128, i128) {
         sender.require_auth();
 
-        let share = Self::share(e);
-        TokenClient::new(e, &share).transfer(&sender, e.current_contract_address(), &amount);
-
-        request_queue::enqueue_request(
+        let request_id = request_queue::enqueue_request(
             e,
             Request {
-                user: sender,
+                user: sender.clone(),
                 amount,
                 timestamp: e.ledger().timestamp(),
                 claimed: false,
             },
-        )
+        );
+
+        let queued = increase_total_queued(e, amount);
+        set_request_queued(e, request_id, queued);
+
+        let share = Self::share(e);
+        TokenClient::new(e, &share).transfer(&sender, e.current_contract_address(), &amount);
+
+        WithdrawalRequested {
+            request_id,
+            withdrawer: sender,
+            amount,
+            queued,
+        }
+        .publish(e);
+
+        (request_id, queued)
     }
 
     #[when_not_paused]
     pub fn claim_request(e: &Env, request_id: u128, verifier_signature: BytesN<64>) -> i128 {
         let request = request_queue::claim_request(e, request_id, verifier_signature);
+        let asset = TokenClient::new(e, &Self::asset(e));
 
-        TokenClient::new(e, &Self::asset(e)).transfer_from(
+        let claimable_amount = total_claimed(e) + asset.balance(&custodian(e));
+        if withdrawal_request_queued(e, request_id) > claimable_amount {
+            panic_with_error!(e, WithdrawalQueueError::TooEarly)
+        }
+        increase_total_claimed(e, request.amount);
+
+        asset.transfer_from(
             &e.current_contract_address(),
             &Self::custodian(e),
             &request.user,

@@ -14,7 +14,7 @@ use stellar_macros::{only_role, when_not_paused};
 use request_queue::{self, Request, RequestQueue};
 
 use crate::{
-    event::{CustodianSet, VerifierSet},
+    event::{CustodianSet, DepositRequested, VerifierSet},
     storage::{access_manager, asset, custodian, set_custodian, share, DataKey},
 };
 
@@ -106,15 +106,24 @@ impl DepositManager {
         let custodian = Self::custodian(e);
         TokenClient::new(e, &asset).transfer(&sender, &custodian, &amount);
 
-        request_queue::enqueue_request(
+        let request_id = request_queue::enqueue_request(
             e,
             Request {
-                user: sender,
+                user: sender.clone(),
                 amount,
                 timestamp: e.ledger().timestamp(),
                 claimed: false,
             },
-        )
+        );
+
+        DepositRequested {
+            request_id,
+            user: sender,
+            amount,
+        }
+        .publish(e);
+
+        request_id
     }
 
     #[when_not_paused]

@@ -7,6 +7,9 @@ pub enum DataKey {
     Asset,
     Share,
     Custodian,
+    TotalQueued,
+    TotalClaimed,
+    Queued(u128),
 }
 
 pub fn asset(e: &Env) -> Address {
@@ -23,11 +26,56 @@ pub fn share(e: &Env) -> Address {
         .unwrap_or_else(|| panic_with_error!(e, WithdrawalQueueError::NotInitialized))
 }
 
+pub fn total_queued(e: &Env) -> i128 {
+    e.storage()
+        .instance()
+        .get(&DataKey::TotalQueued)
+        .unwrap_or(0)
+}
+
+pub fn total_claimed(e: &Env) -> i128 {
+    e.storage()
+        .instance()
+        .get(&DataKey::TotalClaimed)
+        .unwrap_or(0)
+}
+
+pub fn withdrawal_request_queued(e: &Env, request_id: u128) -> i128 {
+    e.storage()
+        .persistent()
+        .get(&DataKey::Queued(request_id))
+        .unwrap_or(0)
+}
+
 pub fn custodian(e: &Env) -> Address {
     e.storage()
         .instance()
         .get(&DataKey::Custodian)
         .unwrap_or_else(|| panic_with_error!(e, WithdrawalQueueError::NotInitialized))
+}
+
+pub fn increase_total_queued(e: &Env, delta: i128) -> i128 {
+    let new_total_queued = total_queued(e) + delta;
+    e.storage()
+        .instance()
+        .set(&DataKey::TotalQueued, &new_total_queued);
+
+    new_total_queued
+}
+
+pub fn increase_total_claimed(e: &Env, delta: i128) -> i128 {
+    let new_total_claimed = total_claimed(e) + delta;
+    e.storage()
+        .instance()
+        .set(&DataKey::TotalClaimed, &new_total_claimed);
+
+    new_total_claimed
+}
+
+pub fn set_request_queued(e: &Env, request_id: u128, queued: i128) {
+    e.storage()
+        .persistent()
+        .set(&DataKey::Queued(request_id), &queued);
 }
 
 pub fn set_custodian(e: &Env, new_custodian: &Address) {
