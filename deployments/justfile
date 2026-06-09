@@ -198,6 +198,29 @@ deploy-withdrawal-queue: build
     echo "withdrawal-queue deployed: $id"
     save_addr "$network" withdrawal_queue "$id"
 
+# Deploy Staked Pipeline USD
+# name/symbol/decimals_offset from config;
+# admin defaults to issuer. Saves its id under `staked_pl_usd` in <network>.json.
+[group('core contracts')]
+deploy-staked-pl-usd: build
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source "{{ justfile_directory() }}/lib.sh"
+    account=$(cfg account); network=$(cfg network); code=$(cfg asset_code)
+    issuer=$(stellar keys address "$account")
+    admin=$(cfg admin); [ -z "$admin" ] && admin=$issuer
+    name=$(cfg staked_name "Staked Pipeline USD")
+    symbol=$(cfg staked_symbol SPLUSD)
+    offset=$(cfg decimals_offset 0)
+    asset=$(addr "$network" plusd); [ -z "$asset" ] && asset=$(stellar contract id asset --asset "$code:$issuer" --network "$network")
+    echo "staked-pl-usd: admin=$admin name='$name' symbol=$symbol asset(PLUSD)=$asset decimals_offset=$offset"
+    id=$(stellar contract deploy \
+        --wasm "{{ wasm }}/staked_pipeline_usd.wasm" --alias staked-pipeline-usd \
+        --source-account "$account" --network "$network" \
+        -- --admin "$admin" --name "$name" --symbol "$symbol" --asset "$asset" --decimals_offset "$offset" | tail -n1)
+    echo "staked-pl-usd deployed: $id"
+    save_addr "$network" staked_pl_usd "$id"
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Wiring — runtime permissions that make deposit/withdrawal claims work
