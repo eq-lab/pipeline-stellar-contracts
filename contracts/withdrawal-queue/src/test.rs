@@ -74,7 +74,8 @@ fn request_withdrawal_transfers_shares_and_records_request() {
     let s = setup();
     s.share.mint(&s.user, &1_000);
 
-    let request_id = s.client.request_withdrawal(&s.user, &400);
+    let mut requested_amount = 400;
+    let (mut request_id, mut queued) = s.client.request_withdrawal(&s.user, &requested_amount);
 
     assert_eq!(request_id, 0);
     assert_eq!(
@@ -85,23 +86,104 @@ fn request_withdrawal_transfers_shares_and_records_request() {
         TokenClient::new(&s.env, &s.share.address).balance(&s.user),
         600
     );
+    assert_eq!(s.client.total_queued(), queued);
+    assert_eq!(s.client.total_claimed(), 0);
+    assert_eq!(s.client.withdrawal_request_queued(&request_id), queued);
 
-    assert_eq!(s.client.request_withdrawal(&s.user, &100), 1);
+    let mut request = s.client.withdrawal_request(&request_id);
+    assert_eq!(request.user, s.user);
+    assert_eq!(request.amount, requested_amount);
+    assert!(!request.claimed);
+
+    requested_amount = 100;
+    (request_id, queued) = s.client.request_withdrawal(&s.user, &requested_amount);
+    assert_eq!(s.client.total_queued(), queued);
+    assert_eq!(s.client.total_claimed(), 0);
+    assert_eq!(
+        s.client.withdrawal_request_queued(&(request_id - 1)),
+        queued - requested_amount
+    );
+    assert_eq!(s.client.withdrawal_request_queued(&request_id), queued);
+
+    request = s.client.withdrawal_request(&request_id);
+    assert_eq!(request.user, s.user);
+    assert_eq!(request.amount, requested_amount);
+    assert!(!request.claimed);
 }
 
 #[test]
 fn claim_request_with_valid_signature_transfers_asset() {
     let s = setup();
     s.share.mint(&s.user, &1_000);
-    let request_id = s.client.request_withdrawal(&s.user, &400);
 
-    let digest = s.client.digest(&request_id, &s.user, &400);
+    let requested_amount = 400;
+    let (request_id, _) = s.client.request_withdrawal(&s.user, &requested_amount);
+
+    let digest = s.client.digest(&request_id, &s.user, &requested_amount);
     let signature = s.signing_key.sign(&digest.to_array());
     let sig = BytesN::from_array(&s.env, &signature.to_bytes());
 
-    s.client.claim_request(&request_id, &sig);
+    let claimed_amount = s.client.claim_request(&request_id, &sig);
+    assert_eq!(claimed_amount, requested_amount);
+    assert_eq!(s.client.total_queued(), requested_amount);
+    assert_eq!(s.client.total_claimed(), requested_amount);
+    assert_eq!(
+        s.client.withdrawal_request_queued(&request_id),
+        requested_amount
+    );
 
-    assert_eq!(s.asset.balance(&s.user), 400);
+    assert_eq!(s.asset.balance(&s.user), requested_amount);
+    assert!(s.client.withdrawal_request(&request_id).claimed);
+}
+
+#[test]
+fn claim_request_enforces_fifo_funding_gate() {
+    let s = setup();
+    s.share.mint(&s.user, &1_000);
+
+    let asset = TokenClient::new(&s.env, &s.asset.address);
+    let sink = Address::generate(&s.env);
+    asset.transfer(&s.custodian, &sink, &asset.balance(&s.custodian));
+    assert_eq!(asset.balance(&s.custodian), 0);
+
+    let (request_id_0, queued_0) = s.client.request_withdrawal(&s.user, &300);
+    let (request_id_1, queued_1) = s.client.request_withdrawal(&s.user, &200);
+    assert_eq!(queued_0, 300);
+    assert_eq!(queued_1, 500);
+
+    let sig_0 = {
+        let digest = s.client.digest(&request_id_0, &s.user, &300);
+        BytesN::from_array(&s.env, &s.signing_key.sign(&digest.to_array()).to_bytes())
+    };
+    let sig_1 = {
+        let digest = s.client.digest(&request_id_1, &s.user, &200);
+        BytesN::from_array(&s.env, &s.signing_key.sign(&digest.to_array()).to_bytes())
+    };
+
+    assert_eq!(
+        s.client.try_claim_request(&request_id_0, &sig_0),
+        Err(Ok(WithdrawalQueueError::TooEarly.into()))
+    );
+
+    s.asset.mint(&s.custodian, &300);
+    assert_eq!(
+        s.client.try_claim_request(&request_id_1, &sig_1),
+        Err(Ok(WithdrawalQueueError::TooEarly.into()))
+    );
+
+    assert_eq!(s.client.claim_request(&request_id_0, &sig_0), 300);
+    assert_eq!(s.client.total_claimed(), 300);
+    assert_eq!(s.asset.balance(&s.user), 300);
+
+    assert_eq!(
+        s.client.try_claim_request(&request_id_1, &sig_1),
+        Err(Ok(WithdrawalQueueError::TooEarly.into()))
+    );
+
+    s.asset.mint(&s.custodian, &200);
+    assert_eq!(s.client.claim_request(&request_id_1, &sig_1), 200);
+    assert_eq!(s.client.total_claimed(), 500);
+    assert_eq!(s.asset.balance(&s.user), 500);
 }
 
 #[test]
@@ -109,7 +191,7 @@ fn claim_request_with_valid_signature_transfers_asset() {
 fn claim_request_rejects_bad_signature() {
     let s = setup();
     s.share.mint(&s.user, &1_000);
-    let request_id = s.client.request_withdrawal(&s.user, &400);
+    let (request_id, _) = s.client.request_withdrawal(&s.user, &400);
 
     let digest = s.client.digest(&request_id, &s.user, &999);
     let signature = s.signing_key.sign(&digest.to_array());
@@ -122,7 +204,7 @@ fn claim_request_rejects_bad_signature() {
 fn claim_request_cannot_be_claimed_twice() {
     let s = setup();
     s.share.mint(&s.user, &1_000);
-    let request_id = s.client.request_withdrawal(&s.user, &400);
+    let (request_id, _) = s.client.request_withdrawal(&s.user, &400);
 
     let digest = s.client.digest(&request_id, &s.user, &400);
     let signature = s.signing_key.sign(&digest.to_array());
@@ -140,7 +222,7 @@ fn claim_request_cannot_be_claimed_twice() {
 fn verify_request_returns_digest_for_valid_signature() {
     let s = setup();
     s.share.mint(&s.user, &1_000);
-    let request_id = s.client.request_withdrawal(&s.user, &400);
+    let (request_id, _) = s.client.request_withdrawal(&s.user, &400);
 
     let digest = s.client.digest(&request_id, &s.user, &400);
     let signature = s.signing_key.sign(&digest.to_array());
@@ -153,7 +235,7 @@ fn verify_request_returns_digest_for_valid_signature() {
 fn getters_and_request_lookup() {
     let s = setup();
     s.share.mint(&s.user, &1_000);
-    let request_id = s.client.request_withdrawal(&s.user, &400);
+    let (request_id, _) = s.client.request_withdrawal(&s.user, &400);
 
     assert_eq!(s.client.custodian(), s.custodian);
 
@@ -230,6 +312,6 @@ fn unpause_restores_withdrawals() {
     s.client.unpause(&s.admin);
     assert!(!s.client.paused());
 
-    let request_id = s.client.request_withdrawal(&s.user, &400);
+    let (request_id, _) = s.client.request_withdrawal(&s.user, &400);
     assert_eq!(request_id, 0);
 }
