@@ -6,13 +6,7 @@ version = 4
 name = "access-manager"
 version = "0.0.0"
 dependencies = [
- "ed25519-dalek",
- "request-queue",
  "soroban-sdk",
- "stellar-access",
- "stellar-contract-utils",
- "stellar-governance",
- "stellar-macros",
  "stellar-tokens",
 ]
 
@@ -462,7 +456,6 @@ dependencies = [
  "soroban-sdk",
  "stellar-access",
  "stellar-contract-utils",
- "stellar-governance",
  "stellar-macros",
 ]
 

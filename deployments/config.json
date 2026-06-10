@@ -2,7 +2,6 @@
   "account": "playground",
   "network": "testnet",
   "asset_code": "PLUSD",
-  "delay": "0",
   "admin": "",
   "usdc": "",
   "usdc_mock_code": "USDC",

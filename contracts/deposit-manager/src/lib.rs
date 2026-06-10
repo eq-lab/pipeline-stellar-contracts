@@ -8,7 +8,6 @@ use stellar_contract_utils::{
     pausable::{self as pausable, Pausable},
     upgradeable::{self as upgradeable, Upgradeable},
 };
-use stellar_governance::timelock::Operation;
 use stellar_macros::{only_role, when_not_paused};
 
 use request_queue::{self, Request, RequestQueue};
@@ -26,29 +25,25 @@ fn admin_role(e: &Env) -> Symbol {
     Symbol::new(e, "DepositManagerAdmin")
 }
 
-fn salt_from_id(e: &Env, id: u128) -> BytesN<32> {
-    let mut bytes = [0u8; 32];
-    bytes[16..].copy_from_slice(&id.to_be_bytes());
-    BytesN::from_array(e, &bytes)
-}
-
-fn access_manager_mint_invocation(e: &Env, function: &str, args: Vec<Val>, salt_seed: u128) {
+/// Relays a privileged call on the `share` token through the access-manager.
+///
+/// The access-manager is the owner/admin of the `share` token; this contract
+/// holds a role on the manager that authorizes `function` on `share`, so the
+/// manager checks that role and then invokes the call on our behalf.
+fn access_manager_invoke(e: &Env, function: &str, args: Vec<Val>) {
     let manager = access_manager(e);
     let caller = e.current_contract_address();
 
-    let op = Operation {
-        target: share(e),
-        function: Symbol::new(e, function),
-        args,
-        predecessor: BytesN::from_array(e, &[0u8; 32]),
-        salt: salt_from_id(e, salt_seed),
-    };
+    // AccessManager::execute(target, function, args, caller)
+    let call_args = vec![
+        e,
+        share(e).into_val(e),
+        Symbol::new(e, function).into_val(e),
+        args.into_val(e),
+        caller.into_val(e),
+    ];
 
-    e.invoke_contract::<Val>(
-        &manager,
-        &Symbol::new(e, "execute"),
-        vec![e, op.into_val(e), caller.into_val(e)],
-    );
+    e.invoke_contract::<Val>(&manager, &Symbol::new(e, "execute"), call_args);
 }
 
 #[contract]
@@ -130,11 +125,10 @@ impl DepositManager {
     pub fn claim_request(e: &Env, request_id: u128, verifier_signature: BytesN<64>) -> i128 {
         let request = request_queue::claim_request(e, request_id, verifier_signature);
 
-        access_manager_mint_invocation(
+        access_manager_invoke(
             e,
             "mint",
             vec![e, request.user.into_val(e), request.amount.into_val(e)],
-            request_id,
         );
 
         request.amount

@@ -114,12 +114,10 @@ whitelist address:
     caller=$(cfg admin); [ -z "$caller" ] && caller=$issuer
     plusd=$(addr "$network" plusd); [ -z "$plusd" ] && plusd=$(stellar contract id asset --asset "$code:$issuer" --network "$network")
     am=$(addr "$network" access_manager); [ -z "$am" ] && am=$(cfg access_manager)
-    zero="0000000000000000000000000000000000000000000000000000000000000000"
-    salt=$(openssl rand -hex 32)
-    op="{\"target\":\"$plusd\",\"function\":\"set_authorized\",\"args\":[{\"address\":\"{{ address }}\"},{\"bool\":true}],\"predecessor\":\"$zero\",\"salt\":\"$salt\"}"
+    args="[{\"address\":\"{{ address }}\"},{\"bool\":true}]"
     echo "Whitelisting {{ address }} on PLUSD ($plusd) via access-manager ($am)  caller=$caller"
     stellar contract invoke --id "$am" --source-account "$account" --network "$network" \
-        -- execute --operation "$op" --caller "$caller"
+        -- execute --target "$plusd" --function set_authorized --args "$args" --caller "$caller"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -127,7 +125,9 @@ whitelist address:
 # ─────────────────────────────────────────────────────────────────────────────
 
 # Deploy access-manager and hand it PLUSD admin rights.
-#   delay -> timelock min_delay (config `delay`, default 0). admin -> config `admin` or issuer.
+#   admin -> config `admin` or issuer, granted the AM's ADMIN_ROLE.
+# Also maps PLUSD's privileged functions (mint, set_authorized) to the `executor`
+# role so they can be relayed through AM.execute by `executor` role holders.
 # Saves its id under `access_manager` in <network>.json.
 [group('core contracts')]
 deploy-access-manager: build
@@ -135,20 +135,23 @@ deploy-access-manager: build
     set -euo pipefail
     source "{{ justfile_directory() }}/lib.sh"
     account=$(cfg account); network=$(cfg network); code=$(cfg asset_code)
-    delay=$(cfg delay 0)
     issuer=$(stellar keys address "$account")
     admin=$(cfg admin); [ -z "$admin" ] && admin=$issuer
-    echo "Deploying access-manager  admin=$admin  min_delay=$delay"
+    echo "Deploying access-manager  admin=$admin"
     am=$(stellar contract deploy \
         --wasm "{{ wasm }}/access_manager.wasm" --alias access-manager \
         --source-account "$account" --network "$network" \
-        -- --admin "$admin" --min_delay "$delay" | tail -n1)
+        -- --admin "$admin" | tail -n1)
     echo "access-manager deployed: $am"
     save_addr "$network" access_manager "$am"
     sac=$(stellar contract id asset --asset "$code:$issuer" --network "$network")
     echo "Transferring PLUSD admin ($sac) -> access-manager ($am)"
     stellar contract invoke --id "$sac" --source-account "$account" --network "$network" \
         -- set_admin --new_admin "$am"
+    echo "Mapping PLUSD mint + set_authorized to the 'executor' role  (caller=$admin)"
+    stellar contract invoke --id "$am" --source-account "$account" --network "$network" \
+        -- set_target_function_role --target "$sac" \
+           --functions '["mint","set_authorized"]' --role executor --caller "$admin"
 
 # Deploy deposit-manager. asset=USDC (config `usdc`), share=PLUSD (derived),
 # access_manager=saved address or config alias, custodian/admin default to issuer.
@@ -242,7 +245,7 @@ grant-executor contract="":
     [ -n "$target" ] || { echo "ERROR: no target contract. Deploy deposit-manager first, or run 'just grant-executor <contract-id>'"; exit 1; }
     echo "Granting 'executor' on access-manager ($am) to $target  (caller=$admin)"
     stellar contract invoke --id "$am" --source-account "$account" --network "$network" \
-        -- grant_role --account "$target" --role executor --caller "$admin"
+        -- grant_role --role executor --account "$target" --execution_delay 0 --caller "$admin"
 
 # Custodian approves the withdrawal-queue to spend `amount` of USDC (raw), enabling
 # withdrawal-queue.claim_request's transfer_from(custodian -> user). The signer (`account`)

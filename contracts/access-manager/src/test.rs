@@ -4,32 +4,28 @@ extern crate std;
 use soroban_sdk::{
     contract, contractimpl, symbol_short,
     testutils::{Address as _, Ledger as _},
-    vec, Address, BytesN, Env, IntoVal, MuxedAddress, String, Symbol, Vec,
+    vec, Address, Env, IntoVal, MuxedAddress, String, Symbol, Val, Vec,
 };
-use stellar_access::access_control::{self as ac, AccessControl};
-use stellar_governance::timelock::{Operation, OperationState};
-use stellar_macros::only_role;
-use stellar_tokens::fungible::{burnable::FungibleBurnable, Base, FungibleToken};
+use stellar_tokens::fungible::{Base, FungibleToken};
 
 use super::*;
 
+// A minimal token whose privileged `mint` trusts its owner (the access
+// manager). This is the "manager is the owner" model: the target performs no
+// role logic of its own, it just requires its owner's authorization.
 #[contract]
 pub struct MockAsset;
 
 #[contractimpl]
 impl MockAsset {
-    pub fn __constructor(e: &Env, admin: Address) {
-        Base::set_metadata(
-            e,
-            18,
-            String::from_str(e, "Mock"),
-            String::from_str(e, "MOCK"),
-        );
-        ac::set_admin(e, &admin);
+    pub fn __constructor(e: &Env, owner: Address) {
+        Base::set_metadata(e, 18, String::from_str(e, "Mock"), String::from_str(e, "MOCK"));
+        e.storage().instance().set(&symbol_short!("OWNER"), &owner);
     }
 
-    #[only_role(caller, "minter")]
-    pub fn mint(e: &Env, to: Address, amount: i128, caller: Address) {
+    pub fn mint(e: &Env, to: Address, amount: i128) {
+        let owner: Address = e.storage().instance().get(&symbol_short!("OWNER")).unwrap();
+        owner.require_auth();
         Base::mint(e, &to, amount);
     }
 }
@@ -39,20 +35,11 @@ impl FungibleToken for MockAsset {
     type ContractType = Base;
 }
 
-#[contractimpl(contracttrait)]
-impl FungibleBurnable for MockAsset {}
-
-#[contractimpl(contracttrait)]
-impl AccessControl for MockAsset {}
-
-const MIN_DELAY: u32 = 100;
-
 struct Setup<'a> {
     e: Env,
-    proposer: Address,
-    executor: Address,
+    admin: Address,
+    am: AccessManagerClient<'a>,
     asset: MockAssetClient<'a>,
-    access_manager: AccessManagerClient<'a>,
 }
 
 fn setup<'a>() -> Setup<'a> {
@@ -60,164 +47,275 @@ fn setup<'a>() -> Setup<'a> {
     e.mock_all_auths();
 
     let admin = Address::generate(&e);
-    let proposer = Address::generate(&e);
-    let executor = Address::generate(&e);
+    let am_addr = e.register(AccessManager, (admin.clone(),));
+    let am = AccessManagerClient::new(&e, &am_addr);
 
-    let access_manager_addr = e.register(AccessManager, (admin.clone(), MIN_DELAY));
-    let access_manager = AccessManagerClient::new(&e, &access_manager_addr);
-    access_manager.grant_role(&proposer, &symbol_short!("proposer"), &admin);
-    access_manager.grant_role(&executor, &symbol_short!("executor"), &admin);
-
-    let asset_addr = e.register(MockAsset, (access_manager_addr.clone(),));
+    let asset_addr = e.register(MockAsset, (am_addr.clone(),));
     let asset = MockAssetClient::new(&e, &asset_addr);
 
-    Setup {
-        e,
-        proposer,
-        executor,
-        asset,
-        access_manager,
-    }
+    Setup { e, admin, am, asset }
 }
 
-fn grant_minter_op(e: &Env, asset: &Address, account: &Address, caller: &Address) -> Operation {
-    Operation {
-        target: asset.clone(),
-        function: Symbol::new(e, "grant_role"),
-        args: vec![
-            e,
-            account.into_val(e),
-            symbol_short!("minter").into_val(e),
-            caller.into_val(e),
-        ],
-        predecessor: BytesN::<32>::from_array(e, &[0u8; 32]),
-        salt: BytesN::<32>::from_array(e, &[1u8; 32]),
-    }
+fn minter(_e: &Env) -> Symbol {
+    symbol_short!("minter")
 }
 
-#[test]
-fn schedule_then_execute_after_delay_grants_role() {
-    let s = setup();
-    let new_minter = Address::generate(&s.e);
+fn mint_fn(e: &Env) -> Symbol {
+    Symbol::new(e, "mint")
+}
 
-    let op = grant_minter_op(
-        &s.e,
+fn mint_args(e: &Env, to: &Address, amount: i128) -> Vec<Val> {
+    vec![e, to.into_val(e), amount.into_val(e)]
+}
+
+// Maps `mint` on the asset to the `minter` role.
+fn configure_minter_function(s: &Setup) {
+    s.am.set_target_function_role(
         &s.asset.address,
-        &new_minter,
-        &s.access_manager.address,
+        &vec![&s.e, mint_fn(&s.e)],
+        &minter(&s.e),
+        &s.admin,
     );
-
-    let op_id = s.access_manager.schedule(&op, &MIN_DELAY, &s.proposer);
-    assert_eq!(
-        s.access_manager.operation_state(&op_id),
-        OperationState::Waiting
-    );
-
-    assert!(s.access_manager.try_execute(&op, &s.executor).is_err());
-
-    s.e.ledger()
-        .with_mut(|l| l.sequence_number += MIN_DELAY + 1);
-    assert_eq!(
-        s.access_manager.operation_state(&op_id),
-        OperationState::Ready
-    );
-
-    s.access_manager.execute(&op, &s.executor);
-    assert_eq!(
-        s.access_manager.operation_state(&op_id),
-        OperationState::Done
-    );
-
-    assert!(s
-        .asset
-        .has_role(&new_minter, &symbol_short!("minter"))
-        .is_some());
-
-    s.asset.mint(&Address::generate(&s.e), &500, &new_minter);
-    assert_eq!(s.asset.total_supply(), 500);
 }
 
 #[test]
-fn cancel_removes_pending_operation() {
+fn constructor_grants_admin_role() {
     let s = setup();
-    let new_minter = Address::generate(&s.e);
-    let canceller = Address::generate(&s.e);
-    s.access_manager.grant_role(
-        &canceller,
-        &symbol_short!("canceller"),
-        &s.access_manager.get_admin().unwrap(),
-    );
-
-    let op = grant_minter_op(
-        &s.e,
-        &s.asset.address,
-        &new_minter,
-        &s.access_manager.address,
-    );
-    let op_id = s.access_manager.schedule(&op, &MIN_DELAY, &s.proposer);
-
-    s.access_manager.cancel(&op_id, &canceller);
-    assert_eq!(
-        s.access_manager.operation_state(&op_id),
-        OperationState::Unset
-    );
-
-    s.e.ledger()
-        .with_mut(|l| l.sequence_number += MIN_DELAY + 1);
-    assert!(s.access_manager.try_execute(&op, &s.executor).is_err());
+    let status = s.am.has_role(&s.am.admin_role(), &s.admin);
+    assert!(status.is_member);
+    assert_eq!(status.execution_delay, 0);
 }
 
 #[test]
-fn non_proposer_cannot_schedule() {
+fn member_with_role_can_execute() {
     let s = setup();
-    let intruder = Address::generate(&s.e);
-    let op = grant_minter_op(&s.e, &s.asset.address, &intruder, &s.access_manager.address);
+    configure_minter_function(&s);
 
+    let operator = Address::generate(&s.e);
+    s.am.grant_role(&minter(&s.e), &operator, &0, &s.admin);
+
+    let user = Address::generate(&s.e);
+    s.am.execute(&s.asset.address, &mint_fn(&s.e), &mint_args(&s.e, &user,500), &operator);
+
+    assert_eq!(s.asset.balance(&user), 500);
+}
+
+#[test]
+fn non_member_cannot_execute() {
+    let s = setup();
+    configure_minter_function(&s);
+
+    let stranger = Address::generate(&s.e);
+    let user = Address::generate(&s.e);
     assert!(s
-        .access_manager
-        .try_schedule(&op, &MIN_DELAY, &intruder)
+        .am
+        .try_execute(&s.asset.address, &mint_fn(&s.e), &mint_args(&s.e, &user,1), &stranger)
         .is_err());
 }
 
 #[test]
-fn zero_delay_executes_without_prior_schedule() {
-    let e = Env::default();
-    e.mock_all_auths();
-    // Move past the timelock's reserved ledger sentinels
-    // so a zero-delay operation lands in the `Ready` state when scheduled.
-    e.ledger().with_mut(|l| l.sequence_number = 10);
+fn admin_can_execute_unconfigured_function() {
+    // With no target-function role set, the default required role is ADMIN_ROLE,
+    // so the admin can relay the call but a stranger cannot.
+    let s = setup();
+    let user = Address::generate(&s.e);
 
-    let admin = Address::generate(&e);
-    let executor = Address::generate(&e);
+    s.am.execute(&s.asset.address, &mint_fn(&s.e), &mint_args(&s.e, &user,7), &s.admin);
+    assert_eq!(s.asset.balance(&user), 7);
 
-    let access_manager_addr = e.register(AccessManager, (admin.clone(), 0u32));
-    let access_manager = AccessManagerClient::new(&e, &access_manager_addr);
-    access_manager.grant_role(&executor, &symbol_short!("executor"), &admin);
-
-    let asset_addr = e.register(MockAsset, (access_manager_addr.clone(),));
-    let asset = MockAssetClient::new(&e, &asset_addr);
-
-    let new_minter = Address::generate(&e);
-    let op = grant_minter_op(&e, &asset.address, &new_minter, &access_manager_addr);
-
-    access_manager.execute(&op, &executor);
-    assert!(asset
-        .has_role(&new_minter, &symbol_short!("minter"))
-        .is_some());
-
-    assert!(access_manager.try_execute(&op, &executor).is_err());
+    let stranger = Address::generate(&s.e);
+    assert!(s
+        .am
+        .try_execute(&s.asset.address, &mint_fn(&s.e), &mint_args(&s.e, &user,1), &stranger)
+        .is_err());
 }
 
 #[test]
-fn execute_without_schedule_fails_when_delay_is_nonzero() {
+fn public_role_lets_anyone_execute() {
     let s = setup();
-    let new_minter = Address::generate(&s.e);
-    let op = grant_minter_op(
-        &s.e,
+    s.am.set_target_function_role(
         &s.asset.address,
-        &new_minter,
-        &s.access_manager.address,
+        &vec![&s.e, mint_fn(&s.e)],
+        &s.am.public_role(),
+        &s.admin,
     );
 
-    assert!(s.access_manager.try_execute(&op, &s.executor).is_err());
+    let stranger = Address::generate(&s.e);
+    let user = Address::generate(&s.e);
+    s.am.execute(&s.asset.address, &mint_fn(&s.e), &mint_args(&s.e, &user,9), &stranger);
+    assert_eq!(s.asset.balance(&user), 9);
+}
+
+#[test]
+fn closed_target_blocks_execution() {
+    let s = setup();
+    configure_minter_function(&s);
+    let operator = Address::generate(&s.e);
+    s.am.grant_role(&minter(&s.e), &operator, &0, &s.admin);
+
+    s.am.set_target_closed(&s.asset.address, &true, &s.admin);
+
+    let user = Address::generate(&s.e);
+    assert!(s
+        .am
+        .try_execute(&s.asset.address, &mint_fn(&s.e), &mint_args(&s.e, &user,1), &operator)
+        .is_err());
+
+    let cc = s.am.can_call(&operator, &s.asset.address, &mint_fn(&s.e));
+    assert!(!cc.immediate);
+
+    // Reopening restores access.
+    s.am.set_target_closed(&s.asset.address, &false, &s.admin);
+    s.am.execute(&s.asset.address, &mint_fn(&s.e), &mint_args(&s.e, &user,3), &operator);
+    assert_eq!(s.asset.balance(&user), 3);
+}
+
+#[test]
+fn grant_delay_defers_membership() {
+    let s = setup();
+    configure_minter_function(&s);
+    s.am.set_grant_delay(&minter(&s.e), &100, &s.admin);
+
+    let operator = Address::generate(&s.e);
+    s.am.grant_role(&minter(&s.e), &operator, &0, &s.admin);
+
+    // Not effective yet.
+    assert!(!s.am.has_role(&minter(&s.e), &operator).is_member);
+    let user = Address::generate(&s.e);
+    assert!(s
+        .am
+        .try_execute(&s.asset.address, &mint_fn(&s.e), &mint_args(&s.e, &user,1), &operator)
+        .is_err());
+
+    // Becomes effective once the grant delay elapses.
+    s.e.ledger().with_mut(|l| l.timestamp += 100);
+    assert!(s.am.has_role(&minter(&s.e), &operator).is_member);
+    s.am.execute(&s.asset.address, &mint_fn(&s.e), &mint_args(&s.e, &user,5), &operator);
+    assert_eq!(s.asset.balance(&user), 5);
+}
+
+#[test]
+fn execution_delay_requires_scheduling_and_is_rejected() {
+    let s = setup();
+    configure_minter_function(&s);
+
+    let operator = Address::generate(&s.e);
+    s.am.grant_role(&minter(&s.e), &operator, &50, &s.admin);
+
+    let status = s.am.has_role(&minter(&s.e), &operator);
+    assert!(status.is_member);
+    assert_eq!(status.execution_delay, 50);
+
+    let cc = s.am.can_call(&operator, &s.asset.address, &mint_fn(&s.e));
+    assert!(!cc.immediate);
+    assert_eq!(cc.delay, 50);
+
+    let user = Address::generate(&s.e);
+    assert!(s
+        .am
+        .try_execute(&s.asset.address, &mint_fn(&s.e), &mint_args(&s.e, &user,1), &operator)
+        .is_err());
+}
+
+#[test]
+fn revoke_removes_access() {
+    let s = setup();
+    configure_minter_function(&s);
+    let operator = Address::generate(&s.e);
+    s.am.grant_role(&minter(&s.e), &operator, &0, &s.admin);
+    s.am.revoke_role(&minter(&s.e), &operator, &s.admin);
+
+    assert!(!s.am.has_role(&minter(&s.e), &operator).is_member);
+    let user = Address::generate(&s.e);
+    assert!(s
+        .am
+        .try_execute(&s.asset.address, &mint_fn(&s.e), &mint_args(&s.e, &user,1), &operator)
+        .is_err());
+}
+
+#[test]
+fn renounce_drops_own_role_but_not_others() {
+    let s = setup();
+    let operator = Address::generate(&s.e);
+    s.am.grant_role(&minter(&s.e), &operator, &0, &s.admin);
+
+    // Cannot renounce on behalf of someone else.
+    assert!(s.am.try_renounce_role(&minter(&s.e), &operator, &s.admin).is_err());
+
+    s.am.renounce_role(&minter(&s.e), &operator, &operator);
+    assert!(!s.am.has_role(&minter(&s.e), &operator).is_member);
+}
+
+#[test]
+fn custom_role_admin_can_grant_and_global_admin_cannot() {
+    let s = setup();
+    configure_minter_function(&s);
+
+    let role_mgr = symbol_short!("rolemgr");
+    s.am.set_role_admin(&minter(&s.e), &role_mgr, &s.admin);
+    assert_eq!(s.am.get_role_admin(&minter(&s.e)), role_mgr);
+
+    // Global admin is no longer the admin of `minter`.
+    let operator = Address::generate(&s.e);
+    assert!(s.am.try_grant_role(&minter(&s.e), &operator, &0, &s.admin).is_err());
+
+    // A member of the custom admin role can.
+    let gov = Address::generate(&s.e);
+    s.am.grant_role(&role_mgr, &gov, &0, &s.admin);
+    s.am.grant_role(&minter(&s.e), &operator, &0, &gov);
+
+    let user = Address::generate(&s.e);
+    s.am.execute(&s.asset.address, &mint_fn(&s.e), &mint_args(&s.e, &user,4), &operator);
+    assert_eq!(s.asset.balance(&user), 4);
+}
+
+#[test]
+fn public_role_cannot_be_granted() {
+    let s = setup();
+    let account = Address::generate(&s.e);
+    assert!(s.am.try_grant_role(&s.am.public_role(), &account, &0, &s.admin).is_err());
+}
+
+#[test]
+fn non_admin_cannot_configure_targets_or_roles() {
+    let s = setup();
+    let stranger = Address::generate(&s.e);
+
+    assert!(s
+        .am
+        .try_set_target_function_role(
+            &s.asset.address,
+            &vec![&s.e, mint_fn(&s.e)],
+            &minter(&s.e),
+            &stranger,
+        )
+        .is_err());
+    assert!(s.am.try_set_role_admin(&minter(&s.e), &minter(&s.e), &stranger).is_err());
+    assert!(s.am.try_set_grant_delay(&minter(&s.e), &10, &stranger).is_err());
+    assert!(s.am.try_set_target_closed(&s.asset.address, &true, &stranger).is_err());
+}
+
+#[test]
+fn getters_and_labels() {
+    let s = setup();
+
+    // Defaults.
+    assert_eq!(s.am.get_role_admin(&minter(&s.e)), s.am.admin_role());
+    assert_eq!(s.am.get_role_guardian(&minter(&s.e)), s.am.admin_role());
+    assert_eq!(s.am.get_role_grant_delay(&minter(&s.e)), 0);
+    assert!(s.am.get_role_label(&minter(&s.e)).is_none());
+    assert!(!s.am.is_target_closed(&s.asset.address));
+    assert_eq!(s.am.get_target_admin_delay(&s.asset.address), 0);
+
+    // Setters reflected by getters.
+    let guardian = symbol_short!("guard");
+    s.am.set_role_guardian(&minter(&s.e), &guardian, &s.admin);
+    assert_eq!(s.am.get_role_guardian(&minter(&s.e)), guardian);
+
+    s.am.set_target_admin_delay(&s.asset.address, &42, &s.admin);
+    assert_eq!(s.am.get_target_admin_delay(&s.asset.address), 42);
+
+    let label = String::from_str(&s.e, "Minter role");
+    s.am.label_role(&minter(&s.e), &label, &s.admin);
+    assert_eq!(s.am.get_role_label(&minter(&s.e)), Some(label));
 }
