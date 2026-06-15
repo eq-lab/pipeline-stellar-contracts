@@ -19,7 +19,12 @@ pub struct MockAsset;
 #[contractimpl]
 impl MockAsset {
     pub fn __constructor(e: &Env, owner: Address) {
-        Base::set_metadata(e, 18, String::from_str(e, "Mock"), String::from_str(e, "MOCK"));
+        Base::set_metadata(
+            e,
+            18,
+            String::from_str(e, "Mock"),
+            String::from_str(e, "MOCK"),
+        );
         e.storage().instance().set(&symbol_short!("OWNER"), &owner);
     }
 
@@ -53,7 +58,12 @@ fn setup<'a>() -> Setup<'a> {
     let asset_addr = e.register(MockAsset, (am_addr.clone(),));
     let asset = MockAssetClient::new(&e, &asset_addr);
 
-    Setup { e, admin, am, asset }
+    Setup {
+        e,
+        admin,
+        am,
+        asset,
+    }
 }
 
 fn minter(_e: &Env) -> Symbol {
@@ -95,7 +105,12 @@ fn member_with_role_can_execute() {
     s.am.grant_role(&minter(&s.e), &operator, &0, &s.admin);
 
     let user = Address::generate(&s.e);
-    s.am.execute(&s.asset.address, &mint_fn(&s.e), &mint_args(&s.e, &user,500), &operator);
+    s.am.execute(
+        &s.asset.address,
+        &mint_fn(&s.e),
+        &mint_args(&s.e, &user, 500),
+        &operator,
+    );
 
     assert_eq!(s.asset.balance(&user), 500);
 }
@@ -109,7 +124,12 @@ fn non_member_cannot_execute() {
     let user = Address::generate(&s.e);
     assert!(s
         .am
-        .try_execute(&s.asset.address, &mint_fn(&s.e), &mint_args(&s.e, &user,1), &stranger)
+        .try_execute(
+            &s.asset.address,
+            &mint_fn(&s.e),
+            &mint_args(&s.e, &user, 1),
+            &stranger
+        )
         .is_err());
 }
 
@@ -120,13 +140,23 @@ fn admin_can_execute_unconfigured_function() {
     let s = setup();
     let user = Address::generate(&s.e);
 
-    s.am.execute(&s.asset.address, &mint_fn(&s.e), &mint_args(&s.e, &user,7), &s.admin);
+    s.am.execute(
+        &s.asset.address,
+        &mint_fn(&s.e),
+        &mint_args(&s.e, &user, 7),
+        &s.admin,
+    );
     assert_eq!(s.asset.balance(&user), 7);
 
     let stranger = Address::generate(&s.e);
     assert!(s
         .am
-        .try_execute(&s.asset.address, &mint_fn(&s.e), &mint_args(&s.e, &user,1), &stranger)
+        .try_execute(
+            &s.asset.address,
+            &mint_fn(&s.e),
+            &mint_args(&s.e, &user, 1),
+            &stranger
+        )
         .is_err());
 }
 
@@ -142,7 +172,12 @@ fn public_role_lets_anyone_execute() {
 
     let stranger = Address::generate(&s.e);
     let user = Address::generate(&s.e);
-    s.am.execute(&s.asset.address, &mint_fn(&s.e), &mint_args(&s.e, &user,9), &stranger);
+    s.am.execute(
+        &s.asset.address,
+        &mint_fn(&s.e),
+        &mint_args(&s.e, &user, 9),
+        &stranger,
+    );
     assert_eq!(s.asset.balance(&user), 9);
 }
 
@@ -158,7 +193,12 @@ fn closed_target_blocks_execution() {
     let user = Address::generate(&s.e);
     assert!(s
         .am
-        .try_execute(&s.asset.address, &mint_fn(&s.e), &mint_args(&s.e, &user,1), &operator)
+        .try_execute(
+            &s.asset.address,
+            &mint_fn(&s.e),
+            &mint_args(&s.e, &user, 1),
+            &operator
+        )
         .is_err());
 
     let cc = s.am.can_call(&operator, &s.asset.address, &mint_fn(&s.e));
@@ -166,7 +206,12 @@ fn closed_target_blocks_execution() {
 
     // Reopening restores access.
     s.am.set_target_closed(&s.asset.address, &false, &s.admin);
-    s.am.execute(&s.asset.address, &mint_fn(&s.e), &mint_args(&s.e, &user,3), &operator);
+    s.am.execute(
+        &s.asset.address,
+        &mint_fn(&s.e),
+        &mint_args(&s.e, &user, 3),
+        &operator,
+    );
     assert_eq!(s.asset.balance(&user), 3);
 }
 
@@ -184,13 +229,23 @@ fn grant_delay_defers_membership() {
     let user = Address::generate(&s.e);
     assert!(s
         .am
-        .try_execute(&s.asset.address, &mint_fn(&s.e), &mint_args(&s.e, &user,1), &operator)
+        .try_execute(
+            &s.asset.address,
+            &mint_fn(&s.e),
+            &mint_args(&s.e, &user, 1),
+            &operator
+        )
         .is_err());
 
     // Becomes effective once the grant delay elapses.
     s.e.ledger().with_mut(|l| l.timestamp += 100);
     assert!(s.am.has_role(&minter(&s.e), &operator).is_member);
-    s.am.execute(&s.asset.address, &mint_fn(&s.e), &mint_args(&s.e, &user,5), &operator);
+    s.am.execute(
+        &s.asset.address,
+        &mint_fn(&s.e),
+        &mint_args(&s.e, &user, 5),
+        &operator,
+    );
     assert_eq!(s.asset.balance(&user), 5);
 }
 
@@ -213,7 +268,12 @@ fn execution_delay_requires_scheduling_and_is_rejected() {
     let user = Address::generate(&s.e);
     assert!(s
         .am
-        .try_execute(&s.asset.address, &mint_fn(&s.e), &mint_args(&s.e, &user,1), &operator)
+        .try_execute(
+            &s.asset.address,
+            &mint_fn(&s.e),
+            &mint_args(&s.e, &user, 1),
+            &operator
+        )
         .is_err());
 }
 
@@ -229,7 +289,12 @@ fn revoke_removes_access() {
     let user = Address::generate(&s.e);
     assert!(s
         .am
-        .try_execute(&s.asset.address, &mint_fn(&s.e), &mint_args(&s.e, &user,1), &operator)
+        .try_execute(
+            &s.asset.address,
+            &mint_fn(&s.e),
+            &mint_args(&s.e, &user, 1),
+            &operator
+        )
         .is_err());
 }
 
@@ -240,7 +305,10 @@ fn renounce_drops_own_role_but_not_others() {
     s.am.grant_role(&minter(&s.e), &operator, &0, &s.admin);
 
     // Cannot renounce on behalf of someone else.
-    assert!(s.am.try_renounce_role(&minter(&s.e), &operator, &s.admin).is_err());
+    assert!(s
+        .am
+        .try_renounce_role(&minter(&s.e), &operator, &s.admin)
+        .is_err());
 
     s.am.renounce_role(&minter(&s.e), &operator, &operator);
     assert!(!s.am.has_role(&minter(&s.e), &operator).is_member);
@@ -257,7 +325,10 @@ fn custom_role_admin_can_grant_and_global_admin_cannot() {
 
     // Global admin is no longer the admin of `minter`.
     let operator = Address::generate(&s.e);
-    assert!(s.am.try_grant_role(&minter(&s.e), &operator, &0, &s.admin).is_err());
+    assert!(s
+        .am
+        .try_grant_role(&minter(&s.e), &operator, &0, &s.admin)
+        .is_err());
 
     // A member of the custom admin role can.
     let gov = Address::generate(&s.e);
@@ -265,7 +336,12 @@ fn custom_role_admin_can_grant_and_global_admin_cannot() {
     s.am.grant_role(&minter(&s.e), &operator, &0, &gov);
 
     let user = Address::generate(&s.e);
-    s.am.execute(&s.asset.address, &mint_fn(&s.e), &mint_args(&s.e, &user,4), &operator);
+    s.am.execute(
+        &s.asset.address,
+        &mint_fn(&s.e),
+        &mint_args(&s.e, &user, 4),
+        &operator,
+    );
     assert_eq!(s.asset.balance(&user), 4);
 }
 
@@ -273,7 +349,10 @@ fn custom_role_admin_can_grant_and_global_admin_cannot() {
 fn public_role_cannot_be_granted() {
     let s = setup();
     let account = Address::generate(&s.e);
-    assert!(s.am.try_grant_role(&s.am.public_role(), &account, &0, &s.admin).is_err());
+    assert!(s
+        .am
+        .try_grant_role(&s.am.public_role(), &account, &0, &s.admin)
+        .is_err());
 }
 
 #[test]
@@ -290,20 +369,28 @@ fn non_admin_cannot_configure_targets_or_roles() {
             &stranger,
         )
         .is_err());
-    assert!(s.am.try_set_role_admin(&minter(&s.e), &minter(&s.e), &stranger).is_err());
-    assert!(s.am.try_set_grant_delay(&minter(&s.e), &10, &stranger).is_err());
-    assert!(s.am.try_set_target_closed(&s.asset.address, &true, &stranger).is_err());
+    assert!(s
+        .am
+        .try_set_role_admin(&minter(&s.e), &minter(&s.e), &stranger)
+        .is_err());
+    assert!(s
+        .am
+        .try_set_grant_delay(&minter(&s.e), &10, &stranger)
+        .is_err());
+    assert!(s
+        .am
+        .try_set_target_closed(&s.asset.address, &true, &stranger)
+        .is_err());
 }
 
 #[test]
-fn getters_and_labels() {
+fn getters() {
     let s = setup();
 
     // Defaults.
     assert_eq!(s.am.get_role_admin(&minter(&s.e)), s.am.admin_role());
     assert_eq!(s.am.get_role_guardian(&minter(&s.e)), s.am.admin_role());
     assert_eq!(s.am.get_role_grant_delay(&minter(&s.e)), 0);
-    assert!(s.am.get_role_label(&minter(&s.e)).is_none());
     assert!(!s.am.is_target_closed(&s.asset.address));
     assert_eq!(s.am.get_target_admin_delay(&s.asset.address), 0);
 
@@ -314,8 +401,4 @@ fn getters_and_labels() {
 
     s.am.set_target_admin_delay(&s.asset.address, &42, &s.admin);
     assert_eq!(s.am.get_target_admin_delay(&s.asset.address), 42);
-
-    let label = String::from_str(&s.e, "Minter role");
-    s.am.label_role(&minter(&s.e), &label, &s.admin);
-    assert_eq!(s.am.get_role_label(&minter(&s.e)), Some(label));
 }

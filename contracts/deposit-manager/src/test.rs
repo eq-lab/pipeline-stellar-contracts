@@ -5,10 +5,7 @@ use access_manager::{AccessManager, AccessManagerClient};
 use ed25519_dalek::{Signer, SigningKey};
 use request_queue::RequestQueueError;
 use soroban_sdk::{
-    symbol_short,
-    testutils::Address as _,
-    token::StellarAssetClient,
-    Address, BytesN, Env, Symbol,
+    symbol_short, testutils::Address as _, token::StellarAssetClient, Address, BytesN, Env, Symbol,
 };
 
 struct Setup<'a> {

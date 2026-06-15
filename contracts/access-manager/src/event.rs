@@ -1,4 +1,4 @@
-use soroban_sdk::{contractevent, Address, String, Symbol};
+use soroban_sdk::{contractevent, Address, Symbol};
 
 /// Emitted when a role is granted to an account (or its parameters updated).
 ///
@@ -11,7 +11,7 @@ pub struct RoleGranted {
     pub role: Symbol,
     #[topic]
     pub account: Address,
-    pub execution_delay: u32,
+    pub execution_delay: u64,
     pub since: u64,
     pub new_member: bool,
 }
@@ -62,18 +62,6 @@ pub struct RoleGrantDelayChanged {
     #[topic]
     pub role: Symbol,
     pub delay: u32,
-}
-
-/// Emitted when a human-readable label is attached to a role.
-///
-/// * topics - `["role_labeled", role: Symbol]`
-/// * data - `[label: String]`
-#[contractevent]
-#[derive(Clone)]
-pub struct RoleLabeled {
-    #[topic]
-    pub role: Symbol,
-    pub label: String,
 }
 
 /// Emitted when the role required to call a function on a target changes.

@@ -1,0 +1,20 @@
+[package]
+name = "integration-tests"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Test-only harness: it wires every contract into a single Env and exercises
+# end-to-end user flows. It produces no contract wasm, so `stellar contract
+# build` skips it.
+[lib]
+doctest = false
+
+[dev-dependencies]
+soroban-sdk = { workspace = true, features = ["testutils"] }
+ed25519-dalek = "2"
+access-manager = { path = "../access-manager" }
+deposit-manager = { path = "../deposit-manager" }
+withdrawal-queue = { path = "../withdrawal-queue" }
+staked-pipeline-usd = { path = "../staked-pipeline-usd" }
+request-queue = { path = "../request-queue" }

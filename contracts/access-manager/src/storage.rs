@@ -1,4 +1,4 @@
-use soroban_sdk::{contracttype, Address, Env, String, Symbol};
+use soroban_sdk::{contracttype, Address, Env, Symbol};
 
 // ################## CONSTANTS ##################
 
@@ -35,7 +35,7 @@ pub struct Membership {
     /// role. A non-zero delay means the account must schedule its calls; since
     /// this manager does not implement scheduling, such calls are rejected by
     /// [`crate::AccessManager::execute`].
-    pub execution_delay: u32,
+    pub execution_delay: u64,
 }
 
 /// Result of [`crate::AccessManager::has_role`].
@@ -45,7 +45,7 @@ pub struct RoleStatus {
     /// Whether the account is an effective member of the role right now.
     pub is_member: bool,
     /// The execution delay attached to the membership (`0` if not a member).
-    pub execution_delay: u32,
+    pub execution_delay: u64,
 }
 
 /// Result of [`crate::AccessManager::can_call`].
@@ -58,7 +58,7 @@ pub struct CanCall {
     /// The execution delay that would apply. `0` when the caller is allowed
     /// immediately or not allowed at all; non-zero when the caller holds the
     /// required role but only behind an execution delay.
-    pub delay: u32,
+    pub delay: u64,
 }
 
 #[contracttype]
@@ -71,8 +71,6 @@ pub enum DataKey {
     RoleGuardian(Symbol),
     /// role -> grant delay in seconds
     RoleGrantDelay(Symbol),
-    /// role -> human-readable label
-    RoleLabel(Symbol),
     /// (target, function) -> required role
     TargetFunctionRole(Address, Symbol),
     /// target -> closed flag
@@ -85,34 +83,46 @@ pub enum DataKey {
 
 pub fn get_membership(e: &Env, account: &Address, role: &Symbol) -> Option<Membership> {
     let key = DataKey::RoleMember(account.clone(), role.clone());
-    e.storage()
-        .persistent()
-        .get(&key)
-        .inspect(|_| e.storage().persistent().extend_ttl(&key, TTL_THRESHOLD, EXTEND_AMOUNT))
+    e.storage().persistent().get(&key).inspect(|_| {
+        e.storage()
+            .persistent()
+            .extend_ttl(&key, TTL_THRESHOLD, EXTEND_AMOUNT)
+    })
 }
 
 pub fn set_membership(e: &Env, account: &Address, role: &Symbol, membership: &Membership) {
     let key = DataKey::RoleMember(account.clone(), role.clone());
     e.storage().persistent().set(&key, membership);
-    e.storage().persistent().extend_ttl(&key, TTL_THRESHOLD, EXTEND_AMOUNT);
+    e.storage()
+        .persistent()
+        .extend_ttl(&key, TTL_THRESHOLD, EXTEND_AMOUNT);
 }
 
 pub fn remove_membership(e: &Env, account: &Address, role: &Symbol) {
-    e.storage().persistent().remove(&DataKey::RoleMember(account.clone(), role.clone()));
+    e.storage()
+        .persistent()
+        .remove(&DataKey::RoleMember(account.clone(), role.clone()));
 }
 
 /// Returns whether `account` is an effective member of `role` and the execution
 /// delay attached to that membership. `PUBLIC_ROLE` matches every account.
 pub fn role_status(e: &Env, account: &Address, role: &Symbol) -> RoleStatus {
     if *role == public_role(e) {
-        return RoleStatus { is_member: true, execution_delay: 0 };
+        return RoleStatus {
+            is_member: true,
+            execution_delay: 0,
+        };
     }
 
     match get_membership(e, account, role) {
-        Some(m) if e.ledger().timestamp() >= m.since => {
-            RoleStatus { is_member: true, execution_delay: m.execution_delay }
-        }
-        _ => RoleStatus { is_member: false, execution_delay: 0 },
+        Some(m) if e.ledger().timestamp() >= m.since => RoleStatus {
+            is_member: true,
+            execution_delay: m.execution_delay,
+        },
+        _ => RoleStatus {
+            is_member: false,
+            execution_delay: 0,
+        },
     }
 }
 
@@ -127,7 +137,9 @@ pub fn get_role_admin(e: &Env, role: &Symbol) -> Symbol {
 }
 
 pub fn set_role_admin(e: &Env, role: &Symbol, admin: &Symbol) {
-    e.storage().persistent().set(&DataKey::RoleAdmin(role.clone()), admin);
+    e.storage()
+        .persistent()
+        .set(&DataKey::RoleAdmin(role.clone()), admin);
 }
 
 /// The guardian role of `role`, defaulting to `ADMIN_ROLE` when unset.
@@ -139,24 +151,23 @@ pub fn get_role_guardian(e: &Env, role: &Symbol) -> Symbol {
 }
 
 pub fn set_role_guardian(e: &Env, role: &Symbol, guardian: &Symbol) {
-    e.storage().persistent().set(&DataKey::RoleGuardian(role.clone()), guardian);
+    e.storage()
+        .persistent()
+        .set(&DataKey::RoleGuardian(role.clone()), guardian);
 }
 
 /// The grant delay of `role` in seconds, defaulting to `0`.
 pub fn get_role_grant_delay(e: &Env, role: &Symbol) -> u32 {
-    e.storage().persistent().get(&DataKey::RoleGrantDelay(role.clone())).unwrap_or(0)
+    e.storage()
+        .persistent()
+        .get(&DataKey::RoleGrantDelay(role.clone()))
+        .unwrap_or(0)
 }
 
 pub fn set_role_grant_delay(e: &Env, role: &Symbol, delay: u32) {
-    e.storage().persistent().set(&DataKey::RoleGrantDelay(role.clone()), &delay);
-}
-
-pub fn get_role_label(e: &Env, role: &Symbol) -> Option<String> {
-    e.storage().persistent().get(&DataKey::RoleLabel(role.clone()))
-}
-
-pub fn set_role_label(e: &Env, role: &Symbol, label: &String) {
-    e.storage().persistent().set(&DataKey::RoleLabel(role.clone()), label);
+    e.storage()
+        .persistent()
+        .set(&DataKey::RoleGrantDelay(role.clone()), &delay);
 }
 
 // ################## TARGET CONFIG ##################
@@ -166,45 +177,68 @@ pub fn set_role_label(e: &Env, role: &Symbol, label: &String) {
 pub fn get_target_function_role(e: &Env, target: &Address, function: &Symbol) -> Symbol {
     e.storage()
         .persistent()
-        .get(&DataKey::TargetFunctionRole(target.clone(), function.clone()))
+        .get(&DataKey::TargetFunctionRole(
+            target.clone(),
+            function.clone(),
+        ))
         .unwrap_or_else(|| admin_role(e))
 }
 
 pub fn set_target_function_role(e: &Env, target: &Address, function: &Symbol, role: &Symbol) {
-    e.storage()
-        .persistent()
-        .set(&DataKey::TargetFunctionRole(target.clone(), function.clone()), role);
+    e.storage().persistent().set(
+        &DataKey::TargetFunctionRole(target.clone(), function.clone()),
+        role,
+    );
 }
 
 pub fn is_target_closed(e: &Env, target: &Address) -> bool {
-    e.storage().persistent().get(&DataKey::TargetClosed(target.clone())).unwrap_or(false)
+    e.storage()
+        .persistent()
+        .get(&DataKey::TargetClosed(target.clone()))
+        .unwrap_or(false)
 }
 
 pub fn set_target_closed(e: &Env, target: &Address, closed: bool) {
-    e.storage().persistent().set(&DataKey::TargetClosed(target.clone()), &closed);
+    e.storage()
+        .persistent()
+        .set(&DataKey::TargetClosed(target.clone()), &closed);
 }
 
 /// The admin delay of `target` in seconds, defaulting to `0`. Reserved for a
 /// future scheduling implementation.
 pub fn get_target_admin_delay(e: &Env, target: &Address) -> u32 {
-    e.storage().persistent().get(&DataKey::TargetAdminDelay(target.clone())).unwrap_or(0)
+    e.storage()
+        .persistent()
+        .get(&DataKey::TargetAdminDelay(target.clone()))
+        .unwrap_or(0)
 }
 
 pub fn set_target_admin_delay(e: &Env, target: &Address, delay: u32) {
-    e.storage().persistent().set(&DataKey::TargetAdminDelay(target.clone()), &delay);
+    e.storage()
+        .persistent()
+        .set(&DataKey::TargetAdminDelay(target.clone()), &delay);
 }
 
 /// Computes whether `caller` may call `function` on `target` right now.
 pub fn can_call(e: &Env, caller: &Address, target: &Address, function: &Symbol) -> CanCall {
     if is_target_closed(e, target) {
-        return CanCall { immediate: false, delay: 0 };
+        return CanCall {
+            immediate: false,
+            delay: 0,
+        };
     }
 
     let role = get_target_function_role(e, target, function);
     let status = role_status(e, caller, &role);
     if !status.is_member {
-        return CanCall { immediate: false, delay: 0 };
+        return CanCall {
+            immediate: false,
+            delay: 0,
+        };
     }
 
-    CanCall { immediate: status.execution_delay == 0, delay: status.execution_delay }
+    CanCall {
+        immediate: status.execution_delay == 0,
+        delay: status.execution_delay,
+    }
 }

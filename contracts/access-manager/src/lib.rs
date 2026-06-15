@@ -1,5 +1,5 @@
 #![no_std]
-use soroban_sdk::{contract, contractimpl, panic_with_error, Address, Env, String, Symbol, Val, Vec};
+use soroban_sdk::{contract, contractimpl, panic_with_error, Address, Env, Symbol, Val, Vec};
 
 mod error;
 mod event;
@@ -20,20 +20,34 @@ impl AccessManager {
     pub fn __constructor(e: &Env, admin: Address) {
         let since = e.ledger().timestamp();
         let role = store::admin_role(e);
-        store::set_membership(e, &admin, &role, &Membership { since, execution_delay: 0 });
+        store::set_membership(
+            e,
+            &admin,
+            &role,
+            &Membership {
+                since,
+                execution_delay: 0,
+            },
+        );
 
-        event::RoleGranted { role, account: admin, execution_delay: 0, since, new_member: true }
-            .publish(e);
+        event::RoleGranted {
+            role,
+            account: admin,
+            execution_delay: 0,
+            since,
+            new_member: true,
+        }
+        .publish(e);
     }
 
     // ################## BUILT-IN ROLES ##################
 
-    /// The super-role. See the module docs.
+    /// The super-role.
     pub fn admin_role(e: &Env) -> Symbol {
         store::admin_role(e)
     }
 
-    /// The open role implicitly held by every account. See the module docs.
+    /// The open role implicitly held by every account.
     pub fn public_role(e: &Env) -> Symbol {
         store::public_role(e)
     }
@@ -71,10 +85,6 @@ impl AccessManager {
         store::get_role_grant_delay(e, &role)
     }
 
-    pub fn get_role_label(e: &Env, role: Symbol) -> Option<String> {
-        store::get_role_label(e, &role)
-    }
-
     pub fn get_target_function_role(e: &Env, target: Address, function: Symbol) -> Symbol {
         store::get_target_function_role(e, &target, &function)
     }
@@ -100,7 +110,7 @@ impl AccessManager {
         e: &Env,
         role: Symbol,
         account: Address,
-        execution_delay: u32,
+        execution_delay: u64,
         caller: Address,
     ) {
         caller.require_auth();
@@ -114,9 +124,24 @@ impl AccessManager {
             None => e.ledger().timestamp() + u64::from(store::get_role_grant_delay(e, &role)),
         };
 
-        store::set_membership(e, &account, &role, &Membership { since, execution_delay });
+        store::set_membership(
+            e,
+            &account,
+            &role,
+            &Membership {
+                since,
+                execution_delay,
+            },
+        );
 
-        event::RoleGranted { role, account, execution_delay, since, new_member }.publish(e);
+        event::RoleGranted {
+            role,
+            account,
+            execution_delay,
+            since,
+            new_member,
+        }
+        .publish(e);
     }
 
     /// Revokes `role` from `account`. `caller` must be an effective member of
@@ -172,15 +197,6 @@ impl AccessManager {
         Self::ensure_admin(e, &caller);
         store::set_role_grant_delay(e, &role, delay);
         event::RoleGrantDelayChanged { role, delay }.publish(e);
-    }
-
-    /// Attaches a human-readable `label` to `role`. `caller` must be an
-    /// effective `ADMIN_ROLE` member.
-    pub fn label_role(e: &Env, role: Symbol, label: String, caller: Address) {
-        caller.require_auth();
-        Self::ensure_admin(e, &caller);
-        store::set_role_label(e, &role, &label);
-        event::RoleLabeled { role, label }.publish(e);
     }
 
     // ################## TARGET MANAGEMENT ##################
