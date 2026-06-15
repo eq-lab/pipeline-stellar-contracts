@@ -232,7 +232,7 @@ fn full_user_flow() {
         &Symbol::new(&s.env, "mint"),
         &vec![
             &s.env,
-            (&s.s_plusd.address).into_val(&s.env),
+            s.s_plusd.address.into_val(&s.env),
             yield_amount.into_val(&s.env),
         ],
         &s.executor,
