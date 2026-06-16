@@ -114,12 +114,10 @@ whitelist address:
     caller=$(cfg admin); [ -z "$caller" ] && caller=$issuer
     plusd=$(addr "$network" plusd); [ -z "$plusd" ] && plusd=$(stellar contract id asset --asset "$code:$issuer" --network "$network")
     am=$(addr "$network" access_manager); [ -z "$am" ] && am=$(cfg access_manager)
-    zero="0000000000000000000000000000000000000000000000000000000000000000"
-    salt=$(openssl rand -hex 32)
-    op="{\"target\":\"$plusd\",\"function\":\"set_authorized\",\"args\":[{\"address\":\"{{ address }}\"},{\"bool\":true}],\"predecessor\":\"$zero\",\"salt\":\"$salt\"}"
+    args="[{\"address\":\"{{ address }}\"},{\"bool\":true}]"
     echo "Whitelisting {{ address }} on PLUSD ($plusd) via access-manager ($am)  caller=$caller"
     stellar contract invoke --id "$am" --source-account "$account" --network "$network" \
-        -- execute --operation "$op" --caller "$caller"
+        -- execute --target "$plusd" --function set_authorized --args "$args" --caller "$caller"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -127,7 +125,9 @@ whitelist address:
 # ─────────────────────────────────────────────────────────────────────────────
 
 # Deploy access-manager and hand it PLUSD admin rights.
-#   delay -> timelock min_delay (config `delay`, default 0). admin -> config `admin` or issuer.
+#   admin -> config `admin` or issuer, granted the AM's ADMIN_ROLE.
+# Also maps PLUSD's privileged functions (mint, set_authorized) to the `executor`
+# role so they can be relayed through AM.execute by `executor` role holders.
 # Saves its id under `access_manager` in <network>.json.
 [group('core contracts')]
 deploy-access-manager: build
@@ -135,20 +135,23 @@ deploy-access-manager: build
     set -euo pipefail
     source "{{ justfile_directory() }}/lib.sh"
     account=$(cfg account); network=$(cfg network); code=$(cfg asset_code)
-    delay=$(cfg delay 0)
     issuer=$(stellar keys address "$account")
     admin=$(cfg admin); [ -z "$admin" ] && admin=$issuer
-    echo "Deploying access-manager  admin=$admin  min_delay=$delay"
+    echo "Deploying access-manager  admin=$admin"
     am=$(stellar contract deploy \
         --wasm "{{ wasm }}/access_manager.wasm" --alias access-manager \
         --source-account "$account" --network "$network" \
-        -- --admin "$admin" --min_delay "$delay" | tail -n1)
+        -- --admin "$admin" | tail -n1)
     echo "access-manager deployed: $am"
     save_addr "$network" access_manager "$am"
     sac=$(stellar contract id asset --asset "$code:$issuer" --network "$network")
     echo "Transferring PLUSD admin ($sac) -> access-manager ($am)"
     stellar contract invoke --id "$sac" --source-account "$account" --network "$network" \
         -- set_admin --new_admin "$am"
+    echo "Mapping PLUSD mint + set_authorized to the 'executor' role  (caller=$admin)"
+    stellar contract invoke --id "$am" --source-account "$account" --network "$network" \
+        -- set_target_function_role --target "$sac" \
+           --functions '["mint","set_authorized"]' --role executor --caller "$admin"
 
 # Deploy deposit-manager. asset=USDC (config `usdc`), share=PLUSD (derived),
 # access_manager=saved address or config alias, custodian/admin default to issuer.
@@ -242,7 +245,7 @@ grant-executor contract="":
     [ -n "$target" ] || { echo "ERROR: no target contract. Deploy deposit-manager first, or run 'just grant-executor <contract-id>'"; exit 1; }
     echo "Granting 'executor' on access-manager ($am) to $target  (caller=$admin)"
     stellar contract invoke --id "$am" --source-account "$account" --network "$network" \
-        -- grant_role --account "$target" --role executor --caller "$admin"
+        -- grant_role --role executor --account "$target" --execution_delay 0 --caller "$admin"
 
 # Custodian approves the withdrawal-queue to spend `amount` of USDC (raw), enabling
 # withdrawal-queue.claim_request's transfer_from(custodian -> user). The signer (`account`)
@@ -264,12 +267,46 @@ approve-usdc amount:
     stellar contract invoke --id "$usdc" --source-account "$account" --network "$network" \
         -- approve --from "$custodian" --spender "$wq" --amount {{ amount }} --expiration_ledger "$exp"
 
+# ── verifier signatures ──────────────────────────────────────────────────────
+# A claim_request needs an ed25519 signature from the manager's `verifier` over the
+# request's digest. These recipes produce that signature with a stellar-cli identity
+# (`signer`, default config `account`) whose key must equal the manager's verifier.
+# All on-chain reads are read-only — nothing is submitted. Requires: openssl, python3.
+
+# Sign a deposit-manager claim for `request_id`. Prints the signature + claim command.
+[group('signatures')]
+sign-deposit-claim request_id signer="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source "{{ justfile_directory() }}/lib.sh"
+    network=$(cfg network)
+    signer="{{ signer }}"; [ -z "$signer" ] && signer=$(cfg account)
+    id=$(addr "$network" deposit_manager); [ -z "$id" ] && id=$(cfg deposit_manager)
+    [ -n "$id" ] || { echo "ERROR: no deposit-manager. Run deploy-deposit-manager first"; exit 1; }
+    echo "Signing deposit claim on $id  signer=$signer"
+    sign_claim "$id" "$network" "{{ request_id }}" "$signer"
+
+# Sign a withdrawal-queue claim for `request_id`. Prints the signature + claim command.
+[group('signatures')]
+sign-withdrawal-claim request_id signer="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source "{{ justfile_directory() }}/lib.sh"
+    network=$(cfg network)
+    signer="{{ signer }}"; [ -z "$signer" ] && signer=$(cfg account)
+    id=$(addr "$network" withdrawal_queue); [ -z "$id" ] && id=$(cfg withdrawal_queue)
+    [ -n "$id" ] || { echo "ERROR: no withdrawal-queue. Run deploy-withdrawal-queue first"; exit 1; }
+    echo "Signing withdrawal claim on $id  signer=$signer"
+    sign_claim "$id" "$network" "{{ request_id }}" "$signer"
+
 # ── manager admin/tech methods ──────────────────────────────────────────────
 # `contract` is a manager alias (deposit-manager / withdrawal-queue) or a C-address.
 # `caller` defaults to config admin/issuer and must hold that manager's admin role;
 # the signer (`account`) must own the caller address. Called directly (not via the AM).
 
-# Set the off-chain verifier ed25519 public key (BytesN<32>, 32-byte hex) on a manager.
+# Set the off-chain verifier on a manager. `verifier` is a Stellar account
+# address (G...); it's decoded to the raw 32-byte ed25519 public key the
+# contract expects (BytesN<32>).
 [group('wiring')]
 set-verifier contract verifier:
     #!/usr/bin/env bash
@@ -277,9 +314,10 @@ set-verifier contract verifier:
     source "{{ justfile_directory() }}/lib.sh"
     account=$(cfg account); network=$(cfg network)
     caller=$(cfg admin); [ -z "$caller" ] && caller=$(stellar keys address "$account")
-    echo "set_verifier on {{ contract }}  caller=$caller"
+    new_verifier=$(strkey_to_pubkey "{{ verifier }}")
+    echo "set_verifier on {{ contract }}  caller=$caller  verifier={{ verifier }} ($new_verifier)"
     stellar contract invoke --id "{{ contract }}" --source-account "$account" --network "$network" \
-        -- set_verifier --caller "$caller" --new_verifier {{ verifier }}
+        -- set_verifier --caller "$caller" --new_verifier "$new_verifier"
 
 # Set the custodian on a manager.
 [group('wiring')]

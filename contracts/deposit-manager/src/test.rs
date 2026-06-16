@@ -5,10 +5,7 @@ use access_manager::{AccessManager, AccessManagerClient};
 use ed25519_dalek::{Signer, SigningKey};
 use request_queue::RequestQueueError;
 use soroban_sdk::{
-    symbol_short,
-    testutils::{Address as _, Ledger as _},
-    token::StellarAssetClient,
-    Address, BytesN, Env, Symbol,
+    symbol_short, testutils::Address as _, token::StellarAssetClient, Address, BytesN, Env, Symbol,
 };
 
 struct Setup<'a> {
@@ -25,9 +22,6 @@ struct Setup<'a> {
 fn setup<'a>() -> Setup<'a> {
     let env = Env::default();
     env.mock_all_auths();
-    // Move past the timelock's reserved ledger sentinels
-    // so a zero-delay operation lands in the `Ready` state when scheduled.
-    env.ledger().with_mut(|l| l.sequence_number = 10);
 
     let admin = Address::generate(&env);
     let token_admin = Address::generate(&env);
@@ -44,7 +38,7 @@ fn setup<'a>() -> Setup<'a> {
     let signing_key = SigningKey::from_bytes(&[1u8; 32]);
     let verifier = BytesN::from_array(&env, signing_key.verifying_key().as_bytes());
 
-    let access_manager_addr = env.register(AccessManager, (admin.clone(), 0u32));
+    let access_manager_addr = env.register(AccessManager, (admin.clone(),));
     let access_manager = AccessManagerClient::new(&env, &access_manager_addr);
 
     let contract_id = env.register(
@@ -59,9 +53,16 @@ fn setup<'a>() -> Setup<'a> {
         ),
     );
 
-    access_manager.grant_role(&contract_id, &symbol_short!("executor"), &admin);
-
+    // The manager owns the share token and gates `mint` behind the `minter`
+    // role, which the deposit-manager holds so its claims can mint shares.
     StellarAssetClient::new(&env, &share_addr).set_admin(&access_manager_addr);
+    access_manager.set_target_function_role(
+        &share_addr,
+        &soroban_sdk::vec![&env, Symbol::new(&env, "mint")],
+        &symbol_short!("minter"),
+        &admin,
+    );
+    access_manager.grant_role(&symbol_short!("minter"), &contract_id, &0, &admin);
 
     Setup {
         env: env.clone(),
