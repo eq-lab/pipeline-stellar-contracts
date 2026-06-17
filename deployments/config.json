@@ -12,5 +12,7 @@
   "allowance_ttl": "518400",
   "staked_name": "Staked Pipeline USD",
   "staked_symbol": "sPLUSD",
-  "decimals_offset": "0"
+  "decimals_offset": "0",
+  "loan_registry_name": "Pipeline Loan Registry",
+  "loan_registry_symbol": "PLLR"
 }
