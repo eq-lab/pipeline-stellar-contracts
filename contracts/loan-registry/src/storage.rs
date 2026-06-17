@@ -76,7 +76,7 @@ pub fn get_cumulative_repayment(e: &Env, loan_id: u32) -> RepaymentData {
     e.storage()
         .persistent()
         .get(&DataKey::CumulativeRepayment(loan_id))
-        .unwrap_or_else(|| zero_repayment())
+        .unwrap_or_else(zero_repayment)
 }
 
 pub fn set_repayment(e: &Env, loan_id: u32, repayment_id: u32, data: &RepaymentData) {
