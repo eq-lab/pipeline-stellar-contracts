@@ -224,6 +224,29 @@ deploy-staked-pl-usd: build
     echo "staked-pl-usd deployed: $id"
     save_addr "$network" staked_pl_usd "$id"
 
+# Deploy the loan-registry (soulbound loan NFT). owner defaults to the saved
+# access-manager (so loan ops route through AM.execute — gate them with
+# `set_target_function_role`), falling back to config `admin`/issuer if no AM
+# exists. name/symbol from config. Saves its id under `loan_registry`.
+[group('core contracts')]
+deploy-loan-registry: build
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source "{{ justfile_directory() }}/lib.sh"
+    account=$(cfg account); network=$(cfg network)
+    issuer=$(stellar keys address "$account")
+    admin=$(cfg admin); [ -z "$admin" ] && admin=$issuer
+    owner=$(addr "$network" access_manager); [ -z "$owner" ] && owner=$(cfg access_manager); [ -z "$owner" ] && owner=$admin
+    name=$(cfg loan_registry_name "Pipeline Loan Registry")
+    symbol=$(cfg loan_registry_symbol PLLR)
+    echo "loan-registry: owner=$owner name='$name' symbol=$symbol"
+    id=$(stellar contract deploy \
+        --wasm "{{ wasm }}/loan_registry.wasm" --alias loan-registry \
+        --source-account "$account" --network "$network" \
+        -- --owner "$owner" --name "$name" --symbol "$symbol" | tail -n1)
+    echo "loan-registry deployed: $id"
+    save_addr "$network" loan_registry "$id"
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Wiring — runtime permissions that make deposit/withdrawal claims work
