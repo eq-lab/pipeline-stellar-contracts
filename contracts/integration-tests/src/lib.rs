@@ -2,14 +2,19 @@
 use access_manager::{AccessManager, AccessManagerClient};
 use deposit_manager::{DepositManager, DepositManagerClient};
 use ed25519_dalek::{Signer, SigningKey};
+use loan_registry::{
+    ImmutableLoanData, LoanRegistry, LoanRegistryClient, LocationType, LocationUpdate,
+    RepaymentData, ONE, YEAR,
+};
 use staked_pipeline_usd::{StakedPipelineUSD, StakedPipelineUSDClient};
 use withdrawal_queue::{WithdrawalQueue, WithdrawalQueueClient};
+use yield_minter::{YieldMinter, YieldMinterClient};
 
 use soroban_sdk::{
     symbol_short,
-    testutils::{Address as _, IssuerFlags},
+    testutils::{Address as _, IssuerFlags, Ledger as _},
     token::{StellarAssetClient, TokenClient},
-    vec, Address, BytesN, Env, IntoVal, String, Symbol,
+    vec, Address, BytesN, Env, IntoVal, String, Symbol, TryFromVal,
 };
 
 const DEPOSIT: i128 = 10_000_000_000;
@@ -30,6 +35,8 @@ struct Setup<'a> {
     deposit_manager: DepositManagerClient<'a>,
     withdrawal_queue: WithdrawalQueueClient<'a>,
     s_plusd: StakedPipelineUSDClient<'a>,
+    loan_registry: LoanRegistryClient<'a>,
+    yield_minter: YieldMinterClient<'a>,
 }
 
 /// An ed25519 signature over a request digest, as the off-chain verifier emits.
@@ -176,6 +183,80 @@ fn setup<'a>() -> Setup<'a> {
         &env.ledger().max_live_until_ledger(),
     );
 
+    // Loan registry (owned by the AM) and yield minter. The yield minter mints
+    // realized loan interest as PLUSD onto the vault.
+    let treasury = Address::generate(&env);
+    let loan_registry = LoanRegistryClient::new(
+        &env,
+        &env.register(
+            LoanRegistry,
+            (
+                am_addr.clone(),
+                String::from_str(&env, "Pipeline Loan Registry"),
+                String::from_str(&env, "PLLR"),
+            ),
+        ),
+    );
+    let yield_minter = YieldMinterClient::new(
+        &env,
+        &env.register(
+            YieldMinter,
+            (
+                am_addr.clone(),
+                s_plusd.address.clone(),
+                loan_registry.address.clone(),
+                treasury,
+            ),
+        ),
+    );
+
+    // Loan servicing (draw + record) → `servicer`, held by `executor`.
+    access_manager.set_target_function_role(
+        &loan_registry.address,
+        &vec![
+            &env,
+            Symbol::new(&env, "draw_loan"),
+            Symbol::new(&env, "record_payment"),
+        ],
+        &symbol_short!("servicer"),
+        &access_manager_admin,
+    );
+    access_manager.grant_role(
+        &symbol_short!("servicer"),
+        &executor,
+        &0,
+        &access_manager_admin,
+    );
+
+    // The yield minter relays PLUSD `mint`, so it holds `executor`; it consumes
+    // repayments directly, so register it as the registry's yield minter.
+    access_manager.grant_role(
+        &symbol_short!("executor"),
+        &yield_minter.address,
+        &0,
+        &access_manager_admin,
+    );
+    access_manager.execute(
+        &loan_registry.address,
+        &Symbol::new(&env, "set_yield_minter"),
+        &vec![&env, yield_minter.address.into_val(&env)],
+        &access_manager_admin,
+    );
+
+    // `executor` may trigger mint_yield on the yield minter.
+    access_manager.set_target_function_role(
+        &yield_minter.address,
+        &vec![&env, Symbol::new(&env, "mint_yield")],
+        &symbol_short!("minter"),
+        &access_manager_admin,
+    );
+    access_manager.grant_role(
+        &symbol_short!("minter"),
+        &executor,
+        &0,
+        &access_manager_admin,
+    );
+
     Setup {
         env: env.clone(),
         custodian,
@@ -192,6 +273,75 @@ fn setup<'a>() -> Setup<'a> {
         deposit_manager,
         withdrawal_queue,
         s_plusd,
+        loan_registry,
+        yield_minter,
+    }
+}
+
+impl Setup<'_> {
+    fn add_yield(&self, amount: i128) {
+        let env = &self.env;
+        let now = env.ledger().timestamp();
+        let borrower = Address::generate(env);
+
+        let economics = ImmutableLoanData {
+            original_facility_size: amount as u128,
+            original_senior_tranche: amount as u128,
+            original_equity_tranche: 0,
+            original_offtaker_price: amount as u128,
+            senior_interest_rate: ONE as u32, // 100%, ONE-scaled
+            origination_date: now,
+            original_maturity_date: now + YEAR as u64,
+        };
+        let location = LocationUpdate {
+            location_type: LocationType::Vessel,
+            location_identifier: String::from_str(env, "vessel"),
+            tracking_url: String::from_str(env, "url"),
+            updated_at: now,
+        };
+        let loan_id: u32 = u32::try_from_val(
+            env,
+            &self.access_manager.execute(
+                &self.loan_registry.address,
+                &Symbol::new(env, "draw_loan"),
+                &vec![
+                    env,
+                    borrower.into_val(env),
+                    String::from_str(env, "ipfs://loan").into_val(env),
+                    economics.into_val(env),
+                    (ONE as u32).into_val(env), // 100% initial CCR
+                    location.into_val(env),
+                ],
+                &self.executor,
+            ),
+        )
+        .unwrap();
+
+        // Shift a year forward so the full 100% interest has accrued.
+        env.ledger().set_timestamp(now + YEAR as u64);
+
+        let repayment = RepaymentData {
+            offtaker_received: amount as u128,
+            senior_principal_repaid: 0,
+            senior_interest: amount as u128,
+            equity_distributed: 0,
+            mgmt_fee: 0,
+            perf_fee: 0,
+            oet_alloc: 0,
+        };
+        let repayment_id: u32 = u32::try_from_val(
+            env,
+            &self.access_manager.execute(
+                &self.loan_registry.address,
+                &Symbol::new(env, "record_payment"),
+                &vec![env, loan_id.into_val(env), repayment.into_val(env)],
+                &self.executor,
+            ),
+        )
+        .unwrap();
+
+        self.yield_minter
+            .mint_yield(&self.executor, &loan_id, &repayment_id);
     }
 }
 
@@ -225,18 +375,9 @@ fn full_user_flow() {
     assert_eq!(s.plusd_token.balance(&s.user), 0);
     assert_eq!(s.s_plusd.total_assets(), DEPOSIT);
 
-    // Yield accrues to the vault (mint PLUSD onto its balance); supply unchanged.
+    // Yield accrues to the vault through the loan registry + yield minter.
     let yield_amount = DEPOSIT / 2;
-    s.access_manager.execute(
-        &s.plusd,
-        &Symbol::new(&s.env, "mint"),
-        &vec![
-            &s.env,
-            s.s_plusd.address.into_val(&s.env),
-            yield_amount.into_val(&s.env),
-        ],
-        &s.executor,
-    );
+    s.add_yield(yield_amount);
     let bumped_assets = DEPOSIT + yield_amount;
     assert_eq!(s.s_plusd.total_assets(), bumped_assets);
     assert_eq!(s.s_plusd.total_supply(), shares);

@@ -843,10 +843,12 @@ dependencies = [
  "access-manager",
  "deposit-manager",
  "ed25519-dalek",
+ "loan-registry",
  "request-queue",
  "soroban-sdk",
  "staked-pipeline-usd",
  "withdrawal-queue",
+ "yield-minter",
 ]
 
 [[package]]
@@ -1950,6 +1952,16 @@ dependencies = [
  "stellar-access",
  "stellar-contract-utils",
  "stellar-macros",
+]
+
+[[package]]
+name = "yield-minter"
+version = "0.0.0"
+dependencies = [
+ "access-manager",
+ "loan-registry",
+ "soroban-sdk",
+ "staked-pipeline-usd",
 ]
 
 [[package]]

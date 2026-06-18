@@ -115,3 +115,13 @@ pub struct EconomicsAmended {
     pub new_rate: u32,
     pub new_maturity_timestamp: u64,
 }
+
+/// Emitted when the yield minter address is set.
+///
+/// * topics - `["yield_minter_set"]`
+/// * data - `[yield_minter: Address]`
+#[contractevent]
+#[derive(Clone)]
+pub struct YieldMinterSet {
+    pub yield_minter: Address,
+}

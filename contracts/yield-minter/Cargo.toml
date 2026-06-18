@@ -1,0 +1,20 @@
+[package]
+name = "yield-minter"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["lib", "cdylib"]
+doctest = false
+
+[dependencies]
+soroban-sdk = { workspace = true }
+# AccessManagerClient (can_call) gates this contract's methods; LoanRegistryClient
+# + RepaymentData are read at runtime.
+access-manager = { path = "../access-manager" }
+loan-registry = { path = "../loan-registry" }
+
+[dev-dependencies]
+soroban-sdk = { workspace = true, features = ["testutils"] }
+staked-pipeline-usd = { path = "../staked-pipeline-usd" }

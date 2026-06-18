@@ -247,6 +247,37 @@ deploy-loan-registry: build
     echo "loan-registry deployed: $id"
     save_addr "$network" loan_registry "$id"
 
+# Deploy the yield-minter. Mints realized loan interest as PLUSD — senior interest
+# to the staked vault, fees to `treasury` — deriving PLUSD from the vault's asset.
+# access-manager / staked-pl-usd / loan-registry come from saved addresses (else
+# config); treasury from config `treasury`, defaulting to issuer.
+# Post-deploy wiring (signed by the AM admin), once the id is known: grant it the AM
+# `executor` role (to relay PLUSD mint); AM.execute set_yield_minter on the
+# loan-registry -> it; map its `mint_yield` to a role granted to the keeper.
+# Saves its id under `yield_minter`.
+[group('core contracts')]
+deploy-yield-minter: build
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source "{{ justfile_directory() }}/lib.sh"
+    account=$(cfg account); network=$(cfg network)
+    issuer=$(stellar keys address "$account")
+    am=$(addr "$network" access_manager); [ -z "$am" ] && am=$(cfg access_manager)
+    [ -n "$am" ] || { echo "ERROR: no access-manager. Run deploy-access-manager first"; exit 1; }
+    vault=$(addr "$network" staked_pl_usd)
+    [ -n "$vault" ] || { echo "ERROR: no staked-pl-usd. Run deploy-staked-pl-usd first"; exit 1; }
+    registry=$(addr "$network" loan_registry); [ -z "$registry" ] && registry=$(cfg loan_registry)
+    [ -n "$registry" ] || { echo "ERROR: no loan-registry. Run deploy-loan-registry first"; exit 1; }
+    treasury=$(cfg treasury); [ -z "$treasury" ] && treasury=$issuer
+    echo "yield-minter: am=$am vault(sPLUSD)=$vault registry=$registry treasury=$treasury"
+    id=$(stellar contract deploy \
+        --wasm "{{ wasm }}/yield_minter.wasm" --alias yield-minter \
+        --source-account "$account" --network "$network" \
+        -- --access_manager "$am" --staked_plusd "$vault" \
+           --loan_registry "$registry" --treasury "$treasury" | tail -n1)
+    echo "yield-minter deployed: $id"
+    save_addr "$network" yield_minter "$id"
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Wiring — runtime permissions that make deposit/withdrawal claims work

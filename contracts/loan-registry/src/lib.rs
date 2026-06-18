@@ -37,7 +37,7 @@ impl LoanRegistry {
     /// # Arguments
     ///
     /// * `owner` - Account granted ownership (intended to be the access-manager).
-    /// * `name` / `symbol` - ERC-721-style collection metadata.
+    /// * `name` / `symbol` - NFT collection metadata.
     pub fn __constructor(e: &Env, owner: Address, name: String, symbol: String) {
         Base::set_metadata(e, String::from_str(e, ""), name, symbol);
         ownable::set_owner(e, &owner);
@@ -300,14 +300,32 @@ impl LoanRegistry {
         event::LoanClosed { loan_id, reason }.publish(e);
     }
 
-    /// Marks a repayment's yield as minted, guarding against double-minting.
+    /// Sets the address allowed to call [`consume_yield`]. Restricted to the
+    /// owner (the access-manager); configured once the yield minter is deployed.
     #[only_owner]
-    pub fn mark_minted(e: &Env, loan_id: u32, repayment_id: u32) {
-        pausable::when_not_paused(e);
-        store::ensure_loan_exists(e, loan_id);
+    pub fn set_yield_minter(e: &Env, new_yield_minter: Address) {
+        store::set_yield_minter(e, &new_yield_minter);
+        event::YieldMinterSet {
+            yield_minter: new_yield_minter,
+        }
+        .publish(e);
+    }
 
-        let mutable = store::get_mutable(e, loan_id);
-        if repayment_id >= mutable.next_repayment_id {
+    /// Atomically claims a repayment's yield exactly once: marks it minted and
+    /// returns its [`RepaymentData`]. Reverts if the repayment was already
+    /// consumed, guarding against double-minting.
+    ///
+    /// Restricted to the configured yield minter (see [`set_yield_minter`]);
+    /// it calls this directly, so no access-manager relay is involved.
+    pub fn consume_yield(e: &Env, loan_id: u32, repayment_id: u32) -> RepaymentData {
+        pausable::when_not_paused(e);
+
+        let yield_minter = store::yield_minter(e)
+            .unwrap_or_else(|| panic_with_error!(e, LoanRegistryError::YieldMinterNotConfigured));
+        yield_minter.require_auth();
+
+        store::ensure_loan_exists(e, loan_id);
+        if repayment_id >= store::get_mutable(e, loan_id).next_repayment_id {
             panic_with_error!(e, LoanRegistryError::NonExistentRepayment);
         }
         if store::is_minted(e, loan_id, repayment_id) {
@@ -315,6 +333,7 @@ impl LoanRegistry {
         }
 
         store::set_minted(e, loan_id, repayment_id);
+        store::get_repayment(e, loan_id, repayment_id)
     }
 
     // ################## VIEWS ##################
@@ -348,8 +367,13 @@ impl LoanRegistry {
         store::calculate_max_interest(e, loan_id)
     }
 
+    pub fn yield_minter(e: &Env) -> Option<Address> {
+        store::yield_minter(e)
+    }
+
     /// Whether the yield for `(loan_id, repayment_id)` exists and has not yet
-    /// been minted. Never panics.
+    /// been consumed — i.e. whether a [`consume_yield`] call would currently
+    /// succeed. Read-only convenience for off-chain callers; never panics.
     pub fn can_yield_be_minted(e: &Env, loan_id: u32, repayment_id: u32) -> bool {
         if loan_id >= store::next_loan_id(e) {
             return false;
