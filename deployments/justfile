@@ -166,7 +166,7 @@ deploy-deposit-manager: build
     issuer=$(stellar keys address "$account")
     admin=$(cfg admin); [ -z "$admin" ] && admin=$issuer
     custodian=$(cfg custodian); [ -z "$custodian" ] && custodian=$issuer
-    verifier=$(cfg verifier)
+    verifier=$(strkey_to_pubkey "$(cfg verifier)")  # config holds a G-address; constructor wants BytesN<32>
     share=$(stellar contract id asset --asset "$code:$issuer" --network "$network")
     am=$(addr "$network" access_manager); [ -z "$am" ] && am=$(cfg access_manager)
     echo "deposit-manager: admin=$admin asset(USDC)=$usdc share(PLUSD)=$share custodian=$custodian am=$am"
@@ -190,7 +190,7 @@ deploy-withdrawal-queue: build
     issuer=$(stellar keys address "$account")
     admin=$(cfg admin); [ -z "$admin" ] && admin=$issuer
     custodian=$(cfg custodian); [ -z "$custodian" ] && custodian=$issuer
-    verifier=$(cfg verifier)
+    verifier=$(strkey_to_pubkey "$(cfg verifier)")  # config holds a G-address; constructor wants BytesN<32>
     share=$(stellar contract id asset --asset "$code:$issuer" --network "$network")
     echo "withdrawal-queue: admin=$admin asset(USDC)=$usdc share(PLUSD)=$share custodian=$custodian"
     id=$(stellar contract deploy \
