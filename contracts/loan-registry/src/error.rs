@@ -1,6 +1,5 @@
 use soroban_sdk::contracterror;
 
-/// `LoanRegistry*` custom errors
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
@@ -33,4 +32,6 @@ pub enum LoanRegistryError {
     InvalidOfftakerPrice = 13,
     /// A rollover was attempted before the loan matured.
     NotMatured = 14,
+    /// `consume_yield` was called before a yield minter was configured.
+    YieldMinterNotConfigured = 15,
 }

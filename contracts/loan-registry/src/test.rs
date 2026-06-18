@@ -61,7 +61,6 @@ fn setup<'a>() -> Setup<'a> {
             Symbol::new(&env, "amend_economics"),
             Symbol::new(&env, "set_default"),
             Symbol::new(&env, "close_loan"),
-            Symbol::new(&env, "mark_minted"),
             Symbol::new(&env, "pause"),
             Symbol::new(&env, "unpause"),
         ],
@@ -69,6 +68,14 @@ fn setup<'a>() -> Setup<'a> {
         &admin,
     );
     access_manager.grant_role(&SERVICER_ROLE, &servicer, &0, &admin);
+
+    let yield_minter = Address::generate(&env);
+    access_manager.execute(
+        &registry.address,
+        &Symbol::new(&env, "set_yield_minter"),
+        &vec![&env, yield_minter.into_val(&env)],
+        &admin,
+    );
 
     Setup {
         env,
@@ -449,13 +456,8 @@ fn rollover_after_maturity_reopens_loan() {
     assert_eq!(mutable.next_economics_epochs_id, 2);
 }
 
-#[test]
-fn mark_minted_guards_against_double_mint() {
-    let s = setup();
-    let borrower = Address::generate(&s.env);
-    let loan_id = draw_default_loan(&s, &borrower);
+fn record_zero_payment(s: &Setup, loan_id: u32) {
     let e = &s.env;
-
     let repayment = RepaymentData {
         offtaker_received: 10,
         senior_principal_repaid: 0,
@@ -466,57 +468,50 @@ fn mark_minted_guards_against_double_mint() {
         oet_alloc: 0,
     };
     exec_via_access_manager(
-        &s,
+        s,
         &s.servicer,
         "record_payment",
         vec![e, loan_id.into_val(e), repayment.into_val(e)],
     );
+}
+
+#[test]
+fn consume_yield_returns_repayment_and_guards_against_double_mint() {
+    let s = setup();
+    let borrower = Address::generate(&s.env);
+    let loan_id = draw_default_loan(&s, &borrower);
+    record_zero_payment(&s, loan_id);
 
     assert!(s.registry.can_yield_be_minted(&loan_id, &0));
-    exec_via_access_manager(
-        &s,
-        &s.servicer,
-        "mark_minted",
-        vec![e, loan_id.into_val(e), 0u32.into_val(e)],
-    );
+
+    let repayment = s.registry.consume_yield(&loan_id, &0);
+    assert_eq!(repayment.offtaker_received, 10);
+
     assert!(!s.registry.can_yield_be_minted(&loan_id, &0));
 }
 
 #[test]
 #[should_panic]
-fn mark_minted_twice_is_rejected() {
+fn consume_yield_twice_is_rejected() {
     let s = setup();
     let borrower = Address::generate(&s.env);
     let loan_id = draw_default_loan(&s, &borrower);
-    let e = &s.env;
+    record_zero_payment(&s, loan_id);
 
-    let repayment = RepaymentData {
-        offtaker_received: 10,
-        senior_principal_repaid: 0,
-        senior_interest: 0,
-        equity_distributed: 0,
-        mgmt_fee: 0,
-        perf_fee: 0,
-        oet_alloc: 0,
-    };
-    exec_via_access_manager(
-        &s,
-        &s.servicer,
-        "record_payment",
-        vec![e, loan_id.into_val(e), repayment.into_val(e)],
-    );
-    exec_via_access_manager(
-        &s,
-        &s.servicer,
-        "mark_minted",
-        vec![e, loan_id.into_val(e), 0u32.into_val(e)],
-    );
-    exec_via_access_manager(
-        &s,
-        &s.servicer,
-        "mark_minted",
-        vec![e, loan_id.into_val(e), 0u32.into_val(e)],
-    );
+    s.registry.consume_yield(&loan_id, &0);
+    s.registry.consume_yield(&loan_id, &0);
+}
+
+#[test]
+#[should_panic]
+fn consume_yield_rejects_non_yield_minter() {
+    let s = setup();
+    let borrower = Address::generate(&s.env);
+    let loan_id = draw_default_loan(&s, &borrower);
+    record_zero_payment(&s, loan_id);
+
+    s.env.mock_auths(&[]);
+    s.registry.consume_yield(&loan_id, &0);
 }
 
 #[test]

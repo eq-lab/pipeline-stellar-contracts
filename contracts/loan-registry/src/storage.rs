@@ -1,4 +1,4 @@
-use soroban_sdk::{contracttype, panic_with_error, Env};
+use soroban_sdk::{contracttype, panic_with_error, Address, Env};
 
 use crate::error::LoanRegistryError;
 use crate::types::{EconomicsEpoch, ImmutableLoanData, MutableLoanData, RepaymentData};
@@ -8,6 +8,8 @@ use crate::{ONE, YEAR};
 pub enum DataKey {
     /// The next loan ID to assign (also the count of loans drawn).
     NextLoanId,
+    /// Address allowed to call `consume_yield`.
+    YieldMinter,
     Immutable(u32),
     Mutable(u32),
     CumulativeRepayment(u32),
@@ -23,6 +25,14 @@ pub fn next_loan_id(e: &Env) -> u32 {
         .instance()
         .get(&DataKey::NextLoanId)
         .unwrap_or(0)
+}
+
+pub fn set_yield_minter(e: &Env, addr: &Address) {
+    e.storage().instance().set(&DataKey::YieldMinter, addr);
+}
+
+pub fn yield_minter(e: &Env) -> Option<Address> {
+    e.storage().instance().get(&DataKey::YieldMinter)
 }
 
 pub fn set_next_loan_id(e: &Env, id: u32) {
