@@ -4,9 +4,6 @@ version = "0.0.0"
 edition = "2021"
 publish = false
 
-# Test-only harness: it wires every contract into a single Env and exercises
-# end-to-end user flows. It produces no contract wasm, so `stellar contract
-# build` skips it.
 [lib]
 doctest = false
 

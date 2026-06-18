@@ -3,11 +3,9 @@ use soroban_sdk::{
     contract, contractimpl, panic_with_error, vec, Address, Env, IntoVal, Symbol, Val, Vec,
 };
 
-use access_manager::AccessManagerClient;
-use loan_registry::LoanRegistryClient;
-
 mod error;
 mod event;
+mod interface;
 mod storage;
 
 pub use error::YieldMinterError;
@@ -77,8 +75,15 @@ impl YieldMinter {
     pub fn mint_yield(e: &Env, caller: Address, loan_id: u32, repayment_id: u32) {
         Self::ensure_can_call(e, &caller, "mint_yield");
 
-        let registry = LoanRegistryClient::new(e, &store::loan_registry(e));
-        let repayment = registry.consume_yield(&loan_id, &repayment_id);
+        // Atomically claim the repayment's yield: the registry marks it minted
+        // (reverting on a second claim) and returns its data in one call. This
+        // contract is the registry's configured yield minter, so the call is
+        // direct (no access-manager relay).
+        let repayment: interface::RepaymentData = e.invoke_contract(
+            &store::loan_registry(e),
+            &Symbol::new(e, "consume_yield"),
+            vec![e, loan_id.into_val(e), repayment_id.into_val(e)],
+        );
 
         let s_plusd_amount = repayment.senior_interest;
         let treasury_amount = repayment.mgmt_fee + repayment.perf_fee + repayment.oet_alloc;
@@ -125,11 +130,16 @@ impl YieldMinter {
     /// manager; this contract holds none of its own.
     fn ensure_can_call(e: &Env, caller: &Address, function: &str) {
         caller.require_auth();
-        let manager = AccessManagerClient::new(e, &store::access_manager(e));
-        let outcome = manager.can_call(
-            caller,
-            &e.current_contract_address(),
-            &Symbol::new(e, function),
+        // AccessManager::can_call(caller, target, function) -> CanCall
+        let outcome: interface::CanCall = e.invoke_contract(
+            &store::access_manager(e),
+            &Symbol::new(e, "can_call"),
+            vec![
+                e,
+                caller.into_val(e),
+                e.current_contract_address().into_val(e),
+                Symbol::new(e, function).into_val(e),
+            ],
         );
         if !outcome.immediate {
             panic_with_error!(e, YieldMinterError::Unauthorized);
