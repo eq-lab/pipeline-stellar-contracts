@@ -4,8 +4,6 @@ version = "0.0.0"
 edition = "2021"
 publish = false
 
-# This is a shared library ("abstract contract" equivalent), not a deployable
-# contract, so it intentionally does NOT produce a `cdylib`/wasm artifact.
 [lib]
 crate-type = ["lib"]
 doctest = false
