@@ -1,0 +1,44 @@
+{
+  "account": "pipelineDeployerTestnet",
+  "operator": "",
+  "custodian": "",
+  "asset_code": "PLUSD",
+  "usdc": "",
+  "usdc_mock_code": "USDC",
+  "rpc_url": "",
+  "allowance_ttl": "518400",
+
+  "access_manager": {
+    "admin": ""
+  },
+  "deposit_manager": {
+    "admin": "",
+    "verifier": "GAMFLDPQ6NVSQKETQEO35DM2TKO75TBFUYHZFBHXN3UBISDTQCCUDOXG"
+  },
+  "withdrawal_queue": {
+    "admin": "",
+    "verifier": "GAMFLDPQ6NVSQKETQEO35DM2TKO75TBFUYHZFBHXN3UBISDTQCCUDOXG",
+    "approve_amount": "1000000000000000"
+  },
+  "staked_pl_usd": {
+    "admin": "",
+    "name": "Staked Pipeline USD",
+    "symbol": "sPLUSD",
+    "decimals_offset": "0"
+  },
+  "loan_registry": {
+    "name": "Pipeline Loan Registry",
+    "symbol": "PLLR"
+  },
+  "yield_minter": {
+    "treasury": ""
+  },
+
+  "access": {
+    "trustee": "",
+    "risk_council": "",
+    "mint_safe": "",
+    "guardian": "",
+    "risk_council_delay": "86400"
+  }
+}
