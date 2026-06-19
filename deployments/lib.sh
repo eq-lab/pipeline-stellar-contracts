@@ -1,80 +1,108 @@
 # Shared helpers for the deployment recipes. Sourced by justfile recipes.
-# Reads inputs from config.json; reads/writes deployed addresses in <network>.json.
+#
+# Everything is scoped to a network selected by the NETWORK env var (default
+# futurenet). Per-network inputs live in   networks/<network>/config.json   and
+# deployed addresses are read/written in   networks/<network>/addresses.json .
 # Requires: jq.
 
 LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CONFIG="$LIB_DIR/config.json"
+NETWORK="${NETWORK:-futurenet}"
+NET_DIR="$LIB_DIR/networks/$NETWORK"
+CONFIG="$NET_DIR/config.json"
+ADDRESSES="$NET_DIR/addresses.json"
 
-# cfg <key> [default]
-# Returns config.json[key]. An env var named after the UPPERCASED key overrides it
-# (e.g. `USDC=C... just deploy-deposit-manager`). Falls back to [default] when empty.
+# cfg <dotted.key> [default]
+# Returns config.json[key], where `key` may be a dotted path into a subconfig
+# (e.g. `deposit_manager.verifier`). An env var named after the UPPERCASED key
+# with dots turned into underscores overrides it (e.g. DEPOSIT_MANAGER_VERIFIER,
+# or USDC). Falls back to [default] when empty/absent.
 cfg() {
     local k="$1" def="${2:-}" env_k val
-    env_k=$(printf '%s' "$k" | tr '[:lower:]' '[:upper:]')
+    env_k=$(printf '%s' "$k" | tr 'a-z.' 'A-Z_')
     if [ -n "${!env_k:-}" ]; then printf '%s' "${!env_k}"; return; fi
-    val=$(jq -r --arg k "$k" '.[$k] // ""' "$CONFIG" 2>/dev/null)
+    val=$(jq -r --arg k "$k" 'getpath($k | split(".")) // "" | tostring' "$CONFIG" 2>/dev/null)
+    [ "$val" = "null" ] && val=""
     printf '%s' "${val:-$def}"
 }
 
-# addr <network> <key>
-# Returns a previously-saved deployed address, or empty string if not recorded yet.
+# addr <key>
+# Returns a previously-saved deployed address for the active network, or empty.
 addr() {
-    local net="$1" k="$2" file
-    file="$LIB_DIR/$net.json"
-    [ -f "$file" ] || return 0
-    jq -r --arg k "$k" '.[$k] // ""' "$file" 2>/dev/null
+    [ -f "$ADDRESSES" ] || return 0
+    jq -r --arg k "$1" '.[$k] // ""' "$ADDRESSES" 2>/dev/null
 }
 
-# latest_ledger <network>
-# Prints the current ledger sequence via soroban RPC (used for allowance expiration).
+# save_addr <key> <value>
+# Upserts key=value into the active network's addresses.json (created if absent).
+save_addr() {
+    local k="$1" v="$2" tmp
+    mkdir -p "$NET_DIR"
+    [ -f "$ADDRESSES" ] || echo '{}' > "$ADDRESSES"
+    tmp=$(mktemp)
+    jq --arg k "$k" --arg v "$v" '.[$k] = $v' "$ADDRESSES" > "$tmp" && mv "$tmp" "$ADDRESSES"
+    echo "  saved $k = $v -> ${ADDRESSES#"$LIB_DIR/"}"
+}
+
+# latest_ledger
+# Prints the current ledger sequence via soroban RPC (used for allowance expiry).
 # Uses config `rpc_url` if set, else a per-network default.
 latest_ledger() {
-    local net="$1" url
+    local url
     url=$(cfg rpc_url)
     if [ -z "$url" ]; then
-        case "$net" in
+        case "$NETWORK" in
             testnet)        url="https://soroban-testnet.stellar.org" ;;
             futurenet)      url="https://rpc-futurenet.stellar.org" ;;
-            mainnet|public) echo "set \"rpc_url\" in config.json for network '$net'" >&2; return 1 ;;
-            *)              echo "set \"rpc_url\" in config.json for network '$net'" >&2; return 1 ;;
+            *)              echo "set \"rpc_url\" in config.json for network '$NETWORK'" >&2; return 1 ;;
         esac
     fi
     curl -s -X POST "$url" -H 'Content-Type: application/json' \
         -d '{"jsonrpc":"2.0","id":1,"method":"getLatestLedger"}' | jq -r '.result.sequence'
 }
 
-# save_addr <network> <key> <value>
-# Upserts key=value into <network>.json (created if absent) and echoes what it wrote.
-save_addr() {
-    local net="$1" k="$2" v="$3" file tmp
-    file="$LIB_DIR/$net.json"
-    [ -f "$file" ] || echo '{}' > "$file"
-    tmp=$(mktemp)
-    jq --arg k "$k" --arg v "$v" '.[$k] = $v' "$file" > "$tmp" && mv "$tmp" "$file"
-    echo "  saved $k = $v -> ${file#"$LIB_DIR/"}"
-}
-
-# ── verifier signatures (deposit/withdrawal claims) ─────────────────────────
-# Managers gate claim_request on an ed25519 signature over a domain-separated digest
-# of (request_id, user, amount), checked against the on-chain `verifier` pubkey.
-# A Stellar key IS an ed25519 keypair, so we sign with a stellar-cli identity: the
-# contract computes the digest (so the encoding always matches), and we sign it with
-# the identity's key. The signer's pubkey must equal the manager's `verifier` — for
-# `playground` it does (its address decodes to the configured verifier).
-
-# strkey_to_seed <S...secret>
-# Decodes a Stellar ed25519 secret-seed strkey to its raw 32-byte seed (hex).
-strkey_to_seed() {
-    python3 - "$1" <<'PY'
-import sys, base64
-s = sys.argv[1]
-raw = base64.b32decode(s + "=" * ((8 - len(s) % 8) % 8))
-sys.stdout.write(raw[1:33].hex())   # drop version byte, take the 32-byte seed
-PY
+# submit <cmd...>
+# Submits a stellar-cli transaction, retrying on transient network errors —
+# sequence-number races, rate limiting, and timeouts that can occur when several
+# transactions are sent in quick succession from a single account. stdout is
+# passed through unchanged (so `id=$(submit stellar contract deploy ... | tail -n1)`
+# still works); only transient failures are retried, everything else fails fast.
+#   SUBMIT_RETRIES (default 8) and SUBMIT_DELAY seconds (default 6) tune it.
+submit() {
+    local n=1 max="${SUBMIT_RETRIES:-8}" delay="${SUBMIT_DELAY:-6}" out err rc tmp_err
+    tmp_err=$(mktemp)
+    while :; do
+        if out=$("$@" 2>"$tmp_err"); then
+            cat "$tmp_err" >&2
+            rm -f "$tmp_err"
+            printf '%s\n' "$out"
+            return 0
+        else
+            rc=$?    # capture here: $? after `fi` would be the if-compound's status (0)
+        fi
+        err=$(cat "$tmp_err")
+        if printf '%s' "$err" | grep -qiE 'not yet|finaliz|bad.?seq|txbadseq|try.?again|try_again_later|sequence|timed out|timeout|deadline|txtoolate|rate.?limit|\b(429|502|503|504)\b|submission failed|temporarily'; then
+            if [ "$n" -ge "$max" ]; then
+                echo "submit: still failing after $max attempts; giving up." >&2
+                printf '%s\n' "$err" >&2
+                rm -f "$tmp_err"
+                return "$rc"
+            fi
+            echo "submit: transient error (attempt $n/$max) — retrying in ${delay}s..." >&2
+            sleep "$delay"
+            n=$((n + 1))
+            continue
+        fi
+        # Non-transient failure: surface it and stop.
+        printf '%s\n' "$err" >&2
+        rm -f "$tmp_err"
+        return "$rc"
+    done
 }
 
 # strkey_to_pubkey <G...address>
 # Decodes a Stellar ed25519 account strkey to its raw 32-byte public key (hex).
+# Used to turn the configured `verifier` (a G-address) into the BytesN<32> the
+# managers expect.
 strkey_to_pubkey() {
     python3 - "$1" <<'PY'
 import sys, base64
@@ -82,60 +110,4 @@ s = sys.argv[1]
 raw = base64.b32decode(s + "=" * ((8 - len(s) % 8) % 8))
 sys.stdout.write(raw[1:33].hex())   # drop version byte, take the 32-byte pubkey
 PY
-}
-
-# _seed_pem <seed-hex> <out-pem>
-# Writes a PKCS#8 PEM for the ed25519 key with raw 32-byte seed `seed-hex`.
-# (302e0201...0420 is the fixed PKCS#8 header for an Ed25519 private key.)
-_seed_pem() {
-    printf '302e020100300506032b657004220420%s' "$1" | xxd -r -p | \
-        { printf -- '-----BEGIN PRIVATE KEY-----\n'; base64; printf -- '-----END PRIVATE KEY-----\n'; } > "$2"
-}
-
-# ed25519_pubkey <stellar-account>
-# Prints the raw 32-byte ed25519 public key (hex) of a stellar-cli identity.
-ed25519_pubkey() {
-    local pem; pem=$(mktemp)
-    _seed_pem "$(strkey_to_seed "$(stellar keys secret "$1")")" "$pem"
-    openssl pkey -in "$pem" -pubout -outform DER 2>/dev/null | tail -c 32 | xxd -p | tr -d '\n'
-    rm -f "$pem"
-}
-
-# sign_digest <stellar-account> <digest-hex>
-# Signs the raw 32-byte `digest` with the identity's ed25519 key using pure EdDSA
-# (RFC 8032) — identical to the contract's ed25519_verify. Prints the 64-byte sig (hex).
-sign_digest() {
-    local pem msg; pem=$(mktemp); msg=$(mktemp)
-    _seed_pem "$(strkey_to_seed "$(stellar keys secret "$1")")" "$pem"
-    printf '%s' "$2" | xxd -r -p > "$msg"   # real file: Ed25519 one-shot can't read stdin
-    openssl pkeyutl -sign -inkey "$pem" -rawin -in "$msg" | xxd -p | tr -d '\n'
-    rm -f "$pem" "$msg"
-}
-
-# sign_claim <manager-id> <network> <request_id> <signer-account>
-# Fetches the queued request, asks the manager for its claim digest, signs it with
-# `signer`, and prints the signature plus a ready-to-run claim_request invocation.
-# All on-chain reads are read-only (nothing is submitted).
-sign_claim() {
-    local id="$1" net="$2" rid="$3" signer="$4" acct req user amount claimed digest sig pubkey verifier
-    acct=$(cfg account)
-    req=$(stellar contract invoke --id "$id" --source-account "$acct" --network "$net" --send=no \
-            -- get_request --request_id "$rid")
-    user=$(printf '%s' "$req" | jq -r '.user')
-    amount=$(printf '%s' "$req" | jq -r '.amount')
-    claimed=$(printf '%s' "$req" | jq -r '.claimed')
-    if [ "$claimed" = "true" ]; then echo "WARNING: request $rid is already claimed" >&2; fi
-    digest=$(stellar contract invoke --id "$id" --source-account "$acct" --network "$net" --send=no \
-            -- digest --request_id "$rid" --sender "$user" --amount "$amount" | jq -r '.')
-    sig=$(sign_digest "$signer" "$digest")
-    pubkey=$(ed25519_pubkey "$signer")
-    verifier=$(stellar contract invoke --id "$id" --source-account "$acct" --network "$net" --send=no \
-            -- verifier | jq -r '.')
-    if [ "$pubkey" != "$verifier" ]; then
-        echo "WARNING: signer pubkey ($pubkey) != manager verifier ($verifier) — claim will fail" >&2
-    fi
-    echo "request $rid  user=$user  amount=$amount  digest=$digest"
-    echo "signature: $sig"
-    echo "claim:  stellar contract invoke --id $id --source-account $acct --network $net \\"
-    echo "            -- claim_request --request_id $rid --verifier_signature $sig"
 }
