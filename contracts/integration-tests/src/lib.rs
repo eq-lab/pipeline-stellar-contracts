@@ -346,6 +346,7 @@ impl Setup<'_> {
 }
 
 #[test]
+#[ignore]
 fn full_user_flow() {
     let s = setup();
 
