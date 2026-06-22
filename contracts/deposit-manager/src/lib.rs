@@ -1,29 +1,23 @@
 #![no_std]
 use soroban_sdk::{
-    contract, contractimpl, token::TokenClient, vec, Address, BytesN, Env, IntoVal, Symbol, Val,
-    Vec,
+    contract, contractimpl, panic_with_error, token::TokenClient, vec, Address, BytesN, Env,
+    IntoVal, Symbol, Val, Vec,
 };
-use stellar_access::access_control::{self as access_control, AccessControl};
+use stellar_access::ownable::{self, Ownable};
 use stellar_contract_utils::{
     pausable::{self as pausable, Pausable},
     upgradeable::{self as upgradeable, Upgradeable},
 };
-use stellar_macros::{only_role, when_not_paused};
+use stellar_macros::{only_owner, when_not_paused};
 
 use request_queue::{self, Request, RequestQueue};
 
-use crate::{
-    event::{CustodianSet, DepositRequested, VerifierSet},
-    storage::{access_manager, asset, custodian, set_custodian, share, DataKey},
-};
+use crate::{error::DepositManagerError, event::*, storage::*, types::*};
 
 mod error;
 mod event;
 mod storage;
-
-fn admin_role(e: &Env) -> Symbol {
-    Symbol::new(e, "DepositManagerAdmin")
-}
+mod types;
 
 /// Relays a privileged call on the `share` token through the access-manager.
 ///
@@ -31,7 +25,8 @@ fn admin_role(e: &Env) -> Symbol {
 /// holds a role on the manager that authorizes `function` on `share`, so the
 /// manager checks that role and then invokes the call on our behalf.
 fn access_manager_invoke(e: &Env, function: &str, args: Vec<Val>) {
-    let manager = access_manager(e);
+    let manager = ownable::get_owner(e)
+        .unwrap_or_else(|| panic_with_error!(e, DepositManagerError::NotInitialized));
     let caller = e.current_contract_address();
 
     // AccessManager::execute(target, function, args, caller)
@@ -53,24 +48,42 @@ pub struct DepositManager;
 impl DepositManager {
     pub fn __constructor(
         e: &Env,
-        admin: Address,
-        asset: Address,
-        share: Address,
-        custodian: Address,
         access_manager: Address,
-        verifier: BytesN<32>,
+        deposit_manager_config: DepositManagerConfig,
+        rate_limit_config: RateLimitConfig,
     ) {
-        e.storage().instance().set(&DataKey::Asset, &asset);
-        e.storage().instance().set(&DataKey::Share, &share);
-        e.storage().instance().set(&DataKey::Custodian, &custodian);
+        rate_limit_config.require_valid(e);
+
+        if deposit_manager_config.min_deposit <= 0
+            || deposit_manager_config.min_deposit > rate_limit_config.window_limit
+        {
+            panic_with_error!(e, DepositManagerError::WrongValue);
+        }
+
         e.storage()
             .instance()
-            .set(&DataKey::AccessManager, &access_manager);
+            .set(&DataKey::Asset, &deposit_manager_config.asset);
+        e.storage()
+            .instance()
+            .set(&DataKey::Share, &deposit_manager_config.share);
+        e.storage()
+            .instance()
+            .set(&DataKey::Custodian, &deposit_manager_config.custodian);
 
-        request_queue::set_verifier(e, &verifier);
+        request_queue::set_verifier(e, &deposit_manager_config.verifier);
 
-        access_control::set_admin(e, &admin);
-        access_control::grant_role_no_auth(e, &admin, &admin_role(e), &admin);
+        e.storage()
+            .instance()
+            .set(&DataKey::Window, &rate_limit_config.window);
+        e.storage()
+            .instance()
+            .set(&DataKey::Shift, &rate_limit_config.shift);
+        set_tx_limit(e, &rate_limit_config.tx_limit);
+        set_window_limit(e, &rate_limit_config.window_limit);
+
+        set_min_deposit(e, &deposit_manager_config.min_deposit);
+
+        ownable::set_owner(e, &access_manager);
     }
 
     pub fn asset(e: &Env) -> Address {
@@ -85,8 +98,17 @@ impl DepositManager {
         custodian(e)
     }
 
-    pub fn access_manager(e: &Env) -> Address {
-        access_manager(e)
+    pub fn min_deposit(e: &Env) -> i128 {
+        min_deposit(e)
+    }
+
+    pub fn rate_limit_config(e: &Env) -> RateLimitConfig {
+        RateLimitConfig {
+            tx_limit: tx_limit(e),
+            window_limit: window_limit(e),
+            window: window(e),
+            shift: shift(e),
+        }
     }
 
     pub fn deposit_request(e: &Env, request_id: u128) -> Request {
@@ -96,6 +118,11 @@ impl DepositManager {
     #[when_not_paused]
     pub fn request_deposit(e: &Env, sender: Address, amount: i128) -> u128 {
         sender.require_auth();
+
+        if amount == 0 || amount < min_deposit(e) {
+            panic_with_error!(e, DepositManagerError::LessThanMinDeposit);
+        }
+        Self::apply_rate_limits(e, amount);
 
         let asset = Self::asset(e);
         let custodian = Self::custodian(e);
@@ -134,18 +161,100 @@ impl DepositManager {
         request.amount
     }
 
-    #[only_role(caller, "DepositManagerAdmin")]
-    pub fn set_custodian(e: &Env, caller: Address, new_custodian: Address) {
+    #[only_owner]
+    pub fn set_custodian(e: &Env, new_custodian: Address) {
         set_custodian(e, &new_custodian);
 
         CustodianSet { new_custodian }.publish(e);
+    }
+
+    #[only_owner]
+    pub fn set_min_deposit(e: &Env, new_min_deposit: i128) {
+        if new_min_deposit < 0 {
+            panic_with_error!(e, DepositManagerError::WrongValue);
+        }
+
+        set_min_deposit(e, &new_min_deposit);
+
+        MinDepositSet { new_min_deposit }.publish(e);
+    }
+
+    #[only_owner]
+    pub fn increase_tx_limit(e: &Env, new_tx_limit: i128) {
+        // Must strictly increase and stay within the window limit.
+        if new_tx_limit <= tx_limit(e) || new_tx_limit > window_limit(e) {
+            panic_with_error!(e, DepositManagerError::WrongValue);
+        }
+
+        set_tx_limit(e, &new_tx_limit);
+
+        TxLimitIncreased { new_tx_limit }.publish(e);
+    }
+
+    #[only_owner]
+    pub fn decrease_tx_limit(e: &Env, new_tx_limit: i128) {
+        if new_tx_limit >= tx_limit(e) || new_tx_limit < 0 {
+            panic_with_error!(e, DepositManagerError::WrongValue);
+        }
+
+        set_tx_limit(e, &new_tx_limit);
+
+        TxLimitDecreased { new_tx_limit }.publish(e);
+    }
+
+    #[only_owner]
+    pub fn increase_window_limit(e: &Env, new_window_limit: i128) {
+        if new_window_limit <= window_limit(e) {
+            panic_with_error!(e, DepositManagerError::WrongValue);
+        }
+
+        set_window_limit(e, &new_window_limit);
+
+        WindowLimitIncreased { new_window_limit }.publish(e);
+    }
+
+    #[only_owner]
+    pub fn decrease_window_limit(e: &Env, new_window_limit: i128) {
+        if new_window_limit >= window_limit(e)
+            || new_window_limit <= 0
+            || new_window_limit < tx_limit(e)
+        {
+            panic_with_error!(e, DepositManagerError::WrongValue);
+        }
+
+        set_window_limit(e, &new_window_limit);
+
+        WindowLimitDecreased { new_window_limit }.publish(e);
+    }
+
+    fn apply_rate_limits(e: &Env, amount: i128) {
+        if tx_limit(e) < amount {
+            panic_with_error!(e, DepositManagerError::ExceedsTxLimit);
+        }
+
+        let window_cumulative_mint = current_window_cumulative_mint(e);
+
+        if window_cumulative_mint + amount > window_limit(e) {
+            panic_with_error!(e, DepositManagerError::ExceedsWindowLimit);
+        }
+
+        update_last_mint_timestamp(e);
+
+        let updated_window_cumulative_mint = window_cumulative_mint + amount;
+        set_window_cumulative_mint(e, &updated_window_cumulative_mint);
+
+        RateLimitApplied {
+            timestamp: e.ledger().timestamp(),
+            updated_window_cumulative_mint,
+        }
+        .publish(e);
     }
 }
 
 #[contractimpl(contracttrait)]
 impl RequestQueue for DepositManager {
-    #[only_role(caller, "DepositManagerAdmin")]
-    fn set_verifier(e: &Env, caller: Address, new_verifier: BytesN<32>) {
+    #[only_owner]
+    fn set_verifier(e: &Env, _caller: Address, new_verifier: BytesN<32>) {
         request_queue::set_verifier(e, &new_verifier);
 
         VerifierSet { new_verifier }.publish(e);
@@ -153,25 +262,25 @@ impl RequestQueue for DepositManager {
 }
 
 #[contractimpl(contracttrait)]
-impl AccessControl for DepositManager {}
+impl Ownable for DepositManager {}
 
 #[contractimpl(contracttrait)]
 impl Pausable for DepositManager {
-    #[only_role(caller, "DepositManagerAdmin")]
-    fn pause(e: &Env, caller: Address) {
+    #[only_owner]
+    fn pause(e: &Env, _caller: Address) {
         pausable::pause(e);
     }
 
-    #[only_role(caller, "DepositManagerAdmin")]
-    fn unpause(e: &Env, caller: Address) {
+    #[only_owner]
+    fn unpause(e: &Env, _caller: Address) {
         pausable::unpause(e);
     }
 }
 
 #[contractimpl]
 impl Upgradeable for DepositManager {
-    #[only_role(caller, "DepositManagerAdmin")]
-    fn upgrade(e: &Env, new_wasm_hash: BytesN<32>, caller: Address) {
+    #[only_owner]
+    fn upgrade(e: &Env, new_wasm_hash: BytesN<32>, _caller: Address) {
         upgradeable::upgrade(e, &new_wasm_hash);
     }
 }
