@@ -6,4 +6,6 @@ use soroban_sdk::contracterror;
 pub enum WithdrawalQueueError {
     NotInitialized = 1,
     TooEarly = 2,
+    InvalidRate = 3,
+    InvalidAmount = 4,
 }

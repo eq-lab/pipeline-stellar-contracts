@@ -1,12 +1,13 @@
 use soroban_sdk::{contracttype, panic_with_error, Address, Env};
 
-use crate::error::WithdrawalQueueError;
+use crate::{error::WithdrawalQueueError, RATE_ONE};
 
 #[contracttype]
 pub enum DataKey {
     Asset,
     Share,
     Custodian,
+    Rate,
     TotalQueued,
     TotalClaimed,
     Queued(u128),
@@ -82,4 +83,23 @@ pub fn set_custodian(e: &Env, new_custodian: &Address) {
     e.storage()
         .instance()
         .set(&DataKey::Custodian, new_custodian);
+}
+
+pub fn rate(e: &Env) -> i128 {
+    e.storage()
+        .instance()
+        .get(&DataKey::Rate)
+        .unwrap_or(RATE_ONE)
+}
+
+pub fn set_rate(e: &Env, new_rate: &i128) {
+    e.storage().instance().set(&DataKey::Rate, new_rate);
+}
+
+pub fn convert_to_assets(e: &Env, shares: i128) -> i128 {
+    shares * rate(e) / RATE_ONE
+}
+
+pub fn convert_to_shares(e: &Env, assets: i128) -> i128 {
+    assets * RATE_ONE / rate(e)
 }
