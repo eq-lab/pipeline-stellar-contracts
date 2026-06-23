@@ -3,11 +3,16 @@
 use super::*;
 use ed25519_dalek::{Signer, SigningKey};
 use request_queue::RequestQueueError;
-use soroban_sdk::{testutils::Address as _, Address, BytesN, Env, Symbol};
+use soroban_sdk::{testutils::Address as _, token::StellarAssetClient, Address, BytesN, Env};
+use stellar_contract_utils::pausable::PausableError;
+
+const ONE_TOKEN: i128 = 10_000_000;
+const USER_SHARES: i128 = 1_000 * ONE_TOKEN;
+const CUSTODIAN_FUNDING: i128 = 1_000_000 * ONE_TOKEN;
 
 struct Setup<'a> {
     env: Env,
-    admin: Address,
+    owner: Address,
     user: Address,
     custodian: Address,
     asset: StellarAssetClient<'a>,
@@ -18,9 +23,8 @@ struct Setup<'a> {
 
 fn setup<'a>() -> Setup<'a> {
     let env = Env::default();
-    env.mock_all_auths();
 
-    let admin = Address::generate(&env);
+    let owner = Address::generate(&env);
     let token_admin = Address::generate(&env);
     let user = Address::generate(&env);
     let custodian = Address::generate(&env);
@@ -38,7 +42,7 @@ fn setup<'a>() -> Setup<'a> {
     let contract_id = env.register(
         WithdrawalQueue,
         (
-            admin.clone(),
+            owner.clone(),
             asset_addr.clone(),
             share_addr.clone(),
             custodian.clone(),
@@ -46,11 +50,12 @@ fn setup<'a>() -> Setup<'a> {
         ),
     );
 
-    StellarAssetClient::new(&env, &share_addr).set_admin(&contract_id);
+    let share = StellarAssetClient::new(&env, &share_addr);
+    share.mock_all_auths().set_admin(&contract_id);
 
     let asset = StellarAssetClient::new(&env, &asset_addr);
-    asset.mint(&custodian, &i128::MAX);
-    asset.approve(
+    asset.mock_all_auths().mint(&custodian, &CUSTODIAN_FUNDING);
+    asset.mock_all_auths().approve(
         &custodian,
         &contract_id,
         &i128::MAX,
@@ -59,71 +64,103 @@ fn setup<'a>() -> Setup<'a> {
 
     Setup {
         env: env.clone(),
-        admin,
+        owner,
         user,
         custodian,
         asset,
-        share: StellarAssetClient::new(&env, &share_addr),
+        share,
         signing_key,
         client: WithdrawalQueueClient::new(&env, &contract_id),
     }
 }
 
-#[test]
-fn request_withdrawal_transfers_shares_and_records_request() {
-    let s = setup();
-    s.share.mint(&s.user, &1_000);
-
-    let mut requested_amount = 400;
-    let (mut request_id, mut queued) = s.client.request_withdrawal(&s.user, &requested_amount);
-
-    assert_eq!(request_id, 0);
-    assert_eq!(
-        TokenClient::new(&s.env, &s.share.address).balance(&s.client.address),
-        400
-    );
-    assert_eq!(
-        TokenClient::new(&s.env, &s.share.address).balance(&s.user),
-        600
-    );
-    assert_eq!(s.client.total_queued(), queued);
-    assert_eq!(s.client.total_claimed(), 0);
-    assert_eq!(s.client.withdrawal_request_queued(&request_id), queued);
-
-    let mut request = s.client.withdrawal_request(&request_id);
-    assert_eq!(request.user, s.user);
-    assert_eq!(request.amount, requested_amount);
-    assert!(!request.claimed);
-
-    requested_amount = 100;
-    (request_id, queued) = s.client.request_withdrawal(&s.user, &requested_amount);
-    assert_eq!(s.client.total_queued(), queued);
-    assert_eq!(s.client.total_claimed(), 0);
-    assert_eq!(
-        s.client.withdrawal_request_queued(&(request_id - 1)),
-        queued - requested_amount
-    );
-    assert_eq!(s.client.withdrawal_request_queued(&request_id), queued);
-
-    request = s.client.withdrawal_request(&request_id);
-    assert_eq!(request.user, s.user);
-    assert_eq!(request.amount, requested_amount);
-    assert!(!request.claimed);
+fn sign(s: &Setup, request_id: u128, amount: i128) -> BytesN<64> {
+    let digest = s.client.digest(&request_id, &s.user, &amount);
+    BytesN::from_array(&s.env, &s.signing_key.sign(&digest.to_array()).to_bytes())
 }
 
 #[test]
-fn claim_request_with_valid_signature_transfers_asset() {
+fn constructor() {
     let s = setup();
-    s.share.mint(&s.user, &1_000);
 
-    let requested_amount = 400;
-    let (request_id, _) = s.client.request_withdrawal(&s.user, &requested_amount);
+    assert_eq!(s.client.get_owner(), Some(s.owner.clone()));
+    assert_eq!(s.client.asset(), s.asset.address);
+    assert_eq!(s.client.share(), s.share.address);
+    assert_eq!(s.client.custodian(), s.custodian);
+    assert_eq!(s.client.rate(), RATE_ONE);
+    assert_eq!(s.client.total_queued(), 0);
+    assert_eq!(s.client.total_claimed(), 0);
+}
 
-    let digest = s.client.digest(&request_id, &s.user, &requested_amount);
-    let signature = s.signing_key.sign(&digest.to_array());
-    let sig = BytesN::from_array(&s.env, &signature.to_bytes());
+#[test]
+fn request_withdrawal() {
+    let s = setup();
+    s.share.mock_all_auths().mint(&s.user, &USER_SHARES);
 
+    let requested_amount = 400 * ONE_TOKEN;
+    let (request_id, queued) = s
+        .client
+        .mock_all_auths()
+        .request_withdrawal(&s.user, &requested_amount);
+
+    assert_eq!(request_id, 0);
+    assert_eq!(s.share.balance(&s.client.address), requested_amount);
+    assert_eq!(s.share.balance(&s.user), USER_SHARES - requested_amount);
+    assert_eq!(s.client.total_queued(), queued);
+    assert_eq!(s.client.total_claimed(), 0);
+    assert_eq!(s.client.withdrawal_request_queued(&request_id), queued);
+
+    let request = s.client.withdrawal_request(&request_id);
+    assert_eq!(request.user, s.user);
+    assert_eq!(request.amount, requested_amount);
+    assert!(!request.claimed);
+
+    let second_amount = 100 * ONE_TOKEN;
+    let (request_id_2, queued_2) = s
+        .client
+        .mock_all_auths()
+        .request_withdrawal(&s.user, &second_amount);
+    assert_eq!(s.client.total_queued(), queued_2);
+    assert_eq!(
+        s.client.withdrawal_request_queued(&request_id),
+        queued_2 - second_amount
+    );
+    assert_eq!(s.client.withdrawal_request_queued(&request_id_2), queued_2);
+}
+
+#[test]
+fn request_withdrawal_non_positive_amount() {
+    let s = setup();
+    s.share.mock_all_auths().mint(&s.user, &USER_SHARES);
+
+    assert_eq!(
+        s.client
+            .mock_all_auths()
+            .try_request_withdrawal(&s.user, &0),
+        Err(Ok(WithdrawalQueueError::InvalidAmount.into()))
+    );
+    assert_eq!(
+        s.client
+            .mock_all_auths()
+            .try_request_withdrawal(&s.user, &-1),
+        Err(Ok(WithdrawalQueueError::InvalidAmount.into()))
+    );
+}
+
+#[test]
+fn claim_request() {
+    let s = setup();
+    s.share.mock_all_auths().mint(&s.user, &USER_SHARES);
+
+    let requested_amount = 400 * ONE_TOKEN;
+    let (request_id, _) = s
+        .client
+        .mock_all_auths()
+        .request_withdrawal(&s.user, &requested_amount);
+
+    let sig = sign(&s, request_id, requested_amount);
     let claimed_amount = s.client.claim_request(&request_id, &sig);
+
     assert_eq!(claimed_amount, requested_amount);
     assert_eq!(s.client.total_queued(), requested_amount);
     assert_eq!(s.client.total_claimed(), requested_amount);
@@ -131,85 +168,204 @@ fn claim_request_with_valid_signature_transfers_asset() {
         s.client.withdrawal_request_queued(&request_id),
         requested_amount
     );
-
     assert_eq!(s.asset.balance(&s.user), requested_amount);
     assert!(s.client.withdrawal_request(&request_id).claimed);
 }
 
 #[test]
-fn claim_request_enforces_fifo_funding_gate() {
+fn claim_request_applies_rate() {
     let s = setup();
-    s.share.mint(&s.user, &1_000);
+    s.share.mock_all_auths().mint(&s.user, &USER_SHARES);
 
-    let asset = TokenClient::new(&s.env, &s.asset.address);
+    let new_rate = RATE_ONE / 2;
+    s.client.mock_all_auths().set_rate(&new_rate);
+    assert_eq!(s.client.rate(), new_rate);
+
+    let requested_amount = 400 * ONE_TOKEN;
+    let (request_id, _) = s
+        .client
+        .mock_all_auths()
+        .request_withdrawal(&s.user, &requested_amount);
+
+    let sig = sign(&s, request_id, requested_amount);
+    let claimed_amount = s.client.claim_request(&request_id, &sig);
+
+    assert_eq!(claimed_amount, requested_amount / 2);
+    assert_eq!(s.asset.balance(&s.user), requested_amount / 2);
+    assert_eq!(s.client.total_claimed(), requested_amount);
+    assert_eq!(s.share.balance(&s.client.address), 0);
+}
+
+#[test]
+fn claim_request_fifo() {
+    let s = setup();
+    s.share.mock_all_auths().mint(&s.user, &USER_SHARES);
+
+    let asset = &s.asset;
     let sink = Address::generate(&s.env);
-    asset.transfer(&s.custodian, &sink, &asset.balance(&s.custodian));
+    asset
+        .mock_all_auths()
+        .transfer(&s.custodian, &sink, &asset.balance(&s.custodian));
     assert_eq!(asset.balance(&s.custodian), 0);
 
-    let (request_id_0, queued_0) = s.client.request_withdrawal(&s.user, &300);
-    let (request_id_1, queued_1) = s.client.request_withdrawal(&s.user, &200);
-    assert_eq!(queued_0, 300);
-    assert_eq!(queued_1, 500);
+    let first_amount = 300 * ONE_TOKEN;
+    let second_amount = 200 * ONE_TOKEN;
+    let (request_id_0, queued_0) = s
+        .client
+        .mock_all_auths()
+        .request_withdrawal(&s.user, &first_amount);
+    let (request_id_1, queued_1) = s
+        .client
+        .mock_all_auths()
+        .request_withdrawal(&s.user, &second_amount);
+    assert_eq!(queued_0, first_amount);
+    assert_eq!(queued_1, first_amount + second_amount);
 
-    let sig_0 = {
-        let digest = s.client.digest(&request_id_0, &s.user, &300);
-        BytesN::from_array(&s.env, &s.signing_key.sign(&digest.to_array()).to_bytes())
-    };
-    let sig_1 = {
-        let digest = s.client.digest(&request_id_1, &s.user, &200);
-        BytesN::from_array(&s.env, &s.signing_key.sign(&digest.to_array()).to_bytes())
-    };
+    let sig_0 = sign(&s, request_id_0, first_amount);
+    let sig_1 = sign(&s, request_id_1, second_amount);
 
     assert_eq!(
         s.client.try_claim_request(&request_id_0, &sig_0),
         Err(Ok(WithdrawalQueueError::TooEarly.into()))
     );
 
-    s.asset.mint(&s.custodian, &300);
+    s.asset.mock_all_auths().mint(&s.custodian, &first_amount);
     assert_eq!(
         s.client.try_claim_request(&request_id_1, &sig_1),
         Err(Ok(WithdrawalQueueError::TooEarly.into()))
     );
 
-    assert_eq!(s.client.claim_request(&request_id_0, &sig_0), 300);
-    assert_eq!(s.client.total_claimed(), 300);
-    assert_eq!(s.asset.balance(&s.user), 300);
+    assert_eq!(s.client.claim_request(&request_id_0, &sig_0), first_amount);
+    assert_eq!(s.client.total_claimed(), first_amount);
+    assert_eq!(s.asset.balance(&s.user), first_amount);
 
     assert_eq!(
         s.client.try_claim_request(&request_id_1, &sig_1),
         Err(Ok(WithdrawalQueueError::TooEarly.into()))
     );
 
-    s.asset.mint(&s.custodian, &200);
-    assert_eq!(s.client.claim_request(&request_id_1, &sig_1), 200);
-    assert_eq!(s.client.total_claimed(), 500);
-    assert_eq!(s.asset.balance(&s.user), 500);
+    s.asset.mock_all_auths().mint(&s.custodian, &second_amount);
+    assert_eq!(s.client.claim_request(&request_id_1, &sig_1), second_amount);
+    assert_eq!(s.client.total_claimed(), first_amount + second_amount);
+    assert_eq!(s.asset.balance(&s.user), first_amount + second_amount);
 }
 
 #[test]
-#[should_panic]
+fn total_queued_and_claimed_track_shares_under_non_par_rate() {
+    let s = setup();
+    s.share.mock_all_auths().mint(&s.user, &USER_SHARES);
+
+    let new_rate = RATE_ONE / 2;
+    s.client.mock_all_auths().set_rate(&new_rate);
+
+    let sink = Address::generate(&s.env);
+    s.asset
+        .mock_all_auths()
+        .transfer(&s.custodian, &sink, &s.asset.balance(&s.custodian));
+    assert_eq!(s.asset.balance(&s.custodian), 0);
+
+    let first_shares = 300 * ONE_TOKEN;
+    let second_shares = 200 * ONE_TOKEN;
+    let (request_id_0, queued_0) = s
+        .client
+        .mock_all_auths()
+        .request_withdrawal(&s.user, &first_shares);
+    let (request_id_1, queued_1) = s
+        .client
+        .mock_all_auths()
+        .request_withdrawal(&s.user, &second_shares);
+
+    assert_eq!(queued_0, first_shares);
+    assert_eq!(queued_1, first_shares + second_shares);
+    assert_eq!(s.client.total_queued(), first_shares + second_shares);
+    assert_eq!(s.client.total_claimed(), 0);
+
+    let fund_0 = first_shares / 2;
+    let fund_1 = second_shares / 2;
+
+    let sig_0 = sign(&s, request_id_0, first_shares);
+    let sig_1 = sign(&s, request_id_1, second_shares);
+
+    assert!(!s.client.claimable(&request_id_0));
+    assert!(!s.client.claimable(&request_id_1));
+
+    s.asset.mock_all_auths().mint(&s.custodian, &fund_0);
+    assert!(s.client.claimable(&request_id_0));
+    assert!(!s.client.claimable(&request_id_1));
+
+    assert_eq!(s.client.claim_request(&request_id_0, &sig_0), fund_0);
+    assert_eq!(s.client.total_claimed(), first_shares);
+    assert_eq!(s.asset.balance(&s.user), fund_0);
+    assert!(!s.client.claimable(&request_id_0));
+
+    assert!(!s.client.claimable(&request_id_1));
+    s.asset.mock_all_auths().mint(&s.custodian, &fund_1);
+    assert!(s.client.claimable(&request_id_1));
+
+    assert_eq!(s.client.claim_request(&request_id_1, &sig_1), fund_1);
+    assert_eq!(s.client.total_claimed(), first_shares + second_shares);
+    assert_eq!(s.asset.balance(&s.user), fund_0 + fund_1);
+    assert_eq!(s.share.balance(&s.client.address), 0);
+}
+
+#[test]
+fn claimable_view() {
+    let s = setup();
+    s.share.mock_all_auths().mint(&s.user, &USER_SHARES);
+
+    assert!(!s.client.claimable(&0));
+
+    let sink = Address::generate(&s.env);
+    s.asset
+        .mock_all_auths()
+        .transfer(&s.custodian, &sink, &s.asset.balance(&s.custodian));
+
+    let requested_amount = 400 * ONE_TOKEN;
+    let (request_id, _) = s
+        .client
+        .mock_all_auths()
+        .request_withdrawal(&s.user, &requested_amount);
+
+    assert!(!s.client.claimable(&request_id));
+
+    s.asset
+        .mock_all_auths()
+        .mint(&s.custodian, &requested_amount);
+    assert!(s.client.claimable(&request_id));
+
+    let sig = sign(&s, request_id, requested_amount);
+    s.client.claim_request(&request_id, &sig);
+    assert!(!s.client.claimable(&request_id));
+}
+
+#[test]
 fn claim_request_rejects_bad_signature() {
     let s = setup();
-    s.share.mint(&s.user, &1_000);
-    let (request_id, _) = s.client.request_withdrawal(&s.user, &400);
+    s.share.mock_all_auths().mint(&s.user, &USER_SHARES);
 
-    let digest = s.client.digest(&request_id, &s.user, &999);
-    let signature = s.signing_key.sign(&digest.to_array());
-    let sig = BytesN::from_array(&s.env, &signature.to_bytes());
+    let requested_amount = 400 * ONE_TOKEN;
+    let (request_id, _) = s
+        .client
+        .mock_all_auths()
+        .request_withdrawal(&s.user, &requested_amount);
 
-    s.client.claim_request(&request_id, &sig);
+    let sig = sign(&s, request_id, requested_amount + 1);
+    assert!(s.client.try_verify_request(&request_id, &sig).is_err());
+    assert!(s.client.try_claim_request(&request_id, &sig).is_err());
 }
 
 #[test]
 fn claim_request_cannot_be_claimed_twice() {
     let s = setup();
-    s.share.mint(&s.user, &1_000);
-    let (request_id, _) = s.client.request_withdrawal(&s.user, &400);
+    s.share.mock_all_auths().mint(&s.user, &USER_SHARES);
 
-    let digest = s.client.digest(&request_id, &s.user, &400);
-    let signature = s.signing_key.sign(&digest.to_array());
-    let sig = BytesN::from_array(&s.env, &signature.to_bytes());
+    let requested_amount = 400 * ONE_TOKEN;
+    let (request_id, _) = s
+        .client
+        .mock_all_auths()
+        .request_withdrawal(&s.user, &requested_amount);
 
+    let sig = sign(&s, request_id, requested_amount);
     s.client.claim_request(&request_id, &sig);
 
     assert_eq!(
@@ -221,97 +377,107 @@ fn claim_request_cannot_be_claimed_twice() {
 #[test]
 fn verify_request_returns_digest_for_valid_signature() {
     let s = setup();
-    s.share.mint(&s.user, &1_000);
-    let (request_id, _) = s.client.request_withdrawal(&s.user, &400);
+    s.share.mock_all_auths().mint(&s.user, &USER_SHARES);
 
-    let digest = s.client.digest(&request_id, &s.user, &400);
-    let signature = s.signing_key.sign(&digest.to_array());
-    let sig = BytesN::from_array(&s.env, &signature.to_bytes());
+    let requested_amount = 400 * ONE_TOKEN;
+    let (request_id, _) = s
+        .client
+        .mock_all_auths()
+        .request_withdrawal(&s.user, &requested_amount);
 
+    let digest = s.client.digest(&request_id, &s.user, &requested_amount);
+    let sig = sign(&s, request_id, requested_amount);
     assert_eq!(s.client.verify_request(&request_id, &sig), digest);
 }
 
 #[test]
-fn getters_and_request_lookup() {
+fn set_custodian() {
     let s = setup();
-    s.share.mint(&s.user, &1_000);
-    let (request_id, _) = s.client.request_withdrawal(&s.user, &400);
+    let new_custodian = Address::generate(&s.env);
 
-    assert_eq!(s.client.custodian(), s.custodian);
-
-    let request = s.client.withdrawal_request(&request_id);
-    assert_eq!(request.user, s.user);
-    assert_eq!(request.amount, 400);
-    assert!(!request.claimed);
+    s.client.mock_all_auths().set_custodian(&new_custodian);
+    assert_eq!(s.client.custodian(), new_custodian);
 }
 
 #[test]
-fn set_custodian_and_verifier_redirect_withdrawals_and_signers() {
+fn set_verifier() {
     let s = setup();
-    s.share.mint(&s.user, &1_000);
-
-    let new_custodian = Address::generate(&s.env);
-    s.client.set_custodian(&s.admin, &new_custodian);
-    assert_eq!(s.client.custodian(), new_custodian);
 
     let new_key = SigningKey::from_bytes(&[9u8; 32]);
     let new_verifier = BytesN::from_array(&s.env, new_key.verifying_key().as_bytes());
-    s.client.set_verifier(&s.admin, &new_verifier);
+    s.client
+        .mock_all_auths()
+        .set_verifier(&s.owner, &new_verifier);
     assert_eq!(s.client.verifier(), new_verifier);
 }
 
 #[test]
-#[should_panic]
-fn set_custodian_rejects_caller_without_admin_role() {
+fn set_rate() {
     let s = setup();
-    let stranger = Address::generate(&s.env);
-    s.client
-        .set_custodian(&stranger, &Address::generate(&s.env));
+    let new_rate = RATE_ONE / 4;
+
+    s.client.mock_all_auths().set_rate(&new_rate);
+    assert_eq!(s.client.rate(), new_rate);
 }
 
 #[test]
-fn admin_can_delegate_admin_role() {
+fn set_rate_invalid_rates() {
     let s = setup();
-    let role = Symbol::new(&s.env, "WithdrawalQueueAdmin");
-    let delegate = Address::generate(&s.env);
 
-    s.client.grant_role(&delegate, &role, &s.admin);
-    assert!(s.client.has_role(&delegate, &role).is_some());
-
-    let new_custodian = Address::generate(&s.env);
-    s.client.set_custodian(&delegate, &new_custodian);
-    assert_eq!(s.client.custodian(), new_custodian);
+    assert_eq!(
+        s.client.mock_all_auths().try_set_rate(&RATE_ONE),
+        Err(Ok(WithdrawalQueueError::InvalidRate.into()))
+    );
+    assert_eq!(
+        s.client.mock_all_auths().try_set_rate(&(RATE_ONE + 1)),
+        Err(Ok(WithdrawalQueueError::InvalidRate.into()))
+    );
+    assert_eq!(
+        s.client.mock_all_auths().try_set_rate(&0),
+        Err(Ok(WithdrawalQueueError::InvalidRate.into()))
+    );
+    assert_eq!(
+        s.client.mock_all_auths().try_set_rate(&-1),
+        Err(Ok(WithdrawalQueueError::InvalidRate.into()))
+    );
 }
 
 #[test]
-#[should_panic]
-fn pause_rejects_caller_without_admin_role() {
+fn pauses() {
     let s = setup();
-    let stranger = Address::generate(&s.env);
-    s.client.pause(&stranger);
-}
+    s.share.mock_all_auths().mint(&s.user, &USER_SHARES);
 
-#[test]
-#[should_panic]
-fn request_withdrawal_blocked_while_paused() {
-    let s = setup();
-    s.share.mint(&s.user, &1_000);
-
-    s.client.pause(&s.admin);
+    s.client.mock_all_auths().pause(&s.owner);
     assert!(s.client.paused());
 
-    s.client.request_withdrawal(&s.user, &400);
+    let requested_amount = 400 * ONE_TOKEN;
+    assert_eq!(
+        s.client.try_request_withdrawal(&s.user, &requested_amount),
+        Err(Ok(PausableError::EnforcedPause.into()))
+    );
+
+    s.client.mock_all_auths().unpause(&s.owner);
+    assert!(!s.client.paused());
+
+    let (request_id, _) = s
+        .client
+        .mock_all_auths()
+        .request_withdrawal(&s.user, &requested_amount);
+    assert_eq!(request_id, 0);
 }
 
 #[test]
-fn unpause_restores_withdrawals() {
+fn only_owner_methods_reject_missing_owner_auth() {
     let s = setup();
-    s.share.mint(&s.user, &1_000);
 
-    s.client.pause(&s.admin);
-    s.client.unpause(&s.admin);
-    assert!(!s.client.paused());
+    let new_custodian = Address::generate(&s.env);
+    let new_verifier = BytesN::from_array(&s.env, &[0u8; 32]);
+    let wasm_hash = BytesN::from_array(&s.env, &[0u8; 32]);
 
-    let (request_id, _) = s.client.request_withdrawal(&s.user, &400);
-    assert_eq!(request_id, 0);
+    assert!(s.client.try_set_custodian(&new_custodian).is_err());
+    assert!(s.client.try_set_rate(&(RATE_ONE / 2)).is_err());
+    assert!(s.client.try_set_verifier(&s.owner, &new_verifier).is_err());
+    assert!(s.client.try_pause(&s.owner).is_err());
+    assert!(s.client.try_unpause(&s.owner).is_err());
+    assert!(s.client.try_upgrade(&wasm_hash, &s.owner).is_err());
 }

@@ -24,3 +24,9 @@ pub struct VerifierSet {
     #[topic]
     pub new_verifier: BytesN<32>,
 }
+
+#[contractevent]
+#[derive(Clone)]
+pub struct RateSet {
+    pub new_rate: i128,
+}
