@@ -1,5 +1,7 @@
 #![no_std]
-use soroban_sdk::{contract, contractimpl, panic_with_error, Address, Env, Symbol, Val, Vec};
+use soroban_sdk::{
+    contract, contractimpl, panic_with_error, Address, BytesN, Env, Symbol, Val, Vec,
+};
 
 mod error;
 mod event;
@@ -95,6 +97,31 @@ impl AccessManager {
 
     pub fn get_target_admin_delay(e: &Env, target: Address) -> u32 {
         store::get_target_admin_delay(e, &target)
+    }
+
+    /// Returns the operation id (a hash over `caller`, `target`, `function` and
+    /// `args`) used to schedule, execute and cancel a delayed call.
+    pub fn hash_operation(
+        e: &Env,
+        caller: Address,
+        target: Address,
+        function: Symbol,
+        args: Vec<Val>,
+    ) -> BytesN<32> {
+        store::hash_operation(e, &caller, &target, &function, &args)
+    }
+
+    /// Returns the timestamp at which the operation `id` becomes executable, or
+    /// `0` if it is not currently scheduled (never scheduled, already executed,
+    /// canceled, or expired).
+    pub fn get_schedule(e: &Env, id: BytesN<32>) -> u64 {
+        store::get_schedule(e, &id)
+    }
+
+    /// Returns the latest nonce assigned to operation `id` (`0` if it was never
+    /// scheduled).
+    pub fn get_nonce(e: &Env, id: BytesN<32>) -> u32 {
+        store::get_nonce(e, &id)
     }
 
     // ################## ROLE MANAGEMENT ##################
@@ -246,19 +273,101 @@ impl AccessManager {
 
     // ################## EXECUTION ##################
 
+    /// Schedules a delayed call to `function` on `target` with `args`, on behalf
+    /// of `caller`, so it can later be run through [`AccessManager::execute`]
+    /// once the caller's execution delay has elapsed.
+    ///
+    /// `when` is the desired execution timestamp; pass `0` to schedule at the
+    /// earliest permitted time (`now + execution_delay`). Returns the operation
+    /// id and its nonce.
+    ///
+    /// # Errors
+    ///
+    /// * [`AccessManagerError::TargetClosed`] - The target is closed.
+    /// * [`AccessManagerError::Unauthorized`] - The caller is not a member of
+    ///   the required role, or holds it with no execution delay (in which case
+    ///   it can call [`AccessManager::execute`] directly without scheduling).
+    /// * [`AccessManagerError::InvalidScheduleTime`] - `when` is earlier than
+    ///   `now + execution_delay`.
+    /// * [`AccessManagerError::OperationAlreadyScheduled`] - An identical
+    ///   operation is already scheduled and still pending.
+    pub fn schedule(
+        e: &Env,
+        target: Address,
+        function: Symbol,
+        args: Vec<Val>,
+        when: u64,
+        caller: Address,
+    ) -> (BytesN<32>, u32) {
+        caller.require_auth();
+
+        if store::is_target_closed(e, &target) {
+            panic_with_error!(e, AccessManagerError::TargetClosed);
+        }
+
+        let outcome = store::can_call(e, &caller, &target, &function);
+        // Only delayed members schedule; an immediate caller (delay 0) has
+        // nothing to schedule and a non-member is not allowed to.
+        if outcome.delay == 0 {
+            panic_with_error!(e, AccessManagerError::Unauthorized);
+        }
+
+        let min_when = e.ledger().timestamp() + outcome.delay;
+        let when = if when == 0 {
+            min_when
+        } else if when < min_when {
+            panic_with_error!(e, AccessManagerError::InvalidScheduleTime);
+        } else {
+            when
+        };
+
+        let id = store::hash_operation(e, &caller, &target, &function, &args);
+
+        // Reject a duplicate that is still pending; reuse the nonce otherwise so
+        // it keeps increasing monotonically across re-schedules.
+        let prev_nonce = match store::get_schedule_entry(e, &id) {
+            Some(s) if s.timepoint != 0 && !store::is_expired(e, s.timepoint) => {
+                panic_with_error!(e, AccessManagerError::OperationAlreadyScheduled);
+            }
+            Some(s) => s.nonce,
+            None => 0,
+        };
+        let nonce = prev_nonce + 1;
+        store::set_schedule_entry(e, &id, when, nonce);
+
+        event::OperationScheduled {
+            operation_id: id.clone(),
+            caller,
+            nonce,
+            when,
+            target,
+            function,
+        }
+        .publish(e);
+
+        (id, nonce)
+    }
+
     /// Relays a call to `function` on `target` with `args`, on behalf of
     /// `caller`, returning the target's return value.
     ///
     /// `caller` must currently be allowed to call the function (see
     /// [`AccessManager::can_call`]). Because the manager is the owner/admin of
-    /// `target`, the target authorizes the relayed call.
+    /// `target`, the target authorizes the relayed call. If the caller holds the
+    /// required role behind a non-zero execution delay, the call must have been
+    /// scheduled via [`AccessManager::schedule`] and its delay must have elapsed;
+    /// the matching scheduled operation is consumed.
     ///
     /// # Errors
     ///
     /// * [`AccessManagerError::TargetClosed`] - The target is closed.
-    /// * [`AccessManagerError::ExecutionDelayRequired`] - The caller holds the
-    ///   required role only behind a non-zero execution delay (unsupported).
     /// * [`AccessManagerError::Unauthorized`] - The caller lacks the role.
+    /// * [`AccessManagerError::OperationNotScheduled`] - The caller has an
+    ///   execution delay but no matching scheduled operation.
+    /// * [`AccessManagerError::OperationNotReady`] - The scheduled operation's
+    ///   delay has not yet elapsed.
+    /// * [`AccessManagerError::OperationExpired`] - The scheduled operation has
+    ///   expired and must be scheduled again.
     pub fn execute(
         e: &Env,
         target: Address,
@@ -273,7 +382,10 @@ impl AccessManager {
             if store::is_target_closed(e, &target) {
                 panic_with_error!(e, AccessManagerError::TargetClosed);
             } else if outcome.delay > 0 {
-                panic_with_error!(e, AccessManagerError::ExecutionDelayRequired);
+                // Delayed member: a matching operation must have been scheduled
+                // and become ready. Consuming it enforces the delay.
+                let id = store::hash_operation(e, &caller, &target, &function, &args);
+                Self::consume_scheduled(e, &id);
             } else {
                 panic_with_error!(e, AccessManagerError::Unauthorized);
             }
@@ -291,7 +403,73 @@ impl AccessManager {
         result
     }
 
+    /// Cancels the scheduled operation identified by `(caller, target, function,
+    /// args)`. `canceller` must be the operation's scheduler (`caller`), an
+    /// effective `ADMIN_ROLE` member, or an effective member of the guardian
+    /// role of the function's required role. Returns the canceled nonce.
+    ///
+    /// # Errors
+    ///
+    /// * [`AccessManagerError::OperationNotScheduled`] - No pending operation
+    ///   exists for the given parameters.
+    /// * [`AccessManagerError::UnauthorizedCancel`] - `canceller` is not allowed
+    ///   to cancel the operation.
+    pub fn cancel(
+        e: &Env,
+        target: Address,
+        function: Symbol,
+        args: Vec<Val>,
+        caller: Address,
+        canceller: Address,
+    ) -> u32 {
+        canceller.require_auth();
+
+        let id = store::hash_operation(e, &caller, &target, &function, &args);
+        let nonce = match store::get_schedule_entry(e, &id) {
+            Some(s) if s.timepoint != 0 => s.nonce,
+            _ => panic_with_error!(e, AccessManagerError::OperationNotScheduled),
+        };
+
+        if canceller != caller {
+            let is_admin = store::role_status(e, &canceller, &store::admin_role(e)).is_member;
+            let role = store::get_target_function_role(e, &target, &function);
+            let guardian = store::get_role_guardian(e, &role);
+            let is_guardian = store::role_status(e, &canceller, &guardian).is_member;
+            if !is_admin && !is_guardian {
+                panic_with_error!(e, AccessManagerError::UnauthorizedCancel);
+            }
+        }
+
+        // Clear the timepoint but retain the nonce for monotonicity.
+        store::set_schedule_entry(e, &id, 0, nonce);
+        event::OperationCanceled {
+            operation_id: id,
+            nonce,
+        }
+        .publish(e);
+
+        nonce
+    }
+
     // ################## INTERNAL ##################
+
+    /// Consumes the ready scheduled operation `id`, clearing its timepoint.
+    /// Panics if the operation is missing, not yet ready, or expired.
+    fn consume_scheduled(e: &Env, id: &BytesN<32>) -> u32 {
+        match store::get_schedule_entry(e, id) {
+            Some(s) if s.timepoint != 0 => {
+                if e.ledger().timestamp() < s.timepoint {
+                    panic_with_error!(e, AccessManagerError::OperationNotReady);
+                }
+                if store::is_expired(e, s.timepoint) {
+                    panic_with_error!(e, AccessManagerError::OperationExpired);
+                }
+                store::set_schedule_entry(e, id, 0, s.nonce);
+                s.nonce
+            }
+            _ => panic_with_error!(e, AccessManagerError::OperationNotScheduled),
+        }
+    }
 
     /// Panics unless `caller` is an effective member of `ADMIN_ROLE`.
     fn ensure_admin(e: &Env, caller: &Address) {

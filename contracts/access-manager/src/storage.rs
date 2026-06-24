@@ -1,10 +1,15 @@
-use soroban_sdk::{contracttype, Address, Env, Symbol};
+use soroban_sdk::{contracttype, xdr::ToXdr, Address, BytesN, Env, Symbol, Val, Vec};
 
 // ################## CONSTANTS ##################
 
 const DAY_IN_LEDGERS: u32 = 17280;
 pub const EXTEND_AMOUNT: u32 = 90 * DAY_IN_LEDGERS;
 pub const TTL_THRESHOLD: u32 = EXTEND_AMOUNT - DAY_IN_LEDGERS;
+
+/// How long (seconds) a scheduled operation stays executable after it becomes
+/// ready before it expires and must be scheduled again. Mirrors the one-week
+/// expiration of OpenZeppelin's `AccessManager`.
+pub const EXPIRATION: u64 = 7 * 24 * 60 * 60;
 
 /// The super-role. Members of `ADMIN_ROLE` can administer every role and every
 /// target. It is the default admin of every role and the default required role
@@ -61,10 +66,36 @@ pub struct CanCall {
     pub delay: u64,
 }
 
+/// A scheduled, delayed operation awaiting execution.
+#[contracttype]
+#[derive(Clone)]
+pub struct Schedule {
+    /// Ledger timestamp (seconds) at which the operation becomes executable. A
+    /// value of `0` marks a slot that has been executed or canceled while
+    /// retaining its `nonce`.
+    pub timepoint: u64,
+    /// Monotonic counter incremented each time this operation id is scheduled,
+    /// distinguishing successive schedules of identical parameters.
+    pub nonce: u32,
+}
+
+/// The (caller, target, function, args) tuple that uniquely identifies a
+/// schedulable operation. Hashed to produce the operation id.
+#[contracttype]
+#[derive(Clone)]
+pub struct Operation {
+    pub caller: Address,
+    pub target: Address,
+    pub function: Symbol,
+    pub args: Vec<Val>,
+}
+
 #[contracttype]
 pub enum DataKey {
     /// (account, role) -> Membership
     RoleMember(Address, Symbol),
+    /// operation id -> Schedule
+    ScheduledOp(BytesN<32>),
     /// role -> admin role (who may grant/revoke `role`)
     RoleAdmin(Symbol),
     /// role -> guardian role (reserved for cancelling scheduled operations)
@@ -241,4 +272,64 @@ pub fn can_call(e: &Env, caller: &Address, target: &Address, function: &Symbol) 
         immediate: status.execution_delay == 0,
         delay: status.execution_delay,
     }
+}
+
+// ################## SCHEDULING ##################
+
+/// Deterministic identifier of the operation `caller` wants to run: a hash over
+/// `(caller, target, function, args)`. The caller is part of the preimage so
+/// that two accounts scheduling the same call get distinct ids.
+pub fn hash_operation(
+    e: &Env,
+    caller: &Address,
+    target: &Address,
+    function: &Symbol,
+    args: &Vec<Val>,
+) -> BytesN<32> {
+    let operation = Operation {
+        caller: caller.clone(),
+        target: target.clone(),
+        function: function.clone(),
+        args: args.clone(),
+    };
+    e.crypto().sha256(&operation.to_xdr(e)).into()
+}
+
+/// Whether a non-zero `timepoint` lies far enough in the past that its
+/// operation can no longer be executed.
+pub fn is_expired(e: &Env, timepoint: u64) -> bool {
+    timepoint != 0 && e.ledger().timestamp() >= timepoint + EXPIRATION
+}
+
+pub fn get_schedule_entry(e: &Env, id: &BytesN<32>) -> Option<Schedule> {
+    let key = DataKey::ScheduledOp(id.clone());
+    e.storage().persistent().get(&key).inspect(|_| {
+        e.storage()
+            .persistent()
+            .extend_ttl(&key, TTL_THRESHOLD, EXTEND_AMOUNT)
+    })
+}
+
+pub fn set_schedule_entry(e: &Env, id: &BytesN<32>, timepoint: u64, nonce: u32) {
+    let key = DataKey::ScheduledOp(id.clone());
+    e.storage()
+        .persistent()
+        .set(&key, &Schedule { timepoint, nonce });
+    e.storage()
+        .persistent()
+        .extend_ttl(&key, TTL_THRESHOLD, EXTEND_AMOUNT);
+}
+
+/// The timepoint at which operation `id` becomes (or became) executable, or `0`
+/// if it is not scheduled or has expired.
+pub fn get_schedule(e: &Env, id: &BytesN<32>) -> u64 {
+    match get_schedule_entry(e, id) {
+        Some(s) if s.timepoint != 0 && !is_expired(e, s.timepoint) => s.timepoint,
+        _ => 0,
+    }
+}
+
+/// The latest nonce assigned to operation `id` (`0` if it was never scheduled).
+pub fn get_nonce(e: &Env, id: &BytesN<32>) -> u32 {
+    get_schedule_entry(e, id).map_or(0, |s| s.nonce)
 }
