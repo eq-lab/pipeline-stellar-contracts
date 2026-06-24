@@ -1,4 +1,4 @@
-use soroban_sdk::{contractevent, Address, Symbol};
+use soroban_sdk::{contractevent, Address, BytesN, Symbol};
 
 /// Emitted when a role is granted to an account (or its parameters updated).
 ///
@@ -114,4 +114,33 @@ pub struct OperationExecuted {
     pub function: Symbol,
     #[topic]
     pub caller: Address,
+}
+
+/// Emitted when a delayed operation is scheduled for later execution.
+///
+/// * topics - `["operation_scheduled", operation_id: BytesN<32>, caller: Address]`
+/// * data - `[nonce: u32, when: u64, target: Address, function: Symbol]`
+#[contractevent]
+#[derive(Clone)]
+pub struct OperationScheduled {
+    #[topic]
+    pub operation_id: BytesN<32>,
+    #[topic]
+    pub caller: Address,
+    pub nonce: u32,
+    pub when: u64,
+    pub target: Address,
+    pub function: Symbol,
+}
+
+/// Emitted when a scheduled operation is canceled before execution.
+///
+/// * topics - `["operation_canceled", operation_id: BytesN<32>]`
+/// * data - `[nonce: u32]`
+#[contractevent]
+#[derive(Clone)]
+pub struct OperationCanceled {
+    #[topic]
+    pub operation_id: BytesN<32>,
+    pub nonce: u32,
 }
