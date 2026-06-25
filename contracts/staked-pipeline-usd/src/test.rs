@@ -1,8 +1,9 @@
 #![cfg(test)]
 extern crate std;
 
+use access_manager::AccessManager;
 use soroban_sdk::{
-    contract, contractimpl, testutils::Address as _, Address, Env, MuxedAddress, String,
+    contract, contractimpl, testutils::Address as _, Address, BytesN, Env, MuxedAddress, String,
 };
 use stellar_tokens::fungible::{Base, FungibleToken};
 
@@ -36,20 +37,22 @@ impl FungibleToken for PLUsdMock {
 fn setup<'a>() -> (
     Env,
     Address,
+    Address,
     PLUsdMockClient<'a>,
     StakedPipelineUSDClient<'a>,
 ) {
     let e = Env::default();
     e.mock_all_auths();
 
-    let admin = Address::generate(&e);
-    let pl_usd_addr = e.register(PLUsdMock, (admin.clone(), INITIAL_SUPPLY));
+    let access_manager = e.register(AccessManager, (Address::generate(&e),));
+    let funder = Address::generate(&e);
+    let pl_usd_addr = e.register(PLUsdMock, (funder.clone(), INITIAL_SUPPLY));
     let pl_usd = PLUsdMockClient::new(&e, &pl_usd_addr);
 
     let vault_addr = e.register(
         StakedPipelineUSD,
         (
-            admin.clone(),
+            access_manager.clone(),
             String::from_str(&e, "sPLUSD"),
             String::from_str(&e, "PLUSD"),
             pl_usd_addr.clone(),
@@ -58,12 +61,13 @@ fn setup<'a>() -> (
     );
     let vault = StakedPipelineUSDClient::new(&e, &vault_addr);
 
-    (e, admin, pl_usd, vault)
+    (e, access_manager, funder, pl_usd, vault)
 }
 
 #[test]
 fn staked_pl_usd_initialization() {
-    let (_e, _admin, pl_usd, staked_pl_usd) = setup();
+    let (_e, access_manager, _, pl_usd, staked_pl_usd) = setup();
+    assert_eq!(staked_pl_usd.get_owner(), Some(access_manager));
     assert_eq!(staked_pl_usd.query_asset(), pl_usd.address);
     assert_eq!(staked_pl_usd.decimals(), ASSET_DECIMALS + DECIMALS_OFFSET);
     assert_eq!(staked_pl_usd.total_supply(), 0);
@@ -72,11 +76,11 @@ fn staked_pl_usd_initialization() {
 
 #[test]
 fn deposit_mints_shares() {
-    let (e, admin, pl_usd, staked_pl_usd) = setup();
+    let (e, _owner, funder, pl_usd, staked_pl_usd) = setup();
     let user = Address::generate(&e);
     let amount: i128 = 100 * 10i128.pow(ASSET_DECIMALS);
 
-    pl_usd.transfer(&admin, &user, &amount);
+    pl_usd.transfer(&funder, &user, &amount);
     let shares = staked_pl_usd.deposit(&amount, &user, &user, &user);
 
     assert_eq!(staked_pl_usd.balance(&user), shares);
@@ -87,11 +91,11 @@ fn deposit_mints_shares() {
 
 #[test]
 fn withdraw_burns_shares_and_returns_assets() {
-    let (e, admin, pl_usd, staked_pl_usd) = setup();
+    let (e, _owner, funder, pl_usd, staked_pl_usd) = setup();
     let user = Address::generate(&e);
     let amount: i128 = 100 * 10i128.pow(ASSET_DECIMALS);
 
-    pl_usd.transfer(&admin, &user, &amount);
+    pl_usd.transfer(&funder, &user, &amount);
     staked_pl_usd.deposit(&amount, &user, &user, &user);
 
     let half = amount / 2;
@@ -99,4 +103,19 @@ fn withdraw_burns_shares_and_returns_assets() {
 
     assert_eq!(pl_usd.balance(&user), half);
     assert_eq!(staked_pl_usd.total_assets(), amount - half);
+}
+
+#[test]
+fn constructor_sets_owner() {
+    let (_e, owner, _funder, _pl_usd, staked_pl_usd) = setup();
+    assert_eq!(staked_pl_usd.get_owner(), Some(owner));
+}
+
+#[test]
+fn upgrade_requires_owner_auth() {
+    let (e, owner, _funder, _pl_usd, staked_pl_usd) = setup();
+    let wasm_hash = BytesN::from_array(&e, &[0u8; 32]);
+
+    e.mock_auths(&[]);
+    assert!(staked_pl_usd.try_upgrade(&wasm_hash, &owner).is_err());
 }
