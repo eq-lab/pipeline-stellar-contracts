@@ -1,10 +1,11 @@
 #![cfg(test)]
-use access_manager::{AccessManager, AccessManagerClient};
+use access_manager::{AccessManager, AccessManagerClient, AccessManagerError};
 use soroban_sdk::{
     symbol_short,
     testutils::{Address as _, Ledger as _},
     vec, Address, Env, IntoVal, String, Symbol, TryFromVal, Val, Vec,
 };
+use stellar_contract_utils::pausable::PausableError;
 
 use super::*;
 
@@ -171,89 +172,87 @@ fn draw_loan_mints_and_records_state() {
 }
 
 #[test]
-#[should_panic]
 fn draw_loan_rejects_low_ccr() {
     let s = setup();
     let borrower = Address::generate(&s.env);
-    let e = &s.env;
-    exec_via_access_manager(
-        &s,
-        &s.servicer,
-        "draw_loan",
-        vec![
-            e,
-            borrower.into_val(e),
-            String::from_str(e, DEFAULT_METADATA_URI).into_val(e),
-            default_economics().into_val(e),
-            (DEFAULT_CCR - 1).into_val(e),
-            default_location(e).into_val(e),
-        ],
+    assert_eq!(
+        s.registry.try_draw_loan(
+            &borrower,
+            &String::from_str(&s.env, DEFAULT_METADATA_URI),
+            &default_economics(),
+            &(DEFAULT_CCR - 1),
+            &default_location(&s.env),
+        ),
+        Err(Ok(LoanRegistryError::LowCcr.into()))
     );
 }
 
 #[test]
-#[should_panic]
 fn draw_loan_rejects_mismatched_tranches() {
     let s = setup();
     let borrower = Address::generate(&s.env);
-    let e = &s.env;
     let mut bad = default_economics();
     bad.original_equity_tranche += 1;
-    exec_via_access_manager(
-        &s,
-        &s.servicer,
-        "draw_loan",
-        vec![
-            e,
-            borrower.into_val(e),
-            String::from_str(e, DEFAULT_METADATA_URI).into_val(e),
-            bad.into_val(e),
-            DEFAULT_CCR.into_val(e),
-            default_location(e).into_val(e),
-        ],
+    assert_eq!(
+        s.registry.try_draw_loan(
+            &borrower,
+            &String::from_str(&s.env, DEFAULT_METADATA_URI),
+            &bad,
+            &DEFAULT_CCR,
+            &default_location(&s.env),
+        ),
+        Err(Ok(LoanRegistryError::InvalidTranches.into()))
     );
 }
 
 #[test]
-#[should_panic]
 fn caller_without_role_cannot_draw() {
     let s = setup();
     let stranger = Address::generate(&s.env);
     let borrower = Address::generate(&s.env);
     let e = &s.env;
-    exec_via_access_manager(
-        &s,
-        &stranger,
-        "draw_loan",
-        vec![
-            e,
-            borrower.into_val(e),
-            String::from_str(e, DEFAULT_METADATA_URI).into_val(e),
-            default_economics().into_val(e),
-            DEFAULT_CCR.into_val(e),
-            default_location(e).into_val(e),
-        ],
+    assert_eq!(
+        s.access_manager
+            .try_execute(
+                &s.registry.address,
+                &Symbol::new(e, "draw_loan"),
+                &vec![
+                    e,
+                    borrower.into_val(e),
+                    String::from_str(e, DEFAULT_METADATA_URI).into_val(e),
+                    default_economics().into_val(e),
+                    DEFAULT_CCR.into_val(e),
+                    default_location(e).into_val(e),
+                ],
+                &stranger,
+            )
+            .err(),
+        Some(Ok(AccessManagerError::Unauthorized.into()))
     );
 }
 
 #[test]
-#[should_panic]
 fn transfer_is_blocked() {
     let s = setup();
     let borrower = Address::generate(&s.env);
     let other = Address::generate(&s.env);
     let loan_id = draw_default_loan(&s, &borrower);
-    s.registry.transfer(&borrower, &other, &loan_id);
+    assert_eq!(
+        s.registry.try_transfer(&borrower, &other, &loan_id),
+        Err(Ok(LoanRegistryError::NonTransferable.into()))
+    );
 }
 
 #[test]
-#[should_panic]
 fn approve_is_blocked() {
     let s = setup();
     let borrower = Address::generate(&s.env);
     let spender = Address::generate(&s.env);
     let loan_id = draw_default_loan(&s, &borrower);
-    s.registry.approve(&borrower, &spender, &loan_id, &1000);
+    assert_eq!(
+        s.registry.try_approve(&borrower, &spender, &loan_id, &1000),
+        Err(Ok(LoanRegistryError::NonTransferable.into()))
+    );
 }
 
 #[test]
@@ -332,12 +331,10 @@ fn interest_accrues_and_payment_is_recorded() {
 }
 
 #[test]
-#[should_panic]
 fn record_payment_rejects_overallocation() {
     let s = setup();
     let borrower = Address::generate(&s.env);
     let loan_id = draw_default_loan(&s, &borrower);
-    let e = &s.env;
     let bad = RepaymentData {
         offtaker_received: 100,
         senior_principal_repaid: 200,
@@ -347,11 +344,9 @@ fn record_payment_rejects_overallocation() {
         perf_fee: 0,
         oet_alloc: 0,
     };
-    exec_via_access_manager(
-        &s,
-        &s.servicer,
-        "record_payment",
-        vec![e, loan_id.into_val(e), bad.into_val(e)],
+    assert_eq!(
+        s.registry.try_record_payment(&loan_id, &bad),
+        Err(Ok(LoanRegistryError::WrongRepaymentData.into()))
     );
 }
 
@@ -384,7 +379,6 @@ fn default_then_close_lifecycle() {
 }
 
 #[test]
-#[should_panic]
 fn defaulted_loan_cannot_close_with_non_default_reason() {
     let s = setup();
     let borrower = Address::generate(&s.env);
@@ -397,35 +391,22 @@ fn defaulted_loan_cannot_close_with_non_default_reason() {
         "set_default",
         vec![e, loan_id.into_val(e), 500_000u32.into_val(e)],
     );
-    exec_via_access_manager(
-        &s,
-        &s.servicer,
-        "close_loan",
-        vec![
-            e,
-            loan_id.into_val(e),
-            ClosureReason::EarlyRepayment.into_val(e),
-        ],
+    assert_eq!(
+        s.registry
+            .try_close_loan(&loan_id, &ClosureReason::EarlyRepayment),
+        Err(Ok(LoanRegistryError::WrongCurrentStatus.into()))
     );
 }
 
 #[test]
-#[should_panic]
 fn rollover_before_maturity_is_rejected() {
     let s = setup();
     let borrower = Address::generate(&s.env);
     let loan_id = draw_default_loan(&s, &borrower);
-    let e = &s.env;
-    exec_via_access_manager(
-        &s,
-        &s.servicer,
-        "rollover",
-        vec![
-            e,
-            loan_id.into_val(e),
-            DEFAULT_RATE.into_val(e),
-            (2 * YEAR as u64).into_val(e),
-        ],
+    assert_eq!(
+        s.registry
+            .try_rollover(&loan_id, &DEFAULT_RATE, &(2 * YEAR as u64)),
+        Err(Ok(LoanRegistryError::NotMatured.into()))
     );
 }
 
@@ -491,7 +472,6 @@ fn consume_yield_returns_repayment_and_guards_against_double_mint() {
 }
 
 #[test]
-#[should_panic]
 fn consume_yield_twice_is_rejected() {
     let s = setup();
     let borrower = Address::generate(&s.env);
@@ -499,11 +479,13 @@ fn consume_yield_twice_is_rejected() {
     record_zero_payment(&s, loan_id);
 
     s.registry.consume_yield(&loan_id, &0);
-    s.registry.consume_yield(&loan_id, &0);
+    assert_eq!(
+        s.registry.try_consume_yield(&loan_id, &0),
+        Err(Ok(LoanRegistryError::AlreadyMinted.into()))
+    );
 }
 
 #[test]
-#[should_panic]
 fn consume_yield_rejects_non_yield_minter() {
     let s = setup();
     let borrower = Address::generate(&s.env);
@@ -511,18 +493,26 @@ fn consume_yield_rejects_non_yield_minter() {
     record_zero_payment(&s, loan_id);
 
     s.env.mock_auths(&[]);
-    s.registry.consume_yield(&loan_id, &0);
+    assert!(s.registry.try_consume_yield(&loan_id, &0).is_err());
 }
 
 #[test]
-#[should_panic]
 fn paused_registry_rejects_draw() {
     let s = setup();
     let borrower = Address::generate(&s.env);
     let e = &s.env;
 
-    exec_via_access_manager(&s, &s.servicer, "pause", vec![e]);
+    exec_via_access_manager(&s, &s.servicer, "pause", vec![e, s.servicer.into_val(e)]);
     assert!(s.registry.paused());
 
-    draw_default_loan(&s, &borrower);
+    assert_eq!(
+        s.registry.try_draw_loan(
+            &borrower,
+            &String::from_str(e, DEFAULT_METADATA_URI),
+            &default_economics(),
+            &DEFAULT_CCR,
+            &default_location(e),
+        ),
+        Err(Ok(PausableError::EnforcedPause.into()))
+    );
 }

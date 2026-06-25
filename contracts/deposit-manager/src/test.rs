@@ -190,7 +190,7 @@ fn constructor() {
 }
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "Error(Contract, #5)")]
 fn constructor_rejects_zero_window() {
     let env = Env::default();
     let (deposit_manager_config, mut rate_limit_config) = valid_configs(&env);
@@ -199,7 +199,7 @@ fn constructor_rejects_zero_window() {
 }
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "Error(Contract, #5)")]
 fn constructor_rejects_negative_tx_limit() {
     let env = Env::default();
     let (deposit_manager_config, mut rate_limit_config) = valid_configs(&env);
@@ -208,7 +208,7 @@ fn constructor_rejects_negative_tx_limit() {
 }
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "Error(Contract, #5)")]
 fn constructor_rejects_non_positive_window_limit() {
     let env = Env::default();
     let (deposit_manager_config, mut rate_limit_config) = valid_configs(&env);
@@ -217,7 +217,7 @@ fn constructor_rejects_non_positive_window_limit() {
 }
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "Error(Contract, #5)")]
 fn constructor_rejects_tx_limit_above_window_limit() {
     let env = Env::default();
     let (deposit_manager_config, mut rate_limit_config) = valid_configs(&env);
@@ -226,7 +226,7 @@ fn constructor_rejects_tx_limit_above_window_limit() {
 }
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "Error(Contract, #5)")]
 fn constructor_rejects_non_positive_min_deposit() {
     let env = Env::default();
     let (mut deposit_manager_config, rate_limit_config) = valid_configs(&env);
@@ -235,7 +235,7 @@ fn constructor_rejects_non_positive_min_deposit() {
 }
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "Error(Contract, #5)")]
 fn constructor_rejects_min_deposit_above_window_limit() {
     let env = Env::default();
     let (mut deposit_manager_config, rate_limit_config) = valid_configs(&env);

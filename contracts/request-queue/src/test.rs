@@ -95,13 +95,14 @@ fn claim_with_valid_signature_marks_claimed_and_returns_request() {
 }
 
 #[test]
-#[should_panic]
 fn claim_rejects_bad_signature() {
     let s = setup();
     let id = s.client.enqueue(&s.user, &400);
     let sig = sign(&s, id, &s.user, 999);
 
-    s.client.claim(&id, &sig);
+    // A bad signature fails inside `ed25519_verify`, which surfaces as a host
+    // (crypto) error rather than a contract error.
+    assert!(s.client.try_claim(&id, &sig).is_err());
 }
 
 #[test]
