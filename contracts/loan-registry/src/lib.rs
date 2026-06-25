@@ -3,7 +3,7 @@ use soroban_sdk::{contract, contractimpl, panic_with_error, Address, BytesN, Env
 use stellar_access::ownable::{self as ownable, Ownable};
 use stellar_contract_utils::pausable::{self as pausable, Pausable};
 use stellar_contract_utils::upgradeable::{self as upgradeable, Upgradeable};
-use stellar_macros::only_owner;
+use stellar_macros::{only_owner, when_not_paused};
 use stellar_tokens::non_fungible::{Base, NonFungibleToken};
 
 mod error;
@@ -49,6 +49,7 @@ impl LoanRegistry {
     /// the first interest epoch, and mints the soulbound loan token to `to`.
     /// Returns the new loan ID.
     #[only_owner]
+    #[when_not_paused]
     pub fn draw_loan(
         e: &Env,
         to: Address,
@@ -57,8 +58,6 @@ impl LoanRegistry {
         initial_ccr: u32,
         initial_location: LocationUpdate,
     ) -> u32 {
-        pausable::when_not_paused(e);
-
         if u128::from(initial_ccr) < ONE {
             panic_with_error!(e, LoanRegistryError::LowCcr);
         }
@@ -119,6 +118,7 @@ impl LoanRegistry {
     /// Updates the mutable, off-chain-reported fields of an active loan
     /// (metadata, status, CCR, location). `status` must be below `Default`.
     #[only_owner]
+    #[when_not_paused]
     pub fn update_mutable(
         e: &Env,
         loan_id: u32,
@@ -127,8 +127,6 @@ impl LoanRegistry {
         new_ccr: u32,
         new_location: LocationUpdate,
     ) {
-        pausable::when_not_paused(e);
-
         if status.rank() >= LoanStatus::Default.rank() {
             panic_with_error!(e, LoanRegistryError::WrongCurrentStatus);
         }
@@ -162,9 +160,8 @@ impl LoanRegistry {
     /// Records a repayment against a loan, accumulating it into the cumulative
     /// total and capitalizing interest accrued so far. Returns the repayment ID.
     #[only_owner]
+    #[when_not_paused]
     pub fn record_payment(e: &Env, loan_id: u32, repayment: RepaymentData) -> u32 {
-        pausable::when_not_paused(e);
-
         Self::validate_repayment(e, loan_id, &repayment);
 
         // Capitalize interest accrued under the current terms before booking the
@@ -208,8 +205,8 @@ impl LoanRegistry {
     /// Rolls a matured, non-defaulted loan onto new terms, reopening it as
     /// `Performing`.
     #[only_owner]
+    #[when_not_paused]
     pub fn rollover(e: &Env, loan_id: u32, new_rate: u32, new_maturity_timestamp: u64) {
-        pausable::when_not_paused(e);
         store::ensure_loan_exists(e, loan_id);
 
         let mut mutable = store::get_mutable(e, loan_id);
@@ -237,8 +234,8 @@ impl LoanRegistry {
     /// Amends a non-closed loan's rate and maturity, resetting it to
     /// `Performing`.
     #[only_owner]
+    #[when_not_paused]
     pub fn amend_economics(e: &Env, loan_id: u32, new_rate: u32, new_maturity_timestamp: u64) {
-        pausable::when_not_paused(e);
         store::ensure_loan_exists(e, loan_id);
 
         let mut mutable = store::get_mutable(e, loan_id);
@@ -262,8 +259,8 @@ impl LoanRegistry {
 
     /// Moves a `Performing`/`WatchList` loan into `Default`.
     #[only_owner]
+    #[when_not_paused]
     pub fn set_default(e: &Env, loan_id: u32, ccr: u32) {
-        pausable::when_not_paused(e);
         store::ensure_loan_exists(e, loan_id);
 
         let mut mutable = store::get_mutable(e, loan_id);
@@ -281,8 +278,8 @@ impl LoanRegistry {
     /// Closes a loan. A defaulted loan may only be closed with
     /// `ClosureReason::Default`.
     #[only_owner]
+    #[when_not_paused]
     pub fn close_loan(e: &Env, loan_id: u32, reason: ClosureReason) {
-        pausable::when_not_paused(e);
         store::ensure_loan_exists(e, loan_id);
 
         let mut mutable = store::get_mutable(e, loan_id);
@@ -317,9 +314,8 @@ impl LoanRegistry {
     ///
     /// Restricted to the configured yield minter (see [`set_yield_minter`]);
     /// it calls this directly, so no access-manager relay is involved.
+    #[when_not_paused]
     pub fn consume_yield(e: &Env, loan_id: u32, repayment_id: u32) -> RepaymentData {
-        pausable::when_not_paused(e);
-
         let yield_minter = store::yield_minter(e)
             .unwrap_or_else(|| panic_with_error!(e, LoanRegistryError::YieldMinterNotConfigured));
         yield_minter.require_auth();
