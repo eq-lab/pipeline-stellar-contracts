@@ -45,6 +45,7 @@ struct Setup<'a> {
     withdrawal_queue: WithdrawalQueueClient<'a>,
     loan_registry: LoanRegistryClient<'a>,
     yield_minter: YieldMinterClient<'a>,
+    vault: StakedPipelineUSDClient<'a>,
     deposit_manager_role_setup: RoleSetup,
     withdrawal_queue_role_setup: RoleSetup,
     loan_registry_role_setup: RoleSetup,
@@ -256,7 +257,12 @@ fn setup<'a>() -> Setup<'a> {
         &admin,
         &vault.address,
         "vault_role",
-        vec![&env, into_symbol(&env, "upgrade")],
+        vec![
+            &env,
+            into_symbol(&env, "pause"),
+            into_symbol(&env, "unpause"),
+            into_symbol(&env, "upgrade"),
+        ],
     );
 
     Setup {
@@ -266,6 +272,7 @@ fn setup<'a>() -> Setup<'a> {
         withdrawal_queue,
         loan_registry,
         yield_minter,
+        vault,
         deposit_manager_role_setup,
         withdrawal_queue_role_setup,
         loan_registry_role_setup,
@@ -415,6 +422,29 @@ fn loan_registry_role_governs_execution() {
         &into_args(&s.env, core::slice::from_ref(&second)),
     );
     assert_eq!(s.loan_registry.yield_minter(), Some(second));
+}
+
+#[test]
+fn vault_role_governs_pause() {
+    // The vault's `pause`/`unpause` are owner-gated, so they are relayed through
+    // `execute` and support scheduling. (`_caller` is ignored by the contract.)
+    let s = setup();
+
+    s.access_manager.execute(
+        &s.vault_role_setup.target,
+        &into_symbol(&s.env, "pause"),
+        &into_args(&s.env, core::slice::from_ref(&s.vault_role_setup.immediate)),
+        &s.vault_role_setup.immediate,
+    );
+    assert!(s.vault.paused());
+
+    schedule_and_execute(
+        &s,
+        &s.vault_role_setup,
+        &into_symbol(&s.env, "unpause"),
+        &into_args(&s.env, core::slice::from_ref(&s.vault_role_setup.delayed)),
+    );
+    assert!(!s.vault.paused());
 }
 
 #[test]

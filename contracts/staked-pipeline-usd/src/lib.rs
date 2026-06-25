@@ -1,8 +1,12 @@
 #![no_std]
 use soroban_sdk::{contract, contractimpl, Address, BytesN, Env, MuxedAddress, String};
 use stellar_access::ownable::{self as ownable, Ownable};
-use stellar_contract_utils::upgradeable::{self as upgradeable, Upgradeable};
-use stellar_macros::only_owner;
+use stellar_contract_utils::{
+    pausable::{self as pausable, Pausable},
+    upgradeable::{self as upgradeable, Upgradeable},
+};
+
+use stellar_macros::{only_owner, when_not_paused};
 use stellar_tokens::{
     fungible::{Base, FungibleToken},
     vault::{FungibleVault, Vault},
@@ -38,10 +42,49 @@ impl FungibleToken for StakedPipelineUSD {
 }
 
 #[contractimpl(contracttrait)]
-impl FungibleVault for StakedPipelineUSD {}
+impl FungibleVault for StakedPipelineUSD {
+    #[when_not_paused]
+    fn deposit(e: &Env, assets: i128, receiver: Address, from: Address, operator: Address) -> i128 {
+        Vault::deposit(e, assets, receiver, from, operator)
+    }
+
+    #[when_not_paused]
+    fn mint(e: &Env, shares: i128, receiver: Address, from: Address, operator: Address) -> i128 {
+        Vault::mint(e, shares, receiver, from, operator)
+    }
+
+    #[when_not_paused]
+    fn withdraw(
+        e: &Env,
+        assets: i128,
+        receiver: Address,
+        owner: Address,
+        operator: Address,
+    ) -> i128 {
+        Vault::withdraw(e, assets, receiver, owner, operator)
+    }
+
+    #[when_not_paused]
+    fn redeem(e: &Env, shares: i128, receiver: Address, owner: Address, operator: Address) -> i128 {
+        Vault::redeem(e, shares, receiver, owner, operator)
+    }
+}
 
 #[contractimpl(contracttrait)]
 impl Ownable for StakedPipelineUSD {}
+
+#[contractimpl(contracttrait)]
+impl Pausable for StakedPipelineUSD {
+    #[only_owner]
+    fn pause(e: &Env, _caller: Address) {
+        pausable::pause(e);
+    }
+
+    #[only_owner]
+    fn unpause(e: &Env, _caller: Address) {
+        pausable::unpause(e);
+    }
+}
 
 #[contractimpl]
 impl Upgradeable for StakedPipelineUSD {

@@ -5,6 +5,7 @@ use access_manager::AccessManager;
 use soroban_sdk::{
     contract, contractimpl, testutils::Address as _, Address, BytesN, Env, MuxedAddress, String,
 };
+use stellar_contract_utils::pausable::PausableError;
 use stellar_tokens::fungible::{Base, FungibleToken};
 
 use super::*;
@@ -118,4 +119,56 @@ fn upgrade_requires_owner_auth() {
 
     e.mock_auths(&[]);
     assert!(staked_pl_usd.try_upgrade(&wasm_hash, &owner).is_err());
+}
+
+#[test]
+fn pause_requires_owner_auth() {
+    let (e, owner, _funder, _pl_usd, staked_pl_usd) = setup();
+    e.mock_auths(&[]);
+    assert!(staked_pl_usd.try_pause(&owner).is_err());
+}
+
+#[test]
+fn unpause_requires_owner_auth() {
+    let (e, owner, _funder, _pl_usd, staked_pl_usd) = setup();
+    staked_pl_usd.pause(&owner);
+
+    e.mock_auths(&[]);
+    assert!(staked_pl_usd.try_unpause(&owner).is_err());
+}
+
+#[test]
+fn pause_blocks_mutations_and_unpause_restores_them() {
+    let (e, owner, funder, pl_usd, staked_pl_usd) = setup();
+    let user = Address::generate(&e);
+    let amount: i128 = 100 * 10i128.pow(ASSET_DECIMALS);
+
+    pl_usd.transfer(&funder, &user, &(2 * amount));
+    assert!(!staked_pl_usd.paused());
+
+    let shares = staked_pl_usd.deposit(&amount, &user, &user, &user);
+
+    staked_pl_usd.pause(&owner);
+    assert!(staked_pl_usd.paused());
+    assert_eq!(
+        staked_pl_usd.try_deposit(&amount, &user, &user, &user),
+        Err(Ok(PausableError::EnforcedPause.into()))
+    );
+    assert_eq!(
+        staked_pl_usd.try_mint(&shares, &user, &user, &user),
+        Err(Ok(PausableError::EnforcedPause.into()))
+    );
+    assert_eq!(
+        staked_pl_usd.try_withdraw(&amount, &user, &user, &user),
+        Err(Ok(PausableError::EnforcedPause.into()))
+    );
+    assert_eq!(
+        staked_pl_usd.try_redeem(&shares, &user, &user, &user),
+        Err(Ok(PausableError::EnforcedPause.into()))
+    );
+
+    staked_pl_usd.unpause(&owner);
+    assert!(!staked_pl_usd.paused());
+    let new_shares = staked_pl_usd.deposit(&amount, &user, &user, &user);
+    assert_eq!(staked_pl_usd.balance(&user), shares + new_shares);
 }
