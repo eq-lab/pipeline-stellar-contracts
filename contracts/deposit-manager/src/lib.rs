@@ -12,12 +12,15 @@ use stellar_macros::{only_owner, when_not_paused};
 
 use request_queue::{self, Request, RequestQueue};
 
-use crate::{error::DepositManagerError, event::*, storage::*, types::*};
+use crate::{event::*, storage::*};
 
-mod error;
+pub mod error;
 mod event;
 mod storage;
-mod types;
+pub mod types;
+
+pub use crate::error::DepositManagerError;
+pub use crate::types::{DepositManagerConfig, RateLimitConfig};
 
 /// Relays a privileged call on the `share` token through the access-manager.
 ///
