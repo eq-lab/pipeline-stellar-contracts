@@ -12,4 +12,6 @@ pub enum YieldMinterError {
     AmountOverflow = 3,
     /// The caller is not authorized by the access-manager to call this method.
     Unauthorized = 4,
+    /// The storage value is not initialized
+    NotInitialized = 5,
 }

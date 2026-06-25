@@ -5,11 +5,13 @@
 //! matrix, plus the immediate/scheduled execution paths.
 //!
 //! Two integration patterns exist and behave differently under delay:
-//! - Relayed (deposit-manager, withdrawal-queue, loan-registry, staked-pipeline-usd
-//!   vault): privileged methods are owner-gated with the access-manager as owner,
-//!   so calls go through `AccessManager::execute` and support scheduling.
-//! - Self-checking (yield-minter): the contract calls `can_call` itself and
-//!   requires `immediate`, so a delayed holder has no schedule path.
+//! - Relayed: privileged methods are owner-gated with the access-manager as
+//!   owner, so calls go through `AccessManager::execute` and support scheduling
+//!   (deposit-manager, withdrawal-queue, loan-registry, the staked-pipeline-usd
+//!   vault, and the yield-minter's `set_treasury`).
+//! - Self-checking: the contract calls `can_call` itself and requires
+//!   `immediate`, so a delayed holder has no schedule path (the yield-minter's
+//!   `mint_yield`).
 
 use access_manager::{AccessManager, AccessManagerClient, AccessManagerError};
 use deposit_manager::{
@@ -416,20 +418,15 @@ fn loan_registry_role_governs_execution() {
 }
 
 #[test]
-fn self_checking_contract_allows_immediate_blocks_delayed() {
+fn self_checking_mint_yield_blocks_delayed() {
     let s = setup();
 
-    let treasury = Address::generate(&s.env);
-    s.yield_minter
-        .set_treasury(&s.yield_minter_role_setup.immediate, &treasury);
-    assert_eq!(s.yield_minter.treasury(), treasury);
-
-    // The delayed holder is rejected outright: the yield-minter requires
-    // `immediate` and has no schedule path.
-    let other = Address::generate(&s.env);
+    // `mint_yield` is self-checked: the contract calls `can_call` and requires
+    // `immediate`, so the delayed holder is rejected outright (no schedule path)
+    // before any repayment work is attempted.
     assert_eq!(
         s.yield_minter
-            .try_set_treasury(&s.yield_minter_role_setup.delayed, &other),
+            .try_mint_yield(&s.yield_minter_role_setup.delayed, &0, &0),
         Err(Ok(YieldMinterError::Unauthorized.into()))
     );
 }

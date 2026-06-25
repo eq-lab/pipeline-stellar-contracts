@@ -2,6 +2,7 @@
 use soroban_sdk::{
     contract, contractimpl, panic_with_error, vec, Address, Env, IntoVal, Symbol, Val, Vec,
 };
+use stellar_access::ownable::{self, Ownable};
 
 mod error;
 mod event;
@@ -10,6 +11,7 @@ mod storage;
 
 pub use error::YieldMinterError;
 
+use stellar_macros::only_owner;
 use storage as store;
 
 #[cfg(test)]
@@ -21,7 +23,8 @@ mod test;
 /// this contract holds the role the manager maps to `function` on `target`, so
 /// the manager checks that role and invokes the call on our behalf.
 fn access_manager_invoke(e: &Env, target: &Address, function: &str, args: Vec<Val>) {
-    let manager = store::access_manager(e);
+    let manager = ownable::get_owner(e)
+        .unwrap_or_else(|| panic_with_error!(e, YieldMinterError::NotInitialized));
     let caller = e.current_contract_address();
 
     // AccessManager::execute(target, function, args, caller)
@@ -63,11 +66,12 @@ impl YieldMinter {
         let plusd: Address =
             e.invoke_contract(&staked_plusd, &Symbol::new(e, "query_asset"), vec![e]);
 
-        store::set_access_manager(e, &access_manager);
+        ownable::set_owner(e, &access_manager);
+
         store::set_plusd(e, &plusd);
         store::set_staked_plusd(e, &staked_plusd);
         store::set_loan_registry(e, &loan_registry);
-        Self::set_treasury_inner(e, &treasury);
+        store::set_treasury(e, &treasury);
     }
 
     /// Mints the yield for a recorded repayment: senior interest to the staked
@@ -95,16 +99,21 @@ impl YieldMinter {
     }
 
     /// Updates the treasury address. Access controlled via the access-manager.
-    pub fn set_treasury(e: &Env, caller: Address, new_treasury: Address) {
-        Self::ensure_can_call(e, &caller, "set_treasury");
-        Self::set_treasury_inner(e, &new_treasury);
+    #[only_owner]
+    pub fn set_treasury(e: &Env, new_treasury: Address) {
+        if store::treasury(e) == new_treasury {
+            panic_with_error!(e, YieldMinterError::SameValue);
+        }
+
+        store::set_treasury(e, &new_treasury);
+
+        event::TreasurySet {
+            treasury: new_treasury.clone(),
+        }
+        .publish(e);
     }
 
     // ################## VIEWS ##################
-
-    pub fn access_manager(e: &Env) -> Address {
-        store::access_manager(e)
-    }
 
     pub fn plusd(e: &Env) -> Address {
         store::plusd(e)
@@ -119,7 +128,7 @@ impl YieldMinter {
     }
 
     pub fn treasury(e: &Env) -> Address {
-        store::treasury(e).unwrap()
+        store::treasury(e)
     }
 
     // ################## INTERNAL ##################
@@ -132,7 +141,8 @@ impl YieldMinter {
         caller.require_auth();
         // AccessManager::can_call(caller, target, function) -> CanCall
         let outcome: interface::CanCall = e.invoke_contract(
-            &store::access_manager(e),
+            &ownable::get_owner(e)
+                .unwrap_or_else(|| panic_with_error!(e, YieldMinterError::NotInitialized)),
             &Symbol::new(e, "can_call"),
             vec![
                 e,
@@ -162,7 +172,7 @@ impl YieldMinter {
             );
         }
         if treasury_amount != 0 {
-            let treasury = store::treasury(e).unwrap();
+            let treasury = store::treasury(e);
             access_manager_invoke(
                 e,
                 &plusd,
@@ -181,15 +191,7 @@ impl YieldMinter {
         }
         .publish(e);
     }
-
-    fn set_treasury_inner(e: &Env, new_treasury: &Address) {
-        if store::treasury(e).as_ref() == Some(new_treasury) {
-            panic_with_error!(e, YieldMinterError::SameValue);
-        }
-        store::set_treasury(e, new_treasury);
-        event::TreasurySet {
-            treasury: new_treasury.clone(),
-        }
-        .publish(e);
-    }
 }
+
+#[contractimpl(contracttrait)]
+impl Ownable for YieldMinter {}
