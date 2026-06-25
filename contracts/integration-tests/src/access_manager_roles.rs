@@ -5,14 +5,11 @@
 //! matrix, plus the immediate/scheduled execution paths.
 //!
 //! Two integration patterns exist and behave differently under delay:
-//! - Relayed (deposit-manager, withdrawal-queue, loan-registry): privileged
-//!   methods are owner-gated with the access-manager as owner, so calls go
-//!   through `AccessManager::execute` and support scheduling.
+//! - Relayed (deposit-manager, withdrawal-queue, loan-registry, staked-pipeline-usd
+//!   vault): privileged methods are owner-gated with the access-manager as owner,
+//!   so calls go through `AccessManager::execute` and support scheduling.
 //! - Self-checking (yield-minter): the contract calls `can_call` itself and
 //!   requires `immediate`, so a delayed holder has no schedule path.
-//!
-//! The vault is intentionally absent: it uses its own `access_control`, not the
-//! access-manager.
 
 use access_manager::{AccessManager, AccessManagerClient, AccessManagerError};
 use deposit_manager::{
@@ -50,6 +47,7 @@ struct Setup<'a> {
     withdrawal_queue_role_setup: RoleSetup,
     loan_registry_role_setup: RoleSetup,
     yield_minter_role_setup: RoleSetup,
+    vault_role_setup: RoleSetup,
 }
 
 fn into_symbol(env: &Env, name: &str) -> Symbol {
@@ -153,13 +151,14 @@ fn setup<'a>() -> Setup<'a> {
         ),
     );
 
-    // Vault is only a construction dependency of the yield-minter here.
+    // The vault is access-manager-owned (governed below) and also a construction
+    // dependency of the yield-minter.
     let vault = StakedPipelineUSDClient::new(
         &env,
         &env.register(
             StakedPipelineUSD,
             (
-                Address::generate(&env),
+                access_manager.address.clone(),
                 String::from_str(&env, "V"),
                 String::from_str(&env, "V"),
                 plusd,
@@ -180,7 +179,7 @@ fn setup<'a>() -> Setup<'a> {
         ),
     );
 
-    let deposit_manager_governed = setup_role(
+    let deposit_manager_role_setup = setup_role(
         &env,
         &access_manager,
         &admin,
@@ -200,7 +199,7 @@ fn setup<'a>() -> Setup<'a> {
             into_symbol(&env, "upgrade"),
         ],
     );
-    let withdrawal_queue_governed = setup_role(
+    let withdrawal_queue_role_setup = setup_role(
         &env,
         &access_manager,
         &admin,
@@ -216,7 +215,7 @@ fn setup<'a>() -> Setup<'a> {
             into_symbol(&env, "upgrade"),
         ],
     );
-    let loan_registry_governed = setup_role(
+    let loan_registry_role_setup = setup_role(
         &env,
         &access_manager,
         &admin,
@@ -237,7 +236,7 @@ fn setup<'a>() -> Setup<'a> {
             into_symbol(&env, "upgrade"),
         ],
     );
-    let yield_minter_governed = setup_role(
+    let yield_minter_role_setup = setup_role(
         &env,
         &access_manager,
         &admin,
@@ -249,6 +248,14 @@ fn setup<'a>() -> Setup<'a> {
             into_symbol(&env, "set_treasury"),
         ],
     );
+    let vault_role_setup = setup_role(
+        &env,
+        &access_manager,
+        &admin,
+        &vault.address,
+        "vault_role",
+        vec![&env, into_symbol(&env, "upgrade")],
+    );
 
     Setup {
         env: env.clone(),
@@ -257,10 +264,11 @@ fn setup<'a>() -> Setup<'a> {
         withdrawal_queue,
         loan_registry,
         yield_minter,
-        deposit_manager_role_setup: deposit_manager_governed,
-        withdrawal_queue_role_setup: withdrawal_queue_governed,
-        loan_registry_role_setup: loan_registry_governed,
-        yield_minter_role_setup: yield_minter_governed,
+        deposit_manager_role_setup,
+        withdrawal_queue_role_setup,
+        loan_registry_role_setup,
+        yield_minter_role_setup,
+        vault_role_setup,
     }
 }
 
@@ -295,6 +303,7 @@ fn can_call_matrix_per_contract() {
         &s.withdrawal_queue_role_setup,
         &s.loan_registry_role_setup,
         &s.yield_minter_role_setup,
+        &s.vault_role_setup,
     ];
 
     role_setups.iter().for_each(|setup| {

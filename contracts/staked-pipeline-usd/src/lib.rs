@@ -1,10 +1,8 @@
 #![no_std]
-use soroban_sdk::{
-    contract, contractimpl, Address, BytesN, Env, MuxedAddress, String, Symbol, Vec,
-};
-use stellar_access::access_control::{self as access_control, AccessControl};
+use soroban_sdk::{contract, contractimpl, Address, BytesN, Env, MuxedAddress, String};
+use stellar_access::ownable::{self as ownable, Ownable};
 use stellar_contract_utils::upgradeable::{self as upgradeable, Upgradeable};
-use stellar_macros::only_role;
+use stellar_macros::only_owner;
 use stellar_tokens::{
     fungible::{Base, FungibleToken},
     vault::{FungibleVault, Vault},
@@ -17,7 +15,7 @@ pub struct StakedPipelineUSD;
 impl StakedPipelineUSD {
     pub fn __constructor(
         e: &Env,
-        admin: Address,
+        access_manager: Address,
         name: String,
         symbol: String,
         asset: Address,
@@ -26,7 +24,7 @@ impl StakedPipelineUSD {
         Vault::set_asset(e, asset);
         Vault::set_decimals_offset(e, decimals_offset);
         Base::set_metadata(e, Self::decimals(e), name, symbol);
-        access_control::set_admin(e, &admin);
+        ownable::set_owner(e, &access_manager);
     }
 }
 
@@ -43,12 +41,12 @@ impl FungibleToken for StakedPipelineUSD {
 impl FungibleVault for StakedPipelineUSD {}
 
 #[contractimpl(contracttrait)]
-impl AccessControl for StakedPipelineUSD {}
+impl Ownable for StakedPipelineUSD {}
 
 #[contractimpl]
 impl Upgradeable for StakedPipelineUSD {
-    #[only_role(operator, "upgrader")]
-    fn upgrade(e: &Env, new_wasm_hash: BytesN<32>, operator: Address) {
+    #[only_owner]
+    fn upgrade(e: &Env, new_wasm_hash: BytesN<32>, _operator: Address) {
         upgradeable::upgrade(e, &new_wasm_hash);
     }
 }
