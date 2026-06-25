@@ -1,20 +1,13 @@
-use soroban_sdk::{contracttype, Address, Env};
+use soroban_sdk::{contracttype, panic_with_error, Address, Env};
+
+use crate::YieldMinterError;
 
 #[contracttype]
 pub enum DataKey {
-    AccessManager,
     PlUsd,
     StakedPlUsd,
     LoanRegistry,
     Treasury,
-}
-
-pub fn set_access_manager(e: &Env, addr: &Address) {
-    e.storage().instance().set(&DataKey::AccessManager, addr);
-}
-
-pub fn access_manager(e: &Env) -> Address {
-    e.storage().instance().get(&DataKey::AccessManager).unwrap()
 }
 
 pub fn set_plusd(e: &Env, addr: &Address) {
@@ -22,7 +15,10 @@ pub fn set_plusd(e: &Env, addr: &Address) {
 }
 
 pub fn plusd(e: &Env) -> Address {
-    e.storage().instance().get(&DataKey::PlUsd).unwrap()
+    e.storage()
+        .instance()
+        .get(&DataKey::PlUsd)
+        .unwrap_or_else(|| panic_with_error!(e, YieldMinterError::NotInitialized))
 }
 
 pub fn set_staked_plusd(e: &Env, addr: &Address) {
@@ -30,7 +26,10 @@ pub fn set_staked_plusd(e: &Env, addr: &Address) {
 }
 
 pub fn staked_plusd(e: &Env) -> Address {
-    e.storage().instance().get(&DataKey::StakedPlUsd).unwrap()
+    e.storage()
+        .instance()
+        .get(&DataKey::StakedPlUsd)
+        .unwrap_or_else(|| panic_with_error!(e, YieldMinterError::NotInitialized))
 }
 
 pub fn set_loan_registry(e: &Env, addr: &Address) {
@@ -38,7 +37,10 @@ pub fn set_loan_registry(e: &Env, addr: &Address) {
 }
 
 pub fn loan_registry(e: &Env) -> Address {
-    e.storage().instance().get(&DataKey::LoanRegistry).unwrap()
+    e.storage()
+        .instance()
+        .get(&DataKey::LoanRegistry)
+        .unwrap_or_else(|| panic_with_error!(e, YieldMinterError::NotInitialized))
 }
 
 pub fn set_treasury(e: &Env, addr: &Address) {
@@ -46,6 +48,9 @@ pub fn set_treasury(e: &Env, addr: &Address) {
 }
 
 /// The treasury address, or `None` before it has been set (during construction).
-pub fn treasury(e: &Env) -> Option<Address> {
-    e.storage().instance().get(&DataKey::Treasury)
+pub fn treasury(e: &Env) -> Address {
+    e.storage()
+        .instance()
+        .get(&DataKey::Treasury)
+        .unwrap_or_else(|| panic_with_error!(e, YieldMinterError::NotInitialized))
 }

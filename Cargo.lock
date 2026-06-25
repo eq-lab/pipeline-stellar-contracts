@@ -1962,6 +1962,8 @@ dependencies = [
  "loan-registry",
  "soroban-sdk",
  "staked-pipeline-usd",
+ "stellar-access",
+ "stellar-macros",
 ]
 
 [[package]]

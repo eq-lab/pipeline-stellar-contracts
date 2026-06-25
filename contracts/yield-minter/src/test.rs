@@ -3,8 +3,8 @@ extern crate std;
 
 use access_manager::{AccessManager, AccessManagerClient};
 use loan_registry::{
-    ImmutableLoanData, LoanRegistry, LoanRegistryClient, LocationType, LocationUpdate,
-    RepaymentData,
+    ImmutableLoanData, LoanRegistry, LoanRegistryClient, LoanRegistryError, LocationType,
+    LocationUpdate, RepaymentData,
 };
 use soroban_sdk::{
     symbol_short,
@@ -25,11 +25,9 @@ const FACILITY: u128 = 1_200_000_000;
 const EXECUTOR: Symbol = symbol_short!("executor");
 const SERVICER: Symbol = symbol_short!("servicer");
 const MINTER: Symbol = symbol_short!("minter");
-const TREASURER: Symbol = symbol_short!("treasurer");
 
 struct Setup<'a> {
     env: Env,
-    treasurer: Address,
     minter: Address,
     servicer: Address,
     treasury: Address,
@@ -45,7 +43,6 @@ fn setup<'a>() -> Setup<'a> {
     env.mock_all_auths();
 
     let admin = Address::generate(&env);
-    let treasurer = Address::generate(&env);
     let minter = Address::generate(&env);
     let servicer = Address::generate(&env);
     let treasury = Address::generate(&env);
@@ -124,18 +121,10 @@ fn setup<'a>() -> Setup<'a> {
         &MINTER,
         &admin,
     );
-    access_manager.set_target_function_role(
-        &ym_addr,
-        &vec![&env, Symbol::new(&env, "set_treasury")],
-        &TREASURER,
-        &admin,
-    );
     access_manager.grant_role(&MINTER, &minter, &0, &admin);
-    access_manager.grant_role(&TREASURER, &treasurer, &0, &admin);
 
     Setup {
         env: env.clone(),
-        treasurer,
         minter,
         servicer,
         treasury,
@@ -243,27 +232,30 @@ fn mint_yield_splits_between_vault_and_treasury_and_marks_minted() {
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #7)")]
 fn mint_yield_twice_is_rejected() {
     let s = setup();
     let (loan_id, repayment_id) = draw_and_record(&s);
     s.yield_minter
         .mint_yield(&s.minter, &loan_id, &repayment_id);
-    s.yield_minter
-        .mint_yield(&s.minter, &loan_id, &repayment_id);
+    assert_eq!(
+        s.yield_minter
+            .try_mint_yield(&s.minter, &loan_id, &repayment_id),
+        Err(Ok(LoanRegistryError::AlreadyMinted.into()))
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #8)")]
 fn mint_yield_unknown_repayment_is_rejected() {
     let s = setup();
     let borrower = Address::generate(&s.env);
     let loan_id = draw_loan(&s, &borrower);
-    s.yield_minter.mint_yield(&s.minter, &loan_id, &0);
+    assert_eq!(
+        s.yield_minter.try_mint_yield(&s.minter, &loan_id, &0),
+        Err(Ok(LoanRegistryError::NonExistentRepayment.into()))
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #1)")]
 fn mint_yield_with_zero_amounts_is_rejected() {
     let s = setup();
     let borrower = Address::generate(&s.env);
@@ -279,48 +271,57 @@ fn mint_yield_with_zero_amounts_is_rejected() {
         oet_alloc: 0,
     };
     let repayment_id = record_payment(&s, loan_id, &empty);
-    s.yield_minter
-        .mint_yield(&s.minter, &loan_id, &repayment_id);
+    assert_eq!(
+        s.yield_minter
+            .try_mint_yield(&s.minter, &loan_id, &repayment_id),
+        Err(Ok(YieldMinterError::ZeroAmounts.into()))
+    );
 }
 
 #[test]
-#[should_panic]
 fn non_minter_cannot_mint_yield() {
     let s = setup();
     let (loan_id, repayment_id) = draw_and_record(&s);
     let stranger = Address::generate(&s.env);
-    s.yield_minter
-        .mint_yield(&stranger, &loan_id, &repayment_id);
+    assert_eq!(
+        s.yield_minter
+            .try_mint_yield(&stranger, &loan_id, &repayment_id),
+        Err(Ok(YieldMinterError::Unauthorized.into()))
+    );
 }
 
 #[test]
 fn admin_can_set_treasury() {
     let s = setup();
     let new_treasury = Address::generate(&s.env);
-    s.yield_minter.set_treasury(&s.treasurer, &new_treasury);
+    s.yield_minter.set_treasury(&new_treasury);
     assert_eq!(s.yield_minter.treasury(), new_treasury);
 }
 
 #[test]
-#[should_panic(expected = "Error(Contract, #2)")]
 fn set_treasury_to_same_value_is_rejected() {
     let s = setup();
-    s.yield_minter.set_treasury(&s.treasurer, &s.treasury);
+    assert_eq!(
+        s.yield_minter.try_set_treasury(&s.treasury),
+        Err(Ok(YieldMinterError::SameValue.into()))
+    );
 }
 
 #[test]
-#[should_panic]
-fn non_admin_cannot_set_treasury() {
+fn non_owner_cannot_set_treasury() {
     let s = setup();
     let new_treasury = Address::generate(&s.env);
-    s.yield_minter.set_treasury(&s.minter, &new_treasury);
+
+    // Clear the blanket auth mock so the owner (access-manager) check is enforced.
+    s.env.mock_auths(&[]);
+    assert!(s.yield_minter.try_set_treasury(&new_treasury).is_err());
 }
 
 #[test]
 fn yield_routes_to_updated_treasury() {
     let s = setup();
     let new_treasury = Address::generate(&s.env);
-    s.yield_minter.set_treasury(&s.treasurer, &new_treasury);
+    s.yield_minter.set_treasury(&new_treasury);
 
     let (loan_id, repayment_id) = draw_and_record(&s);
     s.yield_minter
