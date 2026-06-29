@@ -10,6 +10,7 @@ use soroban_sdk::{
 };
 use stellar_contract_utils::pausable::PausableError;
 
+const MAX_DEADLINE: u64 = u64::MAX;
 const MIN_DEPOSIT: i128 = 10_000_000_000;
 const TX_LIMIT: i128 = 50_000_000_000_000;
 const WINDOW_LIMIT: i128 = 100_000_000_000_000;
@@ -341,11 +342,12 @@ fn claim_deposit_request() {
 
     let digest = s
         .deposit_manager
-        .digest(&request_id, &s.user, &deposit_amount);
+        .digest(&request_id, &s.user, &deposit_amount, &MAX_DEADLINE);
     let signature = s.signing_key.sign(&digest.to_array());
     let sig = BytesN::from_array(&s.env, &signature.to_bytes());
 
-    s.deposit_manager.claim_request(&request_id, &sig);
+    s.deposit_manager
+        .claim_request(&request_id, &sig, &MAX_DEADLINE);
 
     assert_eq!(
         s.share.balance(&s.user),
@@ -364,19 +366,19 @@ fn claim_request_bad_signature_panic() {
         .mock_all_auths()
         .request_deposit(&s.user, &deposit_amount);
 
-    let digest = s
-        .deposit_manager
-        .digest(&request_id, &s.user, &(deposit_amount + 1));
+    let digest =
+        s.deposit_manager
+            .digest(&request_id, &s.user, &(deposit_amount + 1), &MAX_DEADLINE);
     let signature = s.signing_key.sign(&digest.to_array());
     let sig = BytesN::from_array(&s.env, &signature.to_bytes());
 
     assert!(s
         .deposit_manager
-        .try_verify_request(&request_id, &sig)
+        .try_verify_request(&request_id, &sig, &MAX_DEADLINE)
         .is_err());
     assert!(s
         .deposit_manager
-        .try_claim_request(&request_id, &sig)
+        .try_claim_request(&request_id, &sig, &MAX_DEADLINE)
         .is_err());
 }
 
@@ -393,15 +395,21 @@ fn claim_request_double_claim_panic() {
 
     let digest = s
         .deposit_manager
-        .digest(&request_id, &s.user, &deposit_amount);
+        .digest(&request_id, &s.user, &deposit_amount, &MAX_DEADLINE);
     let signature = s.signing_key.sign(&digest.to_array());
     let sig = BytesN::from_array(&s.env, &signature.to_bytes());
 
-    assert_eq!(s.deposit_manager.verify_request(&request_id, &sig), digest);
-    s.deposit_manager.claim_request(&request_id, &sig);
+    assert_eq!(
+        s.deposit_manager
+            .verify_request(&request_id, &sig, &MAX_DEADLINE),
+        digest
+    );
+    s.deposit_manager
+        .claim_request(&request_id, &sig, &MAX_DEADLINE);
 
     assert_eq!(
-        s.deposit_manager.try_claim_request(&request_id, &sig),
+        s.deposit_manager
+            .try_claim_request(&request_id, &sig, &MAX_DEADLINE),
         Err(Ok(RequestQueueError::AlreadyClaimed.into()))
     );
 }

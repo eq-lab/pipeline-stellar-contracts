@@ -15,6 +15,7 @@ pub struct Voucher {
     pub request_id: u128,
     pub sender: Address,
     pub amount: i128,
+    pub deadline: u64,
 }
 
 #[contracttype]
