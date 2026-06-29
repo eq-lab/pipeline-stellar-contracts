@@ -28,10 +28,12 @@ pub enum LoanRegistryError {
     InvalidTranches = 11,
     /// The maturity date is not strictly after the origination date.
     InvalidMaturityDate = 12,
+    /// The origination date is greater than current ledger timestamp.
+    InvalidOriginationDate = 13,
     /// The off-taker price is below the facility size.
-    InvalidOfftakerPrice = 13,
+    InvalidOfftakerPrice = 14,
     /// A rollover was attempted before the loan matured.
-    NotMatured = 14,
+    NotMatured = 15,
     /// `consume_yield` was called before a yield minter was configured.
-    YieldMinterNotConfigured = 15,
+    YieldMinterNotConfigured = 16,
 }

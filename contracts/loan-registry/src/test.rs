@@ -206,6 +206,24 @@ fn draw_loan_rejects_mismatched_tranches() {
 }
 
 #[test]
+fn draw_loan_rejects_future_origination_date() {
+    let s = setup();
+    let borrower = Address::generate(&s.env);
+    let mut bad = default_economics();
+    bad.origination_date = 1;
+    assert_eq!(
+        s.registry.try_draw_loan(
+            &borrower,
+            &String::from_str(&s.env, DEFAULT_METADATA_URI),
+            &bad,
+            &DEFAULT_CCR,
+            &default_location(&s.env),
+        ),
+        Err(Ok(LoanRegistryError::InvalidOriginationDate.into()))
+    );
+}
+
+#[test]
 fn caller_without_role_cannot_draw() {
     let s = setup();
     let stranger = Address::generate(&s.env);
