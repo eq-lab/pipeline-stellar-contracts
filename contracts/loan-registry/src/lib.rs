@@ -69,6 +69,9 @@ impl LoanRegistry {
         if economics.original_maturity_date <= economics.origination_date {
             panic_with_error!(e, LoanRegistryError::InvalidMaturityDate);
         }
+        if economics.origination_date > e.ledger().timestamp() {
+            panic_with_error!(e, LoanRegistryError::InvalidOriginationDate);
+        }
         if economics.original_offtaker_price < economics.original_facility_size {
             panic_with_error!(e, LoanRegistryError::InvalidOfftakerPrice);
         }
