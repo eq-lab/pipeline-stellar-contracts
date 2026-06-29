@@ -7,4 +7,5 @@ pub enum RequestQueueError {
     NotInitialized = 1,
     RequestNotFound = 2,
     AlreadyClaimed = 3,
+    DeadlineExpired = 4,
 }

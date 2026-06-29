@@ -2,7 +2,11 @@
 
 use super::*;
 use ed25519_dalek::{Signer, SigningKey};
-use soroban_sdk::{contract, contractimpl, testutils::Address as _, Address, BytesN, Env};
+use soroban_sdk::{
+    contract, contractimpl,
+    testutils::{Address as _, Ledger as _},
+    Address, BytesN, Env,
+};
 
 #[contract]
 struct RequestQueueMock;
@@ -25,8 +29,8 @@ impl RequestQueueMock {
         )
     }
 
-    pub fn claim(e: &Env, request_id: u128, signature: BytesN<64>) -> Request {
-        claim_request(e, request_id, signature)
+    pub fn claim(e: &Env, request_id: u128, signature: BytesN<64>, deadline: u64) -> Request {
+        claim_request(e, request_id, signature, deadline)
     }
 }
 
@@ -62,8 +66,10 @@ fn setup<'a>() -> Setup<'a> {
     }
 }
 
-fn sign(s: &Setup, request_id: u128, user: &Address, amount: i128) -> BytesN<64> {
-    let digest = s.client.digest(&request_id, user, &amount);
+const DEADLINE: u64 = 1_000;
+
+fn sign(s: &Setup, request_id: u128, user: &Address, amount: i128, deadline: u64) -> BytesN<64> {
+    let digest = s.client.digest(&request_id, user, &amount, &deadline);
     let signature = s.signing_key.sign(&digest.to_array());
     BytesN::from_array(&s.env, &signature.to_bytes())
 }
@@ -85,9 +91,9 @@ fn enqueue_assigns_sequential_ids_and_stores_request() {
 fn claim_with_valid_signature_marks_claimed_and_returns_request() {
     let s = setup();
     let id = s.client.enqueue(&s.user, &400);
-    let sig = sign(&s, id, &s.user, 400);
+    let sig = sign(&s, id, &s.user, 400, DEADLINE);
 
-    let claimed = s.client.claim(&id, &sig);
+    let claimed = s.client.claim(&id, &sig, &DEADLINE);
 
     assert_eq!(claimed.amount, 400);
     assert!(claimed.claimed);
@@ -98,22 +104,22 @@ fn claim_with_valid_signature_marks_claimed_and_returns_request() {
 fn claim_rejects_bad_signature() {
     let s = setup();
     let id = s.client.enqueue(&s.user, &400);
-    let sig = sign(&s, id, &s.user, 999);
+    let sig = sign(&s, id, &s.user, 999, DEADLINE);
 
     // A bad signature fails inside `ed25519_verify`, which surfaces as a host
     // (crypto) error rather than a contract error.
-    assert!(s.client.try_claim(&id, &sig).is_err());
+    assert!(s.client.try_claim(&id, &sig, &DEADLINE).is_err());
 }
 
 #[test]
 fn claim_cannot_happen_twice() {
     let s = setup();
     let id = s.client.enqueue(&s.user, &400);
-    let sig = sign(&s, id, &s.user, 400);
+    let sig = sign(&s, id, &s.user, 400, DEADLINE);
 
-    s.client.claim(&id, &sig);
+    s.client.claim(&id, &sig, &DEADLINE);
 
-    match s.client.try_claim(&id, &sig) {
+    match s.client.try_claim(&id, &sig, &DEADLINE) {
         Err(Ok(e)) => assert_eq!(e, RequestQueueError::AlreadyClaimed.into()),
         _ => panic!("expected AlreadyClaimed error on second claim"),
     }
@@ -123,12 +129,40 @@ fn claim_cannot_happen_twice() {
 fn verify_request_returns_digest_for_valid_signature() {
     let s = setup();
     let id = s.client.enqueue(&s.user, &400);
-    let sig = sign(&s, id, &s.user, 400);
+    let sig = sign(&s, id, &s.user, 400, DEADLINE);
 
     assert_eq!(
-        s.client.verify_request(&id, &sig),
-        s.client.digest(&id, &s.user, &400)
+        s.client.verify_request(&id, &sig, &DEADLINE),
+        s.client.digest(&id, &s.user, &400, &DEADLINE)
     );
+}
+
+#[test]
+fn claim_rejects_expired_deadline() {
+    let s = setup();
+    let id = s.client.enqueue(&s.user, &400);
+    let sig = sign(&s, id, &s.user, 400, DEADLINE);
+
+    // Advance the ledger past the signed deadline.
+    s.env.ledger().set_timestamp(DEADLINE + 1);
+
+    match s.client.try_claim(&id, &sig, &DEADLINE) {
+        Err(Ok(e)) => assert_eq!(e, RequestQueueError::DeadlineExpired.into()),
+        _ => panic!("expected DeadlineExpired error past the deadline"),
+    }
+}
+
+#[test]
+fn claim_succeeds_at_exact_deadline() {
+    let s = setup();
+    let id = s.client.enqueue(&s.user, &400);
+    let sig = sign(&s, id, &s.user, 400, DEADLINE);
+
+    // Claiming at exactly the deadline is still allowed.
+    s.env.ledger().set_timestamp(DEADLINE);
+
+    let claimed = s.client.claim(&id, &sig, &DEADLINE);
+    assert!(claimed.claimed);
 }
 
 #[test]
@@ -142,9 +176,9 @@ fn set_verifier_rotates_the_signing_key() {
     s.client.set_verifier(&caller, &new_verifier);
     assert_eq!(s.client.verifier(), new_verifier);
 
-    let digest = s.client.digest(&id, &s.user, &400);
+    let digest = s.client.digest(&id, &s.user, &400, &DEADLINE);
     let signature = new_key.sign(&digest.to_array());
     let sig = BytesN::from_array(&s.env, &signature.to_bytes());
-    let claimed = s.client.claim(&id, &sig);
+    let claimed = s.client.claim(&id, &sig, &DEADLINE);
     assert!(claimed.claimed);
 }

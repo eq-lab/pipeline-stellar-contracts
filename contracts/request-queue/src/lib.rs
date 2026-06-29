@@ -32,12 +32,23 @@ pub trait RequestQueue {
         crypto::domain_separator(e)
     }
 
-    fn digest(e: &Env, request_id: u128, sender: Address, amount: i128) -> BytesN<32> {
-        crypto::digest(e, request_id, sender, amount)
+    fn digest(
+        e: &Env,
+        request_id: u128,
+        sender: Address,
+        amount: i128,
+        deadline: u64,
+    ) -> BytesN<32> {
+        crypto::digest(e, request_id, sender, amount, deadline)
     }
 
-    fn verify_request(e: &Env, request_id: u128, signature: BytesN<64>) -> BytesN<32> {
-        crypto::verify_request(e, request_id, signature)
+    fn verify_request(
+        e: &Env,
+        request_id: u128,
+        signature: BytesN<64>,
+        deadline: u64,
+    ) -> BytesN<32> {
+        crypto::verify_request(e, request_id, signature, deadline)
     }
 
     fn set_verifier(e: &Env, caller: Address, new_verifier: BytesN<32>);

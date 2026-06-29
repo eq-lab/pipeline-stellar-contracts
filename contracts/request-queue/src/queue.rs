@@ -23,14 +23,14 @@ pub fn enqueue_request(e: &Env, request: Request) -> u128 {
     request_id
 }
 
-pub fn claim_request(e: &Env, request_id: u128, signature: BytesN<64>) -> Request {
+pub fn claim_request(e: &Env, request_id: u128, signature: BytesN<64>, deadline: u64) -> Request {
     let mut request = storage::get_request(e, request_id);
 
     if request.claimed {
         panic_with_error!(e, RequestQueueError::AlreadyClaimed);
     }
 
-    crypto::verify_request(e, request_id, signature);
+    crypto::verify_request(e, request_id, signature, deadline);
 
     request.claimed = true;
     storage::save_request(e, request_id, &request);

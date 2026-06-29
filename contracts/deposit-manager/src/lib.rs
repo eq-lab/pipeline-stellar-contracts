@@ -152,8 +152,13 @@ impl DepositManager {
     }
 
     #[when_not_paused]
-    pub fn claim_request(e: &Env, request_id: u128, verifier_signature: BytesN<64>) -> i128 {
-        let request = request_queue::claim_request(e, request_id, verifier_signature);
+    pub fn claim_request(
+        e: &Env,
+        request_id: u128,
+        verifier_signature: BytesN<64>,
+        deadline: u64,
+    ) -> i128 {
+        let request = request_queue::claim_request(e, request_id, verifier_signature, deadline);
 
         access_manager_invoke(
             e,

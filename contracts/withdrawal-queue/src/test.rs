@@ -6,6 +6,7 @@ use request_queue::RequestQueueError;
 use soroban_sdk::{testutils::Address as _, token::StellarAssetClient, Address, BytesN, Env};
 use stellar_contract_utils::pausable::PausableError;
 
+const MAX_DEADLINE: u64 = u64::MAX;
 const ONE_TOKEN: i128 = 10_000_000;
 const USER_SHARES: i128 = 1_000 * ONE_TOKEN;
 const CUSTODIAN_FUNDING: i128 = 1_000_000 * ONE_TOKEN;
@@ -75,7 +76,9 @@ fn setup<'a>() -> Setup<'a> {
 }
 
 fn sign(s: &Setup, request_id: u128, amount: i128) -> BytesN<64> {
-    let digest = s.client.digest(&request_id, &s.user, &amount);
+    let digest = s
+        .client
+        .digest(&request_id, &s.user, &amount, &MAX_DEADLINE);
     BytesN::from_array(&s.env, &s.signing_key.sign(&digest.to_array()).to_bytes())
 }
 
@@ -159,7 +162,7 @@ fn claim_request() {
         .request_withdrawal(&s.user, &requested_amount);
 
     let sig = sign(&s, request_id, requested_amount);
-    let claimed_amount = s.client.claim_request(&request_id, &sig);
+    let claimed_amount = s.client.claim_request(&request_id, &sig, &MAX_DEADLINE);
 
     assert_eq!(claimed_amount, requested_amount);
     assert_eq!(s.client.total_queued(), requested_amount);
@@ -188,7 +191,7 @@ fn claim_request_applies_rate() {
         .request_withdrawal(&s.user, &requested_amount);
 
     let sig = sign(&s, request_id, requested_amount);
-    let claimed_amount = s.client.claim_request(&request_id, &sig);
+    let claimed_amount = s.client.claim_request(&request_id, &sig, &MAX_DEADLINE);
 
     assert_eq!(claimed_amount, requested_amount / 2);
     assert_eq!(s.asset.balance(&s.user), requested_amount / 2);
@@ -225,27 +228,36 @@ fn claim_request_fifo() {
     let sig_1 = sign(&s, request_id_1, second_amount);
 
     assert_eq!(
-        s.client.try_claim_request(&request_id_0, &sig_0),
+        s.client
+            .try_claim_request(&request_id_0, &sig_0, &MAX_DEADLINE),
         Err(Ok(WithdrawalQueueError::TooEarly.into()))
     );
 
     s.asset.mock_all_auths().mint(&s.custodian, &first_amount);
     assert_eq!(
-        s.client.try_claim_request(&request_id_1, &sig_1),
+        s.client
+            .try_claim_request(&request_id_1, &sig_1, &MAX_DEADLINE),
         Err(Ok(WithdrawalQueueError::TooEarly.into()))
     );
 
-    assert_eq!(s.client.claim_request(&request_id_0, &sig_0), first_amount);
+    assert_eq!(
+        s.client.claim_request(&request_id_0, &sig_0, &MAX_DEADLINE),
+        first_amount
+    );
     assert_eq!(s.client.total_claimed(), first_amount);
     assert_eq!(s.asset.balance(&s.user), first_amount);
 
     assert_eq!(
-        s.client.try_claim_request(&request_id_1, &sig_1),
+        s.client
+            .try_claim_request(&request_id_1, &sig_1, &MAX_DEADLINE),
         Err(Ok(WithdrawalQueueError::TooEarly.into()))
     );
 
     s.asset.mock_all_auths().mint(&s.custodian, &second_amount);
-    assert_eq!(s.client.claim_request(&request_id_1, &sig_1), second_amount);
+    assert_eq!(
+        s.client.claim_request(&request_id_1, &sig_1, &MAX_DEADLINE),
+        second_amount
+    );
     assert_eq!(s.client.total_claimed(), first_amount + second_amount);
     assert_eq!(s.asset.balance(&s.user), first_amount + second_amount);
 }
@@ -293,7 +305,10 @@ fn total_queued_and_claimed_track_shares_under_non_par_rate() {
     assert!(s.client.claimable(&request_id_0));
     assert!(!s.client.claimable(&request_id_1));
 
-    assert_eq!(s.client.claim_request(&request_id_0, &sig_0), fund_0);
+    assert_eq!(
+        s.client.claim_request(&request_id_0, &sig_0, &MAX_DEADLINE),
+        fund_0
+    );
     assert_eq!(s.client.total_claimed(), first_shares);
     assert_eq!(s.asset.balance(&s.user), fund_0);
     assert!(!s.client.claimable(&request_id_0));
@@ -302,7 +317,10 @@ fn total_queued_and_claimed_track_shares_under_non_par_rate() {
     s.asset.mock_all_auths().mint(&s.custodian, &fund_1);
     assert!(s.client.claimable(&request_id_1));
 
-    assert_eq!(s.client.claim_request(&request_id_1, &sig_1), fund_1);
+    assert_eq!(
+        s.client.claim_request(&request_id_1, &sig_1, &MAX_DEADLINE),
+        fund_1
+    );
     assert_eq!(s.client.total_claimed(), first_shares + second_shares);
     assert_eq!(s.asset.balance(&s.user), fund_0 + fund_1);
     assert_eq!(s.share.balance(&s.client.address), 0);
@@ -334,7 +352,7 @@ fn claimable_view() {
     assert!(s.client.claimable(&request_id));
 
     let sig = sign(&s, request_id, requested_amount);
-    s.client.claim_request(&request_id, &sig);
+    s.client.claim_request(&request_id, &sig, &MAX_DEADLINE);
     assert!(!s.client.claimable(&request_id));
 }
 
@@ -350,8 +368,14 @@ fn claim_request_rejects_bad_signature() {
         .request_withdrawal(&s.user, &requested_amount);
 
     let sig = sign(&s, request_id, requested_amount + 1);
-    assert!(s.client.try_verify_request(&request_id, &sig).is_err());
-    assert!(s.client.try_claim_request(&request_id, &sig).is_err());
+    assert!(s
+        .client
+        .try_verify_request(&request_id, &sig, &MAX_DEADLINE)
+        .is_err());
+    assert!(s
+        .client
+        .try_claim_request(&request_id, &sig, &MAX_DEADLINE)
+        .is_err());
 }
 
 #[test]
@@ -366,10 +390,10 @@ fn claim_request_cannot_be_claimed_twice() {
         .request_withdrawal(&s.user, &requested_amount);
 
     let sig = sign(&s, request_id, requested_amount);
-    s.client.claim_request(&request_id, &sig);
+    s.client.claim_request(&request_id, &sig, &MAX_DEADLINE);
 
     assert_eq!(
-        s.client.try_claim_request(&request_id, &sig),
+        s.client.try_claim_request(&request_id, &sig, &MAX_DEADLINE),
         Err(Ok(RequestQueueError::AlreadyClaimed.into()))
     );
 }
@@ -385,9 +409,14 @@ fn verify_request_returns_digest_for_valid_signature() {
         .mock_all_auths()
         .request_withdrawal(&s.user, &requested_amount);
 
-    let digest = s.client.digest(&request_id, &s.user, &requested_amount);
+    let digest = s
+        .client
+        .digest(&request_id, &s.user, &requested_amount, &MAX_DEADLINE);
     let sig = sign(&s, request_id, requested_amount);
-    assert_eq!(s.client.verify_request(&request_id, &sig), digest);
+    assert_eq!(
+        s.client.verify_request(&request_id, &sig, &MAX_DEADLINE),
+        digest
+    );
 }
 
 #[test]

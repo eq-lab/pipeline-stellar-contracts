@@ -21,7 +21,7 @@ use soroban_sdk::{
     vec, Address, BytesN, Env, IntoVal, String, Symbol, TryFromVal,
 };
 
-use crate::constants::{DEPOSIT, MIN_DEPOSIT, SHIFT, TX_LIMIT, WINDOW, WINDOW_LIMIT};
+use crate::constants::{DEPOSIT, MAX_DEADLINE, MIN_DEPOSIT, SHIFT, TX_LIMIT, WINDOW, WINDOW_LIMIT};
 
 struct Setup<'a> {
     env: Env,
@@ -361,9 +361,15 @@ fn full_user_flow() {
     whitelist(&s.env, &s.access_manager, &s.plusd, &s.executor, &s.user);
     assert!(s.plusd_admin.authorized(&s.user));
 
-    let digest = s.deposit_manager.digest(&deposit_id, &s.user, &DEPOSIT);
+    let digest = s
+        .deposit_manager
+        .digest(&deposit_id, &s.user, &DEPOSIT, &MAX_DEADLINE);
     let sig = sign(&s.env, &s.deposit_verifier_key, &digest);
-    assert_eq!(s.deposit_manager.claim_request(&deposit_id, &sig), DEPOSIT);
+    assert_eq!(
+        s.deposit_manager
+            .claim_request(&deposit_id, &sig, &MAX_DEADLINE),
+        DEPOSIT
+    );
     assert_eq!(s.plusd_token.balance(&s.user), DEPOSIT);
 
     let shares = s.s_plusd.deposit(&DEPOSIT, &s.user, &s.user, &s.user);
@@ -400,12 +406,13 @@ fn full_user_flow() {
         withdraw_amount
     );
 
-    let w_digest = s
-        .withdrawal_queue
-        .digest(&withdrawal_id, &s.user, &withdraw_amount);
+    let w_digest =
+        s.withdrawal_queue
+            .digest(&withdrawal_id, &s.user, &withdraw_amount, &MAX_DEADLINE);
     let w_sig = sign(&s.env, &s.withdrawal_verifier_key, &w_digest);
     assert_eq!(
-        s.withdrawal_queue.claim_request(&withdrawal_id, &w_sig),
+        s.withdrawal_queue
+            .claim_request(&withdrawal_id, &w_sig, &MAX_DEADLINE),
         withdraw_amount
     );
 
