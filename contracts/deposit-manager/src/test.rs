@@ -254,6 +254,8 @@ fn request_deposit() {
     let custodian_asset_balance_before = asset.balance(&s.custodian);
     let user_asset_balance_before = asset.balance(&s.user);
 
+    let next_request_id_before = s.deposit_manager.next_request_id();
+
     let deposit_amount = 4 * MIN_DEPOSIT;
     let request_id = s
         .deposit_manager
@@ -261,6 +263,10 @@ fn request_deposit() {
         .request_deposit(&s.user, &deposit_amount);
 
     assert_eq!(request_id, 0);
+    assert_eq!(
+        s.deposit_manager.next_request_id(),
+        next_request_id_before + 1
+    );
     assert_eq!(
         asset.balance(&s.custodian),
         custodian_asset_balance_before + deposit_amount
