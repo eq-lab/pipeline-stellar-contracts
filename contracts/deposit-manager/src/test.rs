@@ -263,7 +263,10 @@ fn request_deposit() {
         .request_deposit(&s.user, &deposit_amount);
 
     assert_eq!(request_id, 0);
-    assert_eq!(s.deposit_manager.next_request_id(), next_request_id_before + 1);
+    assert_eq!(
+        s.deposit_manager.next_request_id(),
+        next_request_id_before + 1
+    );
     assert_eq!(
         asset.balance(&s.custodian),
         custodian_asset_balance_before + deposit_amount
