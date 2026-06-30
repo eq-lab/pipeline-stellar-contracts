@@ -1,4 +1,5 @@
 use soroban_sdk::{contracttype, panic_with_error, Address, Env};
+use ttl::extend_persistent;
 
 use crate::{error::WithdrawalQueueError, RATE_ONE};
 
@@ -42,9 +43,11 @@ pub fn total_claimed(e: &Env) -> i128 {
 }
 
 pub fn withdrawal_request_queued(e: &Env, request_id: u128) -> i128 {
+    let key = DataKey::Queued(request_id);
     e.storage()
         .persistent()
-        .get(&DataKey::Queued(request_id))
+        .get(&key)
+        .inspect(|_| extend_persistent(e, &key))
         .unwrap_or(0)
 }
 
@@ -74,9 +77,9 @@ pub fn increase_total_claimed(e: &Env, delta: i128) -> i128 {
 }
 
 pub fn set_request_queued(e: &Env, request_id: u128, queued: i128) {
-    e.storage()
-        .persistent()
-        .set(&DataKey::Queued(request_id), &queued);
+    let key = DataKey::Queued(request_id);
+    e.storage().persistent().set(&key, &queued);
+    extend_persistent(e, &key);
 }
 
 pub fn set_custodian(e: &Env, new_custodian: &Address) {

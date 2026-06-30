@@ -1,15 +1,17 @@
 use soroban_sdk::{contracttype, xdr::ToXdr, Address, BytesN, Env, Symbol, Val, Vec};
+use ttl::{extend_persistent, DAY_IN_LEDGERS};
 
 // ################## CONSTANTS ##################
-
-const DAY_IN_LEDGERS: u32 = 17280;
-pub const EXTEND_AMOUNT: u32 = 90 * DAY_IN_LEDGERS;
-pub const TTL_THRESHOLD: u32 = EXTEND_AMOUNT - DAY_IN_LEDGERS;
 
 /// How long (seconds) a scheduled operation stays executable after it becomes
 /// ready before it expires and must be scheduled again. Mirrors the one-week
 /// expiration of OpenZeppelin's `AccessManager`.
 pub const EXPIRATION: u64 = 7 * 24 * 60 * 60;
+
+/// Assumed ledger close time in seconds, used to size a scheduled operation's
+/// temporary-storage TTL from its wall-clock validity window. Soroban targets
+/// ~5s; if ledgers close slower the entry merely lives a little longer.
+const LEDGER_SECONDS: u64 = 5;
 
 /// The super-role. Members of `ADMIN_ROLE` can administer every role and every
 /// target. It is the default admin of every role and the default required role
@@ -94,7 +96,7 @@ pub struct Operation {
 pub enum DataKey {
     /// (account, role) -> Membership
     RoleMember(Address, Symbol),
-    /// operation id -> Schedule
+    /// operation id -> Schedule (temporary; TTL sized to outlive its window)
     ScheduledOp(BytesN<32>),
     /// role -> admin role (who may grant/revoke `role`)
     RoleAdmin(Symbol),
@@ -114,19 +116,16 @@ pub enum DataKey {
 
 pub fn get_membership(e: &Env, account: &Address, role: &Symbol) -> Option<Membership> {
     let key = DataKey::RoleMember(account.clone(), role.clone());
-    e.storage().persistent().get(&key).inspect(|_| {
-        e.storage()
-            .persistent()
-            .extend_ttl(&key, TTL_THRESHOLD, EXTEND_AMOUNT)
-    })
+    e.storage()
+        .persistent()
+        .get(&key)
+        .inspect(|_| extend_persistent(e, &key))
 }
 
 pub fn set_membership(e: &Env, account: &Address, role: &Symbol, membership: &Membership) {
     let key = DataKey::RoleMember(account.clone(), role.clone());
     e.storage().persistent().set(&key, membership);
-    e.storage()
-        .persistent()
-        .extend_ttl(&key, TTL_THRESHOLD, EXTEND_AMOUNT);
+    extend_persistent(e, &key);
 }
 
 pub fn remove_membership(e: &Env, account: &Address, role: &Symbol) {
@@ -161,44 +160,50 @@ pub fn role_status(e: &Env, account: &Address, role: &Symbol) -> RoleStatus {
 
 /// The admin role of `role`, defaulting to `ADMIN_ROLE` when unset.
 pub fn get_role_admin(e: &Env, role: &Symbol) -> Symbol {
+    let key = DataKey::RoleAdmin(role.clone());
     e.storage()
         .persistent()
-        .get(&DataKey::RoleAdmin(role.clone()))
+        .get(&key)
+        .inspect(|_| extend_persistent(e, &key))
         .unwrap_or_else(|| admin_role(e))
 }
 
 pub fn set_role_admin(e: &Env, role: &Symbol, admin: &Symbol) {
-    e.storage()
-        .persistent()
-        .set(&DataKey::RoleAdmin(role.clone()), admin);
+    let key = DataKey::RoleAdmin(role.clone());
+    e.storage().persistent().set(&key, admin);
+    extend_persistent(e, &key);
 }
 
 /// The guardian role of `role`, defaulting to `ADMIN_ROLE` when unset.
 pub fn get_role_guardian(e: &Env, role: &Symbol) -> Symbol {
+    let key = DataKey::RoleGuardian(role.clone());
     e.storage()
         .persistent()
-        .get(&DataKey::RoleGuardian(role.clone()))
+        .get(&key)
+        .inspect(|_| extend_persistent(e, &key))
         .unwrap_or_else(|| admin_role(e))
 }
 
 pub fn set_role_guardian(e: &Env, role: &Symbol, guardian: &Symbol) {
-    e.storage()
-        .persistent()
-        .set(&DataKey::RoleGuardian(role.clone()), guardian);
+    let key = DataKey::RoleGuardian(role.clone());
+    e.storage().persistent().set(&key, guardian);
+    extend_persistent(e, &key);
 }
 
 /// The grant delay of `role` in seconds, defaulting to `0`.
 pub fn get_role_grant_delay(e: &Env, role: &Symbol) -> u32 {
+    let key = DataKey::RoleGrantDelay(role.clone());
     e.storage()
         .persistent()
-        .get(&DataKey::RoleGrantDelay(role.clone()))
+        .get(&key)
+        .inspect(|_| extend_persistent(e, &key))
         .unwrap_or(0)
 }
 
 pub fn set_role_grant_delay(e: &Env, role: &Symbol, delay: u32) {
-    e.storage()
-        .persistent()
-        .set(&DataKey::RoleGrantDelay(role.clone()), &delay);
+    let key = DataKey::RoleGrantDelay(role.clone());
+    e.storage().persistent().set(&key, &delay);
+    extend_persistent(e, &key);
 }
 
 // ################## TARGET CONFIG ##################
@@ -206,48 +211,50 @@ pub fn set_role_grant_delay(e: &Env, role: &Symbol, delay: u32) {
 /// The role required to call `function` on `target`, defaulting to `ADMIN_ROLE`
 /// so that unconfigured functions are admin-only.
 pub fn get_target_function_role(e: &Env, target: &Address, function: &Symbol) -> Symbol {
+    let key = DataKey::TargetFunctionRole(target.clone(), function.clone());
     e.storage()
         .persistent()
-        .get(&DataKey::TargetFunctionRole(
-            target.clone(),
-            function.clone(),
-        ))
+        .get(&key)
+        .inspect(|_| extend_persistent(e, &key))
         .unwrap_or_else(|| admin_role(e))
 }
 
 pub fn set_target_function_role(e: &Env, target: &Address, function: &Symbol, role: &Symbol) {
-    e.storage().persistent().set(
-        &DataKey::TargetFunctionRole(target.clone(), function.clone()),
-        role,
-    );
+    let key = DataKey::TargetFunctionRole(target.clone(), function.clone());
+    e.storage().persistent().set(&key, role);
+    extend_persistent(e, &key);
 }
 
 pub fn is_target_closed(e: &Env, target: &Address) -> bool {
+    let key = DataKey::TargetClosed(target.clone());
     e.storage()
         .persistent()
-        .get(&DataKey::TargetClosed(target.clone()))
+        .get(&key)
+        .inspect(|_| extend_persistent(e, &key))
         .unwrap_or(false)
 }
 
 pub fn set_target_closed(e: &Env, target: &Address, closed: bool) {
-    e.storage()
-        .persistent()
-        .set(&DataKey::TargetClosed(target.clone()), &closed);
+    let key = DataKey::TargetClosed(target.clone());
+    e.storage().persistent().set(&key, &closed);
+    extend_persistent(e, &key);
 }
 
 /// The admin delay of `target` in seconds, defaulting to `0`. Reserved for a
 /// future scheduling implementation.
 pub fn get_target_admin_delay(e: &Env, target: &Address) -> u32 {
+    let key = DataKey::TargetAdminDelay(target.clone());
     e.storage()
         .persistent()
-        .get(&DataKey::TargetAdminDelay(target.clone()))
+        .get(&key)
+        .inspect(|_| extend_persistent(e, &key))
         .unwrap_or(0)
 }
 
 pub fn set_target_admin_delay(e: &Env, target: &Address, delay: u32) {
-    e.storage()
-        .persistent()
-        .set(&DataKey::TargetAdminDelay(target.clone()), &delay);
+    let key = DataKey::TargetAdminDelay(target.clone());
+    e.storage().persistent().set(&key, &delay);
+    extend_persistent(e, &key);
 }
 
 /// Computes whether `caller` may call `function` on `target` right now.
@@ -302,22 +309,38 @@ pub fn is_expired(e: &Env, timepoint: u64) -> bool {
 }
 
 pub fn get_schedule_entry(e: &Env, id: &BytesN<32>) -> Option<Schedule> {
-    let key = DataKey::ScheduledOp(id.clone());
-    e.storage().persistent().get(&key).inspect(|_| {
-        e.storage()
-            .persistent()
-            .extend_ttl(&key, TTL_THRESHOLD, EXTEND_AMOUNT)
-    })
+    e.storage()
+        .temporary()
+        .get(&DataKey::ScheduledOp(id.clone()))
+}
+
+/// Ledgers a scheduled-operation entry should live for, sized from its own
+/// validity window. An active entry (`timepoint != 0`) must outlive its
+/// execution window — from now until `timepoint + EXPIRATION` — so it can never
+/// be reclaimed while still executable. A consumed/canceled slot (`timepoint
+/// == 0`) only lingers to keep its nonce readable for an imminent re-schedule;
+/// once that lapses the nonce resets, which is harmless as the operation is long
+/// dead. The host caps the result at the network max entry TTL, so a schedule
+/// horizon beyond that (~6 months) is rejected there rather than silently lost.
+fn schedule_ttl(e: &Env, timepoint: u64) -> u32 {
+    let seconds = if timepoint == 0 {
+        EXPIRATION
+    } else {
+        timepoint.saturating_sub(e.ledger().timestamp()) + EXPIRATION
+    };
+    // Round up to ledgers and add a day of slack against faster-than-assumed
+    // ledger closes.
+    let ledgers = seconds / LEDGER_SECONDS + u64::from(DAY_IN_LEDGERS);
+    ledgers.min(u64::from(u32::MAX)) as u32
 }
 
 pub fn set_schedule_entry(e: &Env, id: &BytesN<32>, timepoint: u64, nonce: u32) {
     let key = DataKey::ScheduledOp(id.clone());
+    let live_for = schedule_ttl(e, timepoint);
     e.storage()
-        .persistent()
+        .temporary()
         .set(&key, &Schedule { timepoint, nonce });
-    e.storage()
-        .persistent()
-        .extend_ttl(&key, TTL_THRESHOLD, EXTEND_AMOUNT);
+    e.storage().temporary().extend_ttl(&key, live_for, live_for);
 }
 
 /// The timepoint at which operation `id` becomes (or became) executable, or `0`

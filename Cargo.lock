@@ -7,6 +7,7 @@ name = "access-manager"
 version = "0.0.0"
 dependencies = [
  "soroban-sdk",
+ "ttl",
 ]
 
 [[package]]
@@ -456,6 +457,7 @@ dependencies = [
  "stellar-access",
  "stellar-contract-utils",
  "stellar-macros",
+ "ttl",
 ]
 
 [[package]]
@@ -920,6 +922,7 @@ dependencies = [
  "stellar-contract-utils",
  "stellar-macros",
  "stellar-tokens",
+ "ttl",
 ]
 
 [[package]]
@@ -1138,6 +1141,7 @@ version = "0.0.0"
 dependencies = [
  "ed25519-dalek",
  "soroban-sdk",
+ "ttl",
 ]
 
 [[package]]
@@ -1569,6 +1573,7 @@ dependencies = [
  "stellar-contract-utils",
  "stellar-macros",
  "stellar-tokens",
+ "ttl",
 ]
 
 [[package]]
@@ -1767,6 +1772,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
 
 [[package]]
+name = "ttl"
+version = "0.0.0"
+dependencies = [
+ "soroban-sdk",
+]
+
+[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1952,6 +1964,7 @@ dependencies = [
  "stellar-access",
  "stellar-contract-utils",
  "stellar-macros",
+ "ttl",
 ]
 
 [[package]]
@@ -1964,6 +1977,7 @@ dependencies = [
  "staked-pipeline-usd",
  "stellar-access",
  "stellar-macros",
+ "ttl",
 ]
 
 [[package]]

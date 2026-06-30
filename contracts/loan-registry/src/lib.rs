@@ -5,6 +5,7 @@ use stellar_contract_utils::pausable::{self as pausable, Pausable};
 use stellar_contract_utils::upgradeable::{self as upgradeable, Upgradeable};
 use stellar_macros::{only_owner, when_not_paused};
 use stellar_tokens::non_fungible::{Base, NonFungibleToken};
+use ttl::extend_instance;
 
 mod error;
 mod event;
@@ -39,6 +40,7 @@ impl LoanRegistry {
     /// * `owner` - Account granted ownership (intended to be the access-manager).
     /// * `name` / `symbol` - NFT collection metadata.
     pub fn __constructor(e: &Env, owner: Address, name: String, symbol: String) {
+        extend_instance(e);
         Base::set_metadata(e, String::from_str(e, ""), name, symbol);
         ownable::set_owner(e, &owner);
     }
@@ -58,6 +60,7 @@ impl LoanRegistry {
         initial_ccr: u32,
         initial_location: LocationUpdate,
     ) -> u32 {
+        extend_instance(e);
         if u128::from(initial_ccr) < ONE {
             panic_with_error!(e, LoanRegistryError::LowCcr);
         }
@@ -130,6 +133,7 @@ impl LoanRegistry {
         new_ccr: u32,
         new_location: LocationUpdate,
     ) {
+        extend_instance(e);
         if status.rank() >= LoanStatus::Default.rank() {
             panic_with_error!(e, LoanRegistryError::WrongCurrentStatus);
         }
@@ -165,6 +169,7 @@ impl LoanRegistry {
     #[only_owner]
     #[when_not_paused]
     pub fn record_payment(e: &Env, loan_id: u32, repayment: RepaymentData) -> u32 {
+        extend_instance(e);
         Self::validate_repayment(e, loan_id, &repayment);
 
         // Capitalize interest accrued under the current terms before booking the
@@ -210,6 +215,7 @@ impl LoanRegistry {
     #[only_owner]
     #[when_not_paused]
     pub fn rollover(e: &Env, loan_id: u32, new_rate: u32, new_maturity_timestamp: u64) {
+        extend_instance(e);
         store::ensure_loan_exists(e, loan_id);
 
         let mut mutable = store::get_mutable(e, loan_id);
@@ -239,6 +245,7 @@ impl LoanRegistry {
     #[only_owner]
     #[when_not_paused]
     pub fn amend_economics(e: &Env, loan_id: u32, new_rate: u32, new_maturity_timestamp: u64) {
+        extend_instance(e);
         store::ensure_loan_exists(e, loan_id);
 
         let mut mutable = store::get_mutable(e, loan_id);
@@ -264,6 +271,7 @@ impl LoanRegistry {
     #[only_owner]
     #[when_not_paused]
     pub fn set_default(e: &Env, loan_id: u32, ccr: u32) {
+        extend_instance(e);
         store::ensure_loan_exists(e, loan_id);
 
         let mut mutable = store::get_mutable(e, loan_id);
@@ -283,6 +291,7 @@ impl LoanRegistry {
     #[only_owner]
     #[when_not_paused]
     pub fn close_loan(e: &Env, loan_id: u32, reason: ClosureReason) {
+        extend_instance(e);
         store::ensure_loan_exists(e, loan_id);
 
         let mut mutable = store::get_mutable(e, loan_id);
@@ -304,6 +313,7 @@ impl LoanRegistry {
     /// owner (the access-manager); configured once the yield minter is deployed.
     #[only_owner]
     pub fn set_yield_minter(e: &Env, new_yield_minter: Address) {
+        extend_instance(e);
         store::set_yield_minter(e, &new_yield_minter);
         event::YieldMinterSet {
             yield_minter: new_yield_minter,
@@ -322,6 +332,7 @@ impl LoanRegistry {
         let yield_minter = store::yield_minter(e)
             .unwrap_or_else(|| panic_with_error!(e, LoanRegistryError::YieldMinterNotConfigured));
         yield_minter.require_auth();
+        extend_instance(e);
 
         store::ensure_loan_exists(e, loan_id);
         if repayment_id >= store::get_mutable(e, loan_id).next_repayment_id {
@@ -463,11 +474,13 @@ impl Ownable for LoanRegistry {}
 impl Pausable for LoanRegistry {
     #[only_owner]
     fn pause(e: &Env, _caller: Address) {
+        extend_instance(e);
         pausable::pause(e);
     }
 
     #[only_owner]
     fn unpause(e: &Env, _caller: Address) {
+        extend_instance(e);
         pausable::unpause(e);
     }
 }
@@ -476,6 +489,7 @@ impl Pausable for LoanRegistry {
 impl Upgradeable for LoanRegistry {
     #[only_owner]
     fn upgrade(e: &Env, new_wasm_hash: BytesN<32>, _operator: Address) {
+        extend_instance(e);
         upgradeable::upgrade(e, &new_wasm_hash);
     }
 }

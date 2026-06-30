@@ -10,6 +10,7 @@ use stellar_contract_utils::{
     upgradeable::{self as upgradeable, Upgradeable},
 };
 use stellar_macros::{only_owner, when_not_paused};
+use ttl::extend_instance;
 
 use request_queue::{self, Request, RequestQueue};
 
@@ -43,6 +44,7 @@ impl WithdrawalQueue {
         custodian: Address,
         verifier: BytesN<32>,
     ) {
+        extend_instance(e);
         e.storage().instance().set(&DataKey::Asset, &asset);
         e.storage().instance().set(&DataKey::Share, &share);
         e.storage().instance().set(&DataKey::Custodian, &custodian);
@@ -106,6 +108,7 @@ impl WithdrawalQueue {
     #[when_not_paused]
     pub fn request_withdrawal(e: &Env, sender: Address, amount: i128) -> (u128, i128) {
         sender.require_auth();
+        extend_instance(e);
 
         if amount <= 0 {
             panic_with_error!(e, WithdrawalQueueError::InvalidAmount);
@@ -145,6 +148,7 @@ impl WithdrawalQueue {
         verifier_signature: BytesN<64>,
         deadline: u64,
     ) -> i128 {
+        extend_instance(e);
         let request = request_queue::claim_request(e, request_id, verifier_signature, deadline);
 
         if !Self::is_funded(e, request_id) {
@@ -169,6 +173,7 @@ impl WithdrawalQueue {
 
     #[only_owner]
     pub fn set_custodian(e: &Env, new_custodian: Address) {
+        extend_instance(e);
         set_custodian(e, &new_custodian);
 
         CustodianSet { new_custodian }.publish(e);
@@ -176,6 +181,7 @@ impl WithdrawalQueue {
 
     #[only_owner]
     pub fn set_rate(e: &Env, new_rate: i128) {
+        extend_instance(e);
         if new_rate <= 0 || new_rate >= RATE_ONE {
             panic_with_error!(e, WithdrawalQueueError::InvalidRate);
         }
@@ -190,6 +196,7 @@ impl WithdrawalQueue {
 impl RequestQueue for WithdrawalQueue {
     #[only_owner]
     fn set_verifier(e: &Env, _caller: Address, new_verifier: BytesN<32>) {
+        extend_instance(e);
         request_queue::set_verifier(e, &new_verifier);
 
         VerifierSet { new_verifier }.publish(e);
@@ -203,11 +210,13 @@ impl Ownable for WithdrawalQueue {}
 impl Pausable for WithdrawalQueue {
     #[only_owner]
     fn pause(e: &Env, _caller: Address) {
+        extend_instance(e);
         pausable::pause(e);
     }
 
     #[only_owner]
     fn unpause(e: &Env, _caller: Address) {
+        extend_instance(e);
         pausable::unpause(e);
     }
 }
@@ -216,6 +225,7 @@ impl Pausable for WithdrawalQueue {
 impl Upgradeable for WithdrawalQueue {
     #[only_owner]
     fn upgrade(e: &Env, new_wasm_hash: BytesN<32>, _caller: Address) {
+        extend_instance(e);
         upgradeable::upgrade(e, &new_wasm_hash);
     }
 }

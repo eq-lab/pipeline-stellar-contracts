@@ -5,6 +5,7 @@ use stellar_contract_utils::{
     pausable::{self as pausable, Pausable},
     upgradeable::{self as upgradeable, Upgradeable},
 };
+use ttl::extend_instance;
 
 use stellar_macros::{only_owner, when_not_paused};
 use stellar_tokens::{
@@ -25,6 +26,7 @@ impl StakedPipelineUSD {
         asset: Address,
         decimals_offset: u32,
     ) {
+        extend_instance(e);
         Vault::set_asset(e, asset);
         Vault::set_decimals_offset(e, decimals_offset);
         Base::set_metadata(e, Self::decimals(e), name, symbol);
@@ -45,11 +47,13 @@ impl FungibleToken for StakedPipelineUSD {
 impl FungibleVault for StakedPipelineUSD {
     #[when_not_paused]
     fn deposit(e: &Env, assets: i128, receiver: Address, from: Address, operator: Address) -> i128 {
+        extend_instance(e);
         Vault::deposit(e, assets, receiver, from, operator)
     }
 
     #[when_not_paused]
     fn mint(e: &Env, shares: i128, receiver: Address, from: Address, operator: Address) -> i128 {
+        extend_instance(e);
         Vault::mint(e, shares, receiver, from, operator)
     }
 
@@ -61,11 +65,13 @@ impl FungibleVault for StakedPipelineUSD {
         owner: Address,
         operator: Address,
     ) -> i128 {
+        extend_instance(e);
         Vault::withdraw(e, assets, receiver, owner, operator)
     }
 
     #[when_not_paused]
     fn redeem(e: &Env, shares: i128, receiver: Address, owner: Address, operator: Address) -> i128 {
+        extend_instance(e);
         Vault::redeem(e, shares, receiver, owner, operator)
     }
 }
@@ -77,11 +83,13 @@ impl Ownable for StakedPipelineUSD {}
 impl Pausable for StakedPipelineUSD {
     #[only_owner]
     fn pause(e: &Env, _caller: Address) {
+        extend_instance(e);
         pausable::pause(e);
     }
 
     #[only_owner]
     fn unpause(e: &Env, _caller: Address) {
+        extend_instance(e);
         pausable::unpause(e);
     }
 }
@@ -90,6 +98,7 @@ impl Pausable for StakedPipelineUSD {
 impl Upgradeable for StakedPipelineUSD {
     #[only_owner]
     fn upgrade(e: &Env, new_wasm_hash: BytesN<32>, _operator: Address) {
+        extend_instance(e);
         upgradeable::upgrade(e, &new_wasm_hash);
     }
 }

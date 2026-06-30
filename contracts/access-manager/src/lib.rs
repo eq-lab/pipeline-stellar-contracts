@@ -2,6 +2,7 @@
 use soroban_sdk::{
     contract, contractimpl, panic_with_error, Address, BytesN, Env, Symbol, Val, Vec,
 };
+use ttl::extend_instance;
 
 mod error;
 mod event;
@@ -20,6 +21,7 @@ impl AccessManager {
     /// Initializes the manager, granting `admin` the `ADMIN_ROLE` effective
     /// immediately and with no execution delay.
     pub fn __constructor(e: &Env, admin: Address) {
+        extend_instance(e);
         let since = e.ledger().timestamp();
         let role = store::admin_role(e);
         store::set_membership(
@@ -141,6 +143,7 @@ impl AccessManager {
         caller: Address,
     ) {
         caller.require_auth();
+        extend_instance(e);
         Self::ensure_not_public(e, &role);
         Self::ensure_can_administer_role(e, &role, &caller);
 
@@ -175,6 +178,7 @@ impl AccessManager {
     /// `role`'s admin role. `PUBLIC_ROLE` cannot be revoked.
     pub fn revoke_role(e: &Env, role: Symbol, account: Address, caller: Address) {
         caller.require_auth();
+        extend_instance(e);
         Self::ensure_not_public(e, &role);
         Self::ensure_can_administer_role(e, &role, &caller);
 
@@ -188,6 +192,7 @@ impl AccessManager {
     /// `caller`.
     pub fn renounce_role(e: &Env, role: Symbol, account: Address, caller: Address) {
         caller.require_auth();
+        extend_instance(e);
         if account != caller {
             panic_with_error!(e, AccessManagerError::BadRenounceConfirmation);
         }
@@ -203,6 +208,7 @@ impl AccessManager {
     /// `caller` must be an effective `ADMIN_ROLE` member.
     pub fn set_role_admin(e: &Env, role: Symbol, admin_role: Symbol, caller: Address) {
         caller.require_auth();
+        extend_instance(e);
         Self::ensure_admin(e, &caller);
         store::set_role_admin(e, &role, &admin_role);
         event::RoleAdminChanged { role, admin_role }.publish(e);
@@ -212,6 +218,7 @@ impl AccessManager {
     /// `ADMIN_ROLE` member.
     pub fn set_role_guardian(e: &Env, role: Symbol, guardian: Symbol, caller: Address) {
         caller.require_auth();
+        extend_instance(e);
         Self::ensure_admin(e, &caller);
         store::set_role_guardian(e, &role, &guardian);
         event::RoleGuardianChanged { role, guardian }.publish(e);
@@ -221,6 +228,7 @@ impl AccessManager {
     /// `ADMIN_ROLE` member.
     pub fn set_grant_delay(e: &Env, role: Symbol, delay: u32, caller: Address) {
         caller.require_auth();
+        extend_instance(e);
         Self::ensure_admin(e, &caller);
         store::set_role_grant_delay(e, &role, delay);
         event::RoleGrantDelayChanged { role, delay }.publish(e);
@@ -238,6 +246,7 @@ impl AccessManager {
         caller: Address,
     ) {
         caller.require_auth();
+        extend_instance(e);
         Self::ensure_admin(e, &caller);
 
         for function in functions.iter() {
@@ -256,6 +265,7 @@ impl AccessManager {
     /// `ADMIN_ROLE` member.
     pub fn set_target_closed(e: &Env, target: Address, closed: bool, caller: Address) {
         caller.require_auth();
+        extend_instance(e);
         Self::ensure_admin(e, &caller);
         store::set_target_closed(e, &target, closed);
         event::TargetClosed { target, closed }.publish(e);
@@ -266,6 +276,7 @@ impl AccessManager {
     /// must be an effective `ADMIN_ROLE` member.
     pub fn set_target_admin_delay(e: &Env, target: Address, delay: u32, caller: Address) {
         caller.require_auth();
+        extend_instance(e);
         Self::ensure_admin(e, &caller);
         store::set_target_admin_delay(e, &target, delay);
         event::TargetAdminDelayUpdated { target, delay }.publish(e);
@@ -300,6 +311,7 @@ impl AccessManager {
         caller: Address,
     ) -> (BytesN<32>, u32) {
         caller.require_auth();
+        extend_instance(e);
 
         if store::is_target_closed(e, &target) {
             panic_with_error!(e, AccessManagerError::TargetClosed);
@@ -376,6 +388,7 @@ impl AccessManager {
         caller: Address,
     ) -> Val {
         caller.require_auth();
+        extend_instance(e);
 
         let outcome = store::can_call(e, &caller, &target, &function);
         if !outcome.immediate {
@@ -423,6 +436,7 @@ impl AccessManager {
         canceller: Address,
     ) -> u32 {
         canceller.require_auth();
+        extend_instance(e);
 
         let id = store::hash_operation(e, &caller, &target, &function, &args);
         let nonce = match store::get_schedule_entry(e, &id) {

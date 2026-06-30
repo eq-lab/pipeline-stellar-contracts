@@ -10,6 +10,8 @@ use stellar_contract_utils::{
 };
 use stellar_macros::{only_owner, when_not_paused};
 
+use ttl::extend_instance;
+
 use request_queue::{self, Request, RequestQueue};
 
 use crate::{event::*, storage::*};
@@ -55,6 +57,7 @@ impl DepositManager {
         deposit_manager_config: DepositManagerConfig,
         rate_limit_config: RateLimitConfig,
     ) {
+        extend_instance(e);
         rate_limit_config.require_valid(e);
 
         if deposit_manager_config.min_deposit <= 0
@@ -121,6 +124,7 @@ impl DepositManager {
     #[when_not_paused]
     pub fn request_deposit(e: &Env, sender: Address, amount: i128) -> u128 {
         sender.require_auth();
+        extend_instance(e);
 
         if amount == 0 || amount < min_deposit(e) {
             panic_with_error!(e, DepositManagerError::LessThanMinDeposit);
@@ -158,6 +162,7 @@ impl DepositManager {
         verifier_signature: BytesN<64>,
         deadline: u64,
     ) -> i128 {
+        extend_instance(e);
         let request = request_queue::claim_request(e, request_id, verifier_signature, deadline);
 
         access_manager_invoke(
@@ -171,6 +176,7 @@ impl DepositManager {
 
     #[only_owner]
     pub fn set_custodian(e: &Env, new_custodian: Address) {
+        extend_instance(e);
         set_custodian(e, &new_custodian);
 
         CustodianSet { new_custodian }.publish(e);
@@ -178,6 +184,7 @@ impl DepositManager {
 
     #[only_owner]
     pub fn set_min_deposit(e: &Env, new_min_deposit: i128) {
+        extend_instance(e);
         if new_min_deposit < 0 {
             panic_with_error!(e, DepositManagerError::WrongValue);
         }
@@ -189,6 +196,7 @@ impl DepositManager {
 
     #[only_owner]
     pub fn increase_tx_limit(e: &Env, new_tx_limit: i128) {
+        extend_instance(e);
         // Must strictly increase and stay within the window limit.
         if new_tx_limit <= tx_limit(e) || new_tx_limit > window_limit(e) {
             panic_with_error!(e, DepositManagerError::WrongValue);
@@ -201,6 +209,7 @@ impl DepositManager {
 
     #[only_owner]
     pub fn decrease_tx_limit(e: &Env, new_tx_limit: i128) {
+        extend_instance(e);
         if new_tx_limit >= tx_limit(e) || new_tx_limit < 0 {
             panic_with_error!(e, DepositManagerError::WrongValue);
         }
@@ -212,6 +221,7 @@ impl DepositManager {
 
     #[only_owner]
     pub fn increase_window_limit(e: &Env, new_window_limit: i128) {
+        extend_instance(e);
         if new_window_limit <= window_limit(e) {
             panic_with_error!(e, DepositManagerError::WrongValue);
         }
@@ -223,6 +233,7 @@ impl DepositManager {
 
     #[only_owner]
     pub fn decrease_window_limit(e: &Env, new_window_limit: i128) {
+        extend_instance(e);
         if new_window_limit >= window_limit(e)
             || new_window_limit <= 0
             || new_window_limit < tx_limit(e)
@@ -263,6 +274,7 @@ impl DepositManager {
 impl RequestQueue for DepositManager {
     #[only_owner]
     fn set_verifier(e: &Env, _caller: Address, new_verifier: BytesN<32>) {
+        extend_instance(e);
         request_queue::set_verifier(e, &new_verifier);
 
         VerifierSet { new_verifier }.publish(e);
@@ -276,11 +288,13 @@ impl Ownable for DepositManager {}
 impl Pausable for DepositManager {
     #[only_owner]
     fn pause(e: &Env, _caller: Address) {
+        extend_instance(e);
         pausable::pause(e);
     }
 
     #[only_owner]
     fn unpause(e: &Env, _caller: Address) {
+        extend_instance(e);
         pausable::unpause(e);
     }
 }
@@ -289,6 +303,7 @@ impl Pausable for DepositManager {
 impl Upgradeable for DepositManager {
     #[only_owner]
     fn upgrade(e: &Env, new_wasm_hash: BytesN<32>, _caller: Address) {
+        extend_instance(e);
         upgradeable::upgrade(e, &new_wasm_hash);
     }
 }

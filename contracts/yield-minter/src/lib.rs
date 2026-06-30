@@ -3,6 +3,7 @@ use soroban_sdk::{
     contract, contractimpl, panic_with_error, vec, Address, Env, IntoVal, Symbol, Val, Vec,
 };
 use stellar_access::ownable::{self, Ownable};
+use ttl::extend_instance;
 
 mod error;
 mod event;
@@ -62,6 +63,7 @@ impl YieldMinter {
         loan_registry: Address,
         treasury: Address,
     ) {
+        extend_instance(e);
         // PLUSD is the vault's underlying asset.
         let plusd: Address =
             e.invoke_contract(&staked_plusd, &Symbol::new(e, "query_asset"), vec![e]);
@@ -78,6 +80,7 @@ impl YieldMinter {
     /// vault, fees to the treasury, then marks it minted on the registry.
     pub fn mint_yield(e: &Env, caller: Address, loan_id: u32, repayment_id: u32) {
         Self::ensure_can_call(e, &caller, "mint_yield");
+        extend_instance(e);
 
         // Atomically claim the repayment's yield: the registry marks it minted
         // (reverting on a second claim) and returns its data in one call. This
@@ -101,6 +104,7 @@ impl YieldMinter {
     /// Updates the treasury address. Access controlled via the access-manager.
     #[only_owner]
     pub fn set_treasury(e: &Env, new_treasury: Address) {
+        extend_instance(e);
         if store::treasury(e) == new_treasury {
             panic_with_error!(e, YieldMinterError::SameValue);
         }

@@ -1,4 +1,5 @@
 use soroban_sdk::{contracttype, panic_with_error, Address, Env};
+use ttl::extend_persistent;
 
 use crate::error::LoanRegistryError;
 use crate::types::{EconomicsEpoch, ImmutableLoanData, MutableLoanData, RepaymentData};
@@ -50,81 +51,93 @@ pub fn ensure_loan_exists(e: &Env, loan_id: u32) {
 // ################## LOAN DATA ##################
 
 pub fn set_immutable(e: &Env, loan_id: u32, data: &ImmutableLoanData) {
-    e.storage()
-        .persistent()
-        .set(&DataKey::Immutable(loan_id), data);
+    let key = DataKey::Immutable(loan_id);
+    e.storage().persistent().set(&key, data);
+    extend_persistent(e, &key);
 }
 
 pub fn get_immutable(e: &Env, loan_id: u32) -> ImmutableLoanData {
+    let key = DataKey::Immutable(loan_id);
     e.storage()
         .persistent()
-        .get(&DataKey::Immutable(loan_id))
+        .get(&key)
+        .inspect(|_| extend_persistent(e, &key))
         .unwrap_or_else(|| panic_with_error!(e, LoanRegistryError::NonExistentLoanId))
 }
 
 pub fn set_mutable(e: &Env, loan_id: u32, data: &MutableLoanData) {
-    e.storage()
-        .persistent()
-        .set(&DataKey::Mutable(loan_id), data);
+    let key = DataKey::Mutable(loan_id);
+    e.storage().persistent().set(&key, data);
+    extend_persistent(e, &key);
 }
 
 pub fn get_mutable(e: &Env, loan_id: u32) -> MutableLoanData {
+    let key = DataKey::Mutable(loan_id);
     e.storage()
         .persistent()
-        .get(&DataKey::Mutable(loan_id))
+        .get(&key)
+        .inspect(|_| extend_persistent(e, &key))
         .unwrap_or_else(|| panic_with_error!(e, LoanRegistryError::NonExistentLoanId))
 }
 
 pub fn set_cumulative_repayment(e: &Env, loan_id: u32, data: &RepaymentData) {
-    e.storage()
-        .persistent()
-        .set(&DataKey::CumulativeRepayment(loan_id), data);
+    let key = DataKey::CumulativeRepayment(loan_id);
+    e.storage().persistent().set(&key, data);
+    extend_persistent(e, &key);
 }
 
 /// Cumulative repayment totals for a loan, zeroed when none has been recorded.
 pub fn get_cumulative_repayment(e: &Env, loan_id: u32) -> RepaymentData {
+    let key = DataKey::CumulativeRepayment(loan_id);
     e.storage()
         .persistent()
-        .get(&DataKey::CumulativeRepayment(loan_id))
+        .get(&key)
+        .inspect(|_| extend_persistent(e, &key))
         .unwrap_or_else(zero_repayment)
 }
 
 pub fn set_repayment(e: &Env, loan_id: u32, repayment_id: u32, data: &RepaymentData) {
-    e.storage()
-        .persistent()
-        .set(&DataKey::Repayment(loan_id, repayment_id), data);
+    let key = DataKey::Repayment(loan_id, repayment_id);
+    e.storage().persistent().set(&key, data);
+    extend_persistent(e, &key);
 }
 
 pub fn get_repayment(e: &Env, loan_id: u32, repayment_id: u32) -> RepaymentData {
+    let key = DataKey::Repayment(loan_id, repayment_id);
     e.storage()
         .persistent()
-        .get(&DataKey::Repayment(loan_id, repayment_id))
+        .get(&key)
+        .inspect(|_| extend_persistent(e, &key))
         .unwrap_or_else(|| panic_with_error!(e, LoanRegistryError::NonExistentRepayment))
 }
 
 pub fn is_minted(e: &Env, loan_id: u32, repayment_id: u32) -> bool {
+    let key = DataKey::Minted(loan_id, repayment_id);
     e.storage()
         .persistent()
-        .get(&DataKey::Minted(loan_id, repayment_id))
+        .get(&key)
+        .inspect(|_| extend_persistent(e, &key))
         .unwrap_or(false)
 }
 
 pub fn set_minted(e: &Env, loan_id: u32, repayment_id: u32) {
-    e.storage()
-        .persistent()
-        .set(&DataKey::Minted(loan_id, repayment_id), &true);
+    let key = DataKey::Minted(loan_id, repayment_id);
+    e.storage().persistent().set(&key, &true);
+    extend_persistent(e, &key);
 }
 
 pub fn set_epoch(e: &Env, loan_id: u32, epoch_id: u32, epoch: &EconomicsEpoch) {
-    e.storage()
-        .persistent()
-        .set(&DataKey::Epoch(loan_id, epoch_id), epoch);
+    let key = DataKey::Epoch(loan_id, epoch_id);
+    e.storage().persistent().set(&key, epoch);
+    extend_persistent(e, &key);
 }
 
 pub fn get_epoch(e: &Env, loan_id: u32, epoch_id: u32) -> EconomicsEpoch {
+    let key = DataKey::Epoch(loan_id, epoch_id);
     e.storage()
         .persistent()
-        .get(&DataKey::Epoch(loan_id, epoch_id))
+        .get(&key)
+        .inspect(|_| extend_persistent(e, &key))
         .unwrap_or_else(|| panic_with_error!(e, LoanRegistryError::NonExistentLoanId))
 }
 
