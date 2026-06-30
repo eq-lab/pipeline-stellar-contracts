@@ -100,6 +100,8 @@ fn request_withdrawal() {
     let s = setup();
     s.share.mock_all_auths().mint(&s.user, &USER_SHARES);
 
+    let next_request_id_before = s.client.next_request_id();
+
     let requested_amount = 400 * ONE_TOKEN;
     let (request_id, queued) = s
         .client
@@ -107,6 +109,7 @@ fn request_withdrawal() {
         .request_withdrawal(&s.user, &requested_amount);
 
     assert_eq!(request_id, 0);
+    assert_eq!(s.client.next_request_id(), next_request_id_before + 1);
     assert_eq!(s.share.balance(&s.client.address), requested_amount);
     assert_eq!(s.share.balance(&s.user), USER_SHARES - requested_amount);
     assert_eq!(s.client.total_queued(), queued);

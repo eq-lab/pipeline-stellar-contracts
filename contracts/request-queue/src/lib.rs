@@ -24,6 +24,10 @@ pub trait RequestQueue {
         storage::get_request(e, request_id)
     }
 
+    fn next_request_id(e: &Env) -> u128 {
+        storage::next_request_id(e)
+    }
+
     fn verifier(e: &Env) -> BytesN<32> {
         storage::verifier(e)
     }
