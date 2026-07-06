@@ -12,16 +12,18 @@
     "admin": ""
   },
   "deposit_manager": {
-    "admin": "",
-    "verifier": "GAMFLDPQ6NVSQKETQEO35DM2TKO75TBFUYHZFBHXN3UBISDTQCCUDOXG"
+    "verifier": "GAMFLDPQ6NVSQKETQEO35DM2TKO75TBFUYHZFBHXN3UBISDTQCCUDOXG",
+    "min_deposit": "10000000000",
+    "tx_limit": "50000000000000",
+    "window_limit": "100000000000000",
+    "window": "604800",
+    "shift": "345600"
   },
   "withdrawal_queue": {
-    "admin": "",
     "verifier": "GAMFLDPQ6NVSQKETQEO35DM2TKO75TBFUYHZFBHXN3UBISDTQCCUDOXG",
     "approve_amount": "1000000000000000"
   },
   "staked_pl_usd": {
-    "admin": "",
     "name": "Staked Pipeline USD",
     "symbol": "sPLUSD",
     "decimals_offset": "0"

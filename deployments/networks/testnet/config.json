@@ -1,7 +1,7 @@
 {
   "account": "playground",
-  "operator": "",
-  "custodian": "",
+  "operator": "GAMFLDPQ6NVSQKETQEO35DM2TKO75TBFUYHZFBHXN3UBISDTQCCUDOXG",
+  "custodian": "GC5SUAXMROK67LIE3DDMJG3AHHEVSFDAZ55A4WS655XYSKIN46RG7ACM",
   "asset_code": "PLUSD",
   "usdc": "",
   "usdc_mock_code": "USDC",
@@ -12,16 +12,18 @@
     "admin": ""
   },
   "deposit_manager": {
-    "admin": "",
-    "verifier": "GAMFLDPQ6NVSQKETQEO35DM2TKO75TBFUYHZFBHXN3UBISDTQCCUDOXG"
+    "verifier": "GAMFLDPQ6NVSQKETQEO35DM2TKO75TBFUYHZFBHXN3UBISDTQCCUDOXG",
+    "min_deposit": "10000000000",
+    "tx_limit": "50000000000000",
+    "window_limit": "100000000000000",
+    "window": "86400",
+    "shift": "0"
   },
   "withdrawal_queue": {
-    "admin": "",
     "verifier": "GAMFLDPQ6NVSQKETQEO35DM2TKO75TBFUYHZFBHXN3UBISDTQCCUDOXG",
     "approve_amount": "1000000000000000"
   },
   "staked_pl_usd": {
-    "admin": "",
     "name": "Staked Pipeline USD",
     "symbol": "sPLUSD",
     "decimals_offset": "0"
@@ -31,11 +33,11 @@
     "symbol": "PLLR"
   },
   "yield_minter": {
-    "treasury": ""
+    "treasury": "GAMFLDPQ6NVSQKETQEO35DM2TKO75TBFUYHZFBHXN3UBISDTQCCUDOXG"
   },
 
   "access": {
-    "trustee": "",
+    "trustee": "GAMFLDPQ6NVSQKETQEO35DM2TKO75TBFUYHZFBHXN3UBISDTQCCUDOXG",
     "risk_council": "",
     "mint_safe": "",
     "guardian": "",

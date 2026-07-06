@@ -147,10 +147,14 @@ deploy-access-manager: build
     submit stellar contract invoke --id "$plusd_sac" --source-account "$account" --network "$NETWORK" \
         -- set_admin --new_admin "$access_manager"
 
-# Deploy deposit-manager. asset=USDC (config `usdc`), share=PLUSD (derived),
-# access_manager=saved address. admin defaults to the access-manager (so the
-# manager is governed through it); custodian defaults to issuer; verifier from
-# config `deposit_manager.verifier` (a G-address, decoded to the BytesN<32> pubkey).
+# Deploy deposit-manager. The constructor takes the access-manager (which becomes
+# the contract owner, so the manager is governed through it), a DepositManagerConfig
+# struct, and a RateLimitConfig struct.
+#   asset       -> USDC (config `usdc`, else saved), share -> PLUSD (derived).
+#   custodian   -> config `custodian`, else issuer.
+#   verifier    -> config `deposit_manager.verifier` (a G-address, decoded to BytesN<32>).
+#   min_deposit / tx_limit / window_limit -> i128 (raw, 7 decimals) from config.
+#   window / shift -> u64 seconds from config (rate-limit window and its offset).
 [group('core contracts')]
 deploy-deposit-manager: build
     #!/usr/bin/env bash
@@ -161,20 +165,35 @@ deploy-deposit-manager: build
     [ -n "$usdc" ] || { echo "ERROR: no USDC asset. Run deploy-usdc-mock, or set \"usdc\" in config.json (or USDC=C... env)"; exit 1; }
     issuer=$(stellar keys address "$account")
     access_manager=$(addr access_manager); [ -z "$access_manager" ] && access_manager=access-manager
-    admin=$(cfg deposit_manager.admin); [ -z "$admin" ] && admin=$access_manager   # governed through the access-manager by default
     custodian=$(cfg custodian); [ -z "$custodian" ] && custodian=$issuer
     verifier=$(strkey_to_pubkey "$(cfg deposit_manager.verifier)")  # config holds a G-address; constructor wants BytesN<32>
     share=$(stellar contract id asset --asset "$code:$issuer" --network "$NETWORK")
-    echo "deposit-manager: admin=$admin asset(USDC)=$usdc share(PLUSD)=$share custodian=$custodian access_manager=$access_manager"
+    min_deposit=$(cfg deposit_manager.min_deposit 10000000000)
+    tx_limit=$(cfg deposit_manager.tx_limit 50000000000000)
+    window_limit=$(cfg deposit_manager.window_limit 100000000000000)
+    window=$(cfg deposit_manager.window 604800)
+    shift=$(cfg deposit_manager.shift 345600)
+    # i128 fields go in as JSON strings; u64 fields (window, shift) as JSON numbers.
+    dm_config=$(jq -nc --arg asset "$usdc" --arg share "$share" --arg custodian "$custodian" \
+        --arg verifier "$verifier" --arg min_deposit "$min_deposit" \
+        '{asset:$asset, share:$share, custodian:$custodian, verifier:$verifier, min_deposit:$min_deposit}')
+    rl_config=$(jq -nc --arg tx_limit "$tx_limit" --arg window_limit "$window_limit" \
+        --argjson window "$window" --argjson shift "$shift" \
+        '{tx_limit:$tx_limit, window_limit:$window_limit, window:$window, shift:$shift}')
+    echo "deposit-manager: owner(access-manager)=$access_manager asset(USDC)=$usdc share(PLUSD)=$share custodian=$custodian"
+    echo "  rate-limit: min_deposit=$min_deposit tx_limit=$tx_limit window_limit=$window_limit window=${window}s shift=${shift}s"
     id=$(submit stellar contract deploy \
         --wasm "{{ wasm }}/deposit_manager.wasm" --alias deposit-manager \
         --source-account "$account" --network "$NETWORK" \
-        -- --admin "$admin" --asset "$usdc" --share "$share" \
-           --custodian "$custodian" --access_manager "$access_manager" --verifier "$verifier" | tail -n1)
+        -- --access_manager "$access_manager" \
+           --deposit_manager_config "$dm_config" \
+           --rate_limit_config "$rl_config" | tail -n1)
     echo "deposit-manager deployed: $id"
     save_addr deposit_manager "$id"
 
-# Deploy withdrawal-queue. Same wiring as deposit-manager but no access_manager param.
+# Deploy withdrawal-queue. Same wiring as deposit-manager but with flat args (no
+# config structs) and no rate-limiting. The constructor's `owner` is the
+# access-manager, so the queue is governed through it.
 [group('core contracts')]
 deploy-withdrawal-queue: build
     #!/usr/bin/env bash
@@ -185,22 +204,21 @@ deploy-withdrawal-queue: build
     [ -n "$usdc" ] || { echo "ERROR: no USDC asset. Run deploy-usdc-mock, or set \"usdc\" in config.json (or USDC=C... env)"; exit 1; }
     issuer=$(stellar keys address "$account")
     access_manager=$(addr access_manager); [ -z "$access_manager" ] && access_manager=access-manager
-    admin=$(cfg withdrawal_queue.admin); [ -z "$admin" ] && admin=$access_manager   # governed through the access-manager by default
     custodian=$(cfg custodian); [ -z "$custodian" ] && custodian=$issuer
     verifier=$(strkey_to_pubkey "$(cfg withdrawal_queue.verifier)")  # config holds a G-address; constructor wants BytesN<32>
     share=$(stellar contract id asset --asset "$code:$issuer" --network "$NETWORK")
-    echo "withdrawal-queue: admin=$admin asset(USDC)=$usdc share(PLUSD)=$share custodian=$custodian"
+    echo "withdrawal-queue: owner(access-manager)=$access_manager asset(USDC)=$usdc share(PLUSD)=$share custodian=$custodian"
     id=$(submit stellar contract deploy \
         --wasm "{{ wasm }}/withdrawal_queue.wasm" --alias withdrawal-queue \
         --source-account "$account" --network "$NETWORK" \
-        -- --admin "$admin" --asset "$usdc" --share "$share" \
+        -- --owner "$access_manager" --asset "$usdc" --share "$share" \
            --custodian "$custodian" --verifier "$verifier" | tail -n1)
     echo "withdrawal-queue deployed: $id"
     save_addr withdrawal_queue "$id"
 
 # Deploy Staked Pipeline USD vault.
-# name/symbol/decimals_offset from config `staked_pl_usd.*`; admin defaults to
-# the access-manager (so the vault is governed through it).
+# name/symbol/decimals_offset from config `staked_pl_usd.*`; the constructor's
+# `access_manager` is the vault owner, so the vault is governed through it.
 [group('core contracts')]
 deploy-staked-pl-usd: build
     #!/usr/bin/env bash
@@ -209,16 +227,15 @@ deploy-staked-pl-usd: build
     account=$(cfg account); code=$(cfg asset_code)
     issuer=$(stellar keys address "$account")
     access_manager=$(addr access_manager); [ -z "$access_manager" ] && access_manager=access-manager
-    admin=$(cfg staked_pl_usd.admin); [ -z "$admin" ] && admin=$access_manager   # governed through the access-manager by default
     name=$(cfg staked_pl_usd.name "Staked Pipeline USD")
     symbol=$(cfg staked_pl_usd.symbol sPLUSD)
     offset=$(cfg staked_pl_usd.decimals_offset 0)
     asset=$(addr plusd); [ -z "$asset" ] && asset=$(stellar contract id asset --asset "$code:$issuer" --network "$NETWORK")
-    echo "staked-pl-usd: admin=$admin name='$name' symbol=$symbol asset(PLUSD)=$asset decimals_offset=$offset"
+    echo "staked-pl-usd: owner(access-manager)=$access_manager name='$name' symbol=$symbol asset(PLUSD)=$asset decimals_offset=$offset"
     id=$(submit stellar contract deploy \
         --wasm "{{ wasm }}/staked_pipeline_usd.wasm" --alias staked-pipeline-usd \
         --source-account "$account" --network "$NETWORK" \
-        -- --admin "$admin" --name "$name" --symbol "$symbol" --asset "$asset" --decimals_offset "$offset" | tail -n1)
+        -- --access_manager "$access_manager" --name "$name" --symbol "$symbol" --asset "$asset" --decimals_offset "$offset" | tail -n1)
     echo "staked-pl-usd deployed: $id"
     save_addr staked_pl_usd "$id"
 
@@ -455,12 +472,14 @@ setup-access:
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Manager admin/tech methods
-# `contract` is a manager alias (deposit-manager / withdrawal-queue) or a C-address.
-# These functions are gated by the manager's admin role, which is held by the
-# access-manager — so each call is relayed through AM.execute (the AM is the
-# manager's `caller`, and its require_auth is satisfied as the direct invoker).
-# The AM.execute itself is authorized by the AM's own admin (config
-# `access_manager.admin`, else the issuer), which must hold the AM's ADMIN_ROLE.
+# `contract` is a contract alias (deposit-manager / withdrawal-queue / yield-minter)
+# or a C-address. These methods are `#[only_owner]`, and the owner is the
+# access-manager — so each call is relayed through AM.execute, and the manager's
+# owner check is satisfied because the AM is the direct invoker. The AM.execute
+# itself is authorized by the AM's own admin (config `access_manager.admin`, else
+# the issuer), which must hold the AM's ADMIN_ROLE. Unless these functions are
+# mapped to a role by `setup-access`, they default to ADMIN_ROLE — so the AM admin
+# can run them directly.
 # ─────────────────────────────────────────────────────────────────────────────
 
 # Set the off-chain verifier on a manager. `verifier` is a Stellar account
@@ -480,7 +499,7 @@ set-verifier contract verifier:
     submit stellar contract invoke --id "$access_manager" --source-account "$account" --network "$NETWORK" \
         -- execute --target "{{ contract }}" --function set_verifier --args "$args" --caller "$admin"
 
-# Set the custodian on a manager.
+# Set the custodian on a manager (deposit-manager / withdrawal-queue).
 [group('manager admin')]
 set-custodian contract custodian:
     #!/usr/bin/env bash
@@ -489,10 +508,110 @@ set-custodian contract custodian:
     account=$(cfg account)
     access_manager=$(addr access_manager); [ -z "$access_manager" ] && access_manager=access-manager
     admin=$(cfg access_manager.admin); [ -z "$admin" ] && admin=$(stellar keys address "$account")
-    args="[{\"address\":\"$access_manager\"},{\"address\":\"{{ custodian }}\"}]"
+    args="[{\"address\":\"{{ custodian }}\"}]"   # set_custodian(new_custodian): owner auth comes from the AM being the invoker
     echo "set_custodian on {{ contract }} -> {{ custodian }}  via AM ($access_manager)  admin=$admin"
     submit stellar contract invoke --id "$access_manager" --source-account "$account" --network "$NETWORK" \
         -- execute --target "{{ contract }}" --function set_custodian --args "$args" --caller "$admin"
+
+# Set the treasury on the yield-minter (receives the fee share of minted yield).
+[group('manager admin')]
+set-treasury contract treasury:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source "{{ justfile_directory() }}/lib.sh"
+    account=$(cfg account)
+    access_manager=$(addr access_manager); [ -z "$access_manager" ] && access_manager=access-manager
+    admin=$(cfg access_manager.admin); [ -z "$admin" ] && admin=$(stellar keys address "$account")
+    args="[{\"address\":\"{{ treasury }}\"}]"
+    echo "set_treasury on {{ contract }} -> {{ treasury }}  via AM ($access_manager)  admin=$admin"
+    submit stellar contract invoke --id "$access_manager" --source-account "$account" --network "$NETWORK" \
+        -- execute --target "{{ contract }}" --function set_treasury --args "$args" --caller "$admin"
+
+# ── deposit-manager: mint rate-limiting knobs (amounts are raw i128, 7 decimals) ──
+
+# Set the deposit-manager's minimum deposit.
+[group('manager admin')]
+set-min-deposit contract amount:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source "{{ justfile_directory() }}/lib.sh"
+    account=$(cfg account)
+    access_manager=$(addr access_manager); [ -z "$access_manager" ] && access_manager=access-manager
+    admin=$(cfg access_manager.admin); [ -z "$admin" ] && admin=$(stellar keys address "$account")
+    args="[{\"i128\":\"{{ amount }}\"}]"
+    echo "set_min_deposit on {{ contract }} -> {{ amount }}  via AM ($access_manager)  admin=$admin"
+    submit stellar contract invoke --id "$access_manager" --source-account "$account" --network "$NETWORK" \
+        -- execute --target "{{ contract }}" --function set_min_deposit --args "$args" --caller "$admin"
+
+# Raise the deposit-manager's per-tx mint limit (must strictly increase, <= window limit).
+[group('manager admin')]
+increase-tx-limit contract amount:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source "{{ justfile_directory() }}/lib.sh"
+    account=$(cfg account)
+    access_manager=$(addr access_manager); [ -z "$access_manager" ] && access_manager=access-manager
+    admin=$(cfg access_manager.admin); [ -z "$admin" ] && admin=$(stellar keys address "$account")
+    args="[{\"i128\":\"{{ amount }}\"}]"
+    echo "increase_tx_limit on {{ contract }} -> {{ amount }}  via AM ($access_manager)  admin=$admin"
+    submit stellar contract invoke --id "$access_manager" --source-account "$account" --network "$NETWORK" \
+        -- execute --target "{{ contract }}" --function increase_tx_limit --args "$args" --caller "$admin"
+
+# Lower the deposit-manager's per-tx mint limit (must strictly decrease, >= 0).
+[group('manager admin')]
+decrease-tx-limit contract amount:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source "{{ justfile_directory() }}/lib.sh"
+    account=$(cfg account)
+    access_manager=$(addr access_manager); [ -z "$access_manager" ] && access_manager=access-manager
+    admin=$(cfg access_manager.admin); [ -z "$admin" ] && admin=$(stellar keys address "$account")
+    args="[{\"i128\":\"{{ amount }}\"}]"
+    echo "decrease_tx_limit on {{ contract }} -> {{ amount }}  via AM ($access_manager)  admin=$admin"
+    submit stellar contract invoke --id "$access_manager" --source-account "$account" --network "$NETWORK" \
+        -- execute --target "{{ contract }}" --function decrease_tx_limit --args "$args" --caller "$admin"
+
+# Raise the deposit-manager's per-window mint limit (must strictly increase).
+[group('manager admin')]
+increase-window-limit contract amount:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source "{{ justfile_directory() }}/lib.sh"
+    account=$(cfg account)
+    access_manager=$(addr access_manager); [ -z "$access_manager" ] && access_manager=access-manager
+    admin=$(cfg access_manager.admin); [ -z "$admin" ] && admin=$(stellar keys address "$account")
+    args="[{\"i128\":\"{{ amount }}\"}]"
+    echo "increase_window_limit on {{ contract }} -> {{ amount }}  via AM ($access_manager)  admin=$admin"
+    submit stellar contract invoke --id "$access_manager" --source-account "$account" --network "$NETWORK" \
+        -- execute --target "{{ contract }}" --function increase_window_limit --args "$args" --caller "$admin"
+
+# Lower the deposit-manager's per-window mint limit (must strictly decrease, >= tx limit).
+[group('manager admin')]
+decrease-window-limit contract amount:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source "{{ justfile_directory() }}/lib.sh"
+    account=$(cfg account)
+    access_manager=$(addr access_manager); [ -z "$access_manager" ] && access_manager=access-manager
+    admin=$(cfg access_manager.admin); [ -z "$admin" ] && admin=$(stellar keys address "$account")
+    args="[{\"i128\":\"{{ amount }}\"}]"
+    echo "decrease_window_limit on {{ contract }} -> {{ amount }}  via AM ($access_manager)  admin=$admin"
+    submit stellar contract invoke --id "$access_manager" --source-account "$account" --network "$NETWORK" \
+        -- execute --target "{{ contract }}" --function decrease_window_limit --args "$args" --caller "$admin"
+
+# Set the withdrawal-queue's redemption rate (raw i128; 0 < rate < RATE_ONE = 1_000_000).
+[group('manager admin')]
+set-rate contract rate:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source "{{ justfile_directory() }}/lib.sh"
+    account=$(cfg account)
+    access_manager=$(addr access_manager); [ -z "$access_manager" ] && access_manager=access-manager
+    admin=$(cfg access_manager.admin); [ -z "$admin" ] && admin=$(stellar keys address "$account")
+    args="[{\"i128\":\"{{ rate }}\"}]"
+    echo "set_rate on {{ contract }} -> {{ rate }}  via AM ($access_manager)  admin=$admin"
+    submit stellar contract invoke --id "$access_manager" --source-account "$account" --network "$NETWORK" \
+        -- execute --target "{{ contract }}" --function set_rate --args "$args" --caller "$admin"
 
 # Pause a manager (blocks request/claim until unpaused).
 [group('manager admin')]
