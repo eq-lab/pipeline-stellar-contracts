@@ -190,7 +190,7 @@ fn record_payment(s: &Setup, loan_id: u32, repayment: &RepaymentData) -> u32 {
 fn yield_repayment() -> RepaymentData {
     RepaymentData {
         offtaker_received: 100_000_000,
-        senior_principal_repaid: 0,
+        senior_principal_repaid: 44_000_000,
         senior_interest: 50_000_000,
         equity_distributed: 0,
         mgmt_fee: 1_000_000,
@@ -263,7 +263,7 @@ fn mint_yield_with_zero_amounts_is_rejected() {
 
     let empty = RepaymentData {
         offtaker_received: 10,
-        senior_principal_repaid: 0,
+        senior_principal_repaid: 10,
         senior_interest: 0,
         equity_distributed: 0,
         mgmt_fee: 0,

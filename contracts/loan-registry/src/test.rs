@@ -369,6 +369,145 @@ fn record_payment_rejects_overallocation() {
 }
 
 #[test]
+fn record_payment_rejects_offtaker_ceiling_breach_single_call() {
+    let s = setup();
+    let borrower = Address::generate(&s.env);
+    let loan_id = draw_default_loan(&s, &borrower);
+    let bad = RepaymentData {
+        offtaker_received: DEFAULT_FACILITY + 1,
+        senior_principal_repaid: 0,
+        senior_interest: 0,
+        equity_distributed: 0,
+        mgmt_fee: 0,
+        perf_fee: 0,
+        oet_alloc: DEFAULT_FACILITY + 1,
+    };
+    assert_eq!(
+        s.registry.try_record_payment(&loan_id, &bad),
+        Err(Ok(LoanRegistryError::OfftakerExceedsPrice.into()))
+    );
+}
+
+#[test]
+fn record_payment_accepts_offtaker_amount_exactly_at_ceiling() {
+    let s = setup();
+    let borrower = Address::generate(&s.env);
+    let loan_id = draw_default_loan(&s, &borrower);
+    let repayment = RepaymentData {
+        offtaker_received: DEFAULT_FACILITY,
+        senior_principal_repaid: 0,
+        senior_interest: 0,
+        equity_distributed: 0,
+        mgmt_fee: 0,
+        perf_fee: 0,
+        oet_alloc: DEFAULT_FACILITY,
+    };
+    s.registry.record_payment(&loan_id, &repayment);
+    assert_eq!(
+        s.registry
+            .cumulative_repayment_data(&loan_id)
+            .offtaker_received,
+        DEFAULT_FACILITY
+    );
+}
+
+#[test]
+fn record_payment_rejects_offtaker_ceiling_breach_across_calls() {
+    let s = setup();
+    let borrower = Address::generate(&s.env);
+    let loan_id = draw_default_loan(&s, &borrower);
+
+    // Individually valid (700M < 1.2B facility) on its own, but two of them
+    // push the cumulative total past the offtaker ceiling — the exact shape
+    // of the staging incident.
+    let half = DEFAULT_FACILITY * 7 / 12;
+    let repayment = RepaymentData {
+        offtaker_received: half,
+        senior_principal_repaid: 0,
+        senior_interest: 0,
+        equity_distributed: 0,
+        mgmt_fee: 0,
+        perf_fee: 0,
+        oet_alloc: half,
+    };
+    s.registry.record_payment(&loan_id, &repayment);
+
+    assert_eq!(
+        s.registry.try_record_payment(&loan_id, &repayment),
+        Err(Ok(LoanRegistryError::OfftakerExceedsPrice.into()))
+    );
+}
+
+#[test]
+fn record_payment_rejects_principal_ceiling_breach_single_call() {
+    let s = setup();
+    let borrower = Address::generate(&s.env);
+    let loan_id = draw_default_loan(&s, &borrower);
+    let bad = RepaymentData {
+        offtaker_received: DEFAULT_SENIOR_TRANCHE + 1,
+        senior_principal_repaid: DEFAULT_SENIOR_TRANCHE + 1,
+        senior_interest: 0,
+        equity_distributed: 0,
+        mgmt_fee: 0,
+        perf_fee: 0,
+        oet_alloc: 0,
+    };
+    assert_eq!(
+        s.registry.try_record_payment(&loan_id, &bad),
+        Err(Ok(LoanRegistryError::PrincipalExceedsTranche.into()))
+    );
+}
+
+#[test]
+fn record_payment_accepts_principal_amount_exactly_at_ceiling() {
+    let s = setup();
+    let borrower = Address::generate(&s.env);
+    let loan_id = draw_default_loan(&s, &borrower);
+    let repayment = RepaymentData {
+        offtaker_received: DEFAULT_SENIOR_TRANCHE,
+        senior_principal_repaid: DEFAULT_SENIOR_TRANCHE,
+        senior_interest: 0,
+        equity_distributed: 0,
+        mgmt_fee: 0,
+        perf_fee: 0,
+        oet_alloc: 0,
+    };
+    s.registry.record_payment(&loan_id, &repayment);
+    assert_eq!(
+        s.registry
+            .cumulative_repayment_data(&loan_id)
+            .senior_principal_repaid,
+        DEFAULT_SENIOR_TRANCHE
+    );
+}
+
+#[test]
+fn record_payment_rejects_principal_ceiling_breach_across_calls() {
+    let s = setup();
+    let borrower = Address::generate(&s.env);
+    let loan_id = draw_default_loan(&s, &borrower);
+
+    // Individually valid (below the tranche) on its own, but two of them push
+    // the cumulative principal past the original senior tranche.
+    let half = DEFAULT_SENIOR_TRANCHE * 7 / 12;
+    let repayment = RepaymentData {
+        offtaker_received: half,
+        senior_principal_repaid: half,
+        senior_interest: 0,
+        equity_distributed: 0,
+        mgmt_fee: 0,
+        perf_fee: 0,
+        oet_alloc: 0,
+    };
+    s.registry.record_payment(&loan_id, &repayment);
+
+    assert_eq!(
+        s.registry.try_record_payment(&loan_id, &repayment),
+        Err(Ok(LoanRegistryError::PrincipalExceedsTranche.into()))
+    );
+}
+
+#[test]
 fn default_then_close_lifecycle() {
     let s = setup();
     let borrower = Address::generate(&s.env);
@@ -464,7 +603,7 @@ fn record_zero_payment(s: &Setup, loan_id: u32) {
         equity_distributed: 0,
         mgmt_fee: 0,
         perf_fee: 0,
-        oet_alloc: 0,
+        oet_alloc: 10,
     };
     exec_via_access_manager(
         s,

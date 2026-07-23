@@ -36,4 +36,6 @@ pub enum LoanRegistryError {
     NotMatured = 15,
     /// `consume_yield` was called before a yield minter was configured.
     YieldMinterNotConfigured = 16,
+    /// Cumulative off-taker amount received would exceed the original price.
+    OfftakerExceedsPrice = 17,
 }

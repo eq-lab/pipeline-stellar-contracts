@@ -396,17 +396,20 @@ impl LoanRegistry {
 
     // ################## INTERNAL ##################
 
-    /// Allocations must not exceed the off-taker amount,
+    /// Allocations must sum to exactly the off-taker amount,
     /// the loan must be active, senior interest must stay
-    /// within the accrued maximum, and principal must stay within the tranche.
+    /// within the accrued maximum, cumulative principal must stay within the
+    /// senior tranche, and cumulative off-taker receipts must stay within the
+    /// original off-taker price.
     fn validate_repayment(e: &Env, loan_id: u32, r: &RepaymentData) {
-        let repayment_sum = r.senior_principal_repaid
-            + r.senior_interest
-            + r.equity_distributed
-            + r.mgmt_fee
-            + r.perf_fee
-            + r.oet_alloc;
-        if repayment_sum > r.offtaker_received {
+        let repayment_sum = r
+            .senior_principal_repaid
+            .saturating_add(r.senior_interest)
+            .saturating_add(r.equity_distributed)
+            .saturating_add(r.mgmt_fee)
+            .saturating_add(r.perf_fee)
+            .saturating_add(r.oet_alloc);
+        if repayment_sum != r.offtaker_received {
             panic_with_error!(e, LoanRegistryError::WrongRepaymentData);
         }
 
@@ -423,9 +426,18 @@ impl LoanRegistry {
         }
 
         let cumulative = store::get_cumulative_repayment(e, loan_id);
-        let cumulative_principal = cumulative.senior_principal_repaid + r.senior_principal_repaid;
+        let cumulative_principal = cumulative
+            .senior_principal_repaid
+            .saturating_add(r.senior_principal_repaid);
         if cumulative_principal > store::get_immutable(e, loan_id).original_senior_tranche {
             panic_with_error!(e, LoanRegistryError::PrincipalExceedsTranche);
+        }
+
+        let cumulative_offtaker = cumulative
+            .offtaker_received
+            .saturating_add(r.offtaker_received);
+        if cumulative_offtaker > store::get_immutable(e, loan_id).original_offtaker_price {
+            panic_with_error!(e, LoanRegistryError::OfftakerExceedsPrice);
         }
     }
 }
