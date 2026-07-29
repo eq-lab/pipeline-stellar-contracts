@@ -156,20 +156,29 @@ pub fn zero_repayment() -> RepaymentData {
 // ################## INTEREST MATH ##################
 
 /// Interest factor (ONE-scaled) accrued under the latest epoch's terms since it
-/// took effect: `(now - effective_from) * rate / YEAR`.
+/// took effect, capped at the epoch's own maturity: `(min(now, maturity) -
+/// effective_from) * rate / YEAR`. A loan past its maturity without a rollover
+/// stops accruing; a post-maturity epoch (e.g. opened by a payment recorded
+/// after maturity) has `effective_from > maturity` and contributes zero via the
+/// saturating subtraction.
 fn last_epoch_interest_factor(e: &Env, loan_id: u32) -> u128 {
     let mutable = get_mutable(e, loan_id);
     let epoch = get_epoch(e, loan_id, mutable.next_economics_epochs_id - 1);
-    let elapsed = u128::from(e.ledger().timestamp() - epoch.effective_from);
+    let end = e.ledger().timestamp().min(epoch.maturity_date);
+    let elapsed = u128::from(end.saturating_sub(epoch.effective_from));
     elapsed * u128::from(epoch.senior_interest_rate) / YEAR
 }
 
 /// Closes the current epoch — capitalizing the interest accrued under it onto
-/// the running `accrued_interest` total — and opens a new one effective now
-/// with the given terms.
+/// the running `accrued_interest` total — and opens a new one starting at
+/// `effective_from` with the given terms. Payments and amendments pass `now`;
+/// a rollover passes the prior epoch's maturity so accrual resumes from there
+/// (covering the overdue gap at the new rate), matching the off-chain economics
+/// reference.
 pub fn append_economics_epoch(
     e: &Env,
     loan_id: u32,
+    effective_from: u64,
     maturity_date: u64,
     senior_interest_rate: u32,
 ) {
@@ -189,7 +198,7 @@ pub fn append_economics_epoch(
         epoch_id,
         &EconomicsEpoch {
             accrued_interest: prev_accrued + last_epoch_interest,
-            effective_from: e.ledger().timestamp(),
+            effective_from,
             maturity_date,
             senior_interest_rate,
         },

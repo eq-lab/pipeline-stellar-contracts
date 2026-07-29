@@ -181,6 +181,7 @@ impl LoanRegistry {
         store::append_economics_epoch(
             e,
             loan_id,
+            e.ledger().timestamp(),
             last_epoch.maturity_date,
             last_epoch.senior_interest_rate,
         );
@@ -226,11 +227,15 @@ impl LoanRegistry {
             panic_with_error!(e, LoanRegistryError::NotMatured);
         }
 
+        // Resume accrual from the prior maturity so the overdue gap
+        // [prior_maturity, now] is charged at the new rate — the NotMatured gate
+        // above guarantees prior_maturity <= now. Mirrors the off-chain reference.
+        let prior_maturity = mutable.current_maturity_timestamp;
         mutable.current_maturity_timestamp = new_maturity_timestamp;
         mutable.status = LoanStatus::Performing;
         store::set_mutable(e, loan_id, &mutable);
 
-        store::append_economics_epoch(e, loan_id, new_maturity_timestamp, new_rate);
+        store::append_economics_epoch(e, loan_id, prior_maturity, new_maturity_timestamp, new_rate);
 
         event::LoanRolledOver {
             loan_id,
@@ -257,7 +262,13 @@ impl LoanRegistry {
         mutable.status = LoanStatus::Performing;
         store::set_mutable(e, loan_id, &mutable);
 
-        store::append_economics_epoch(e, loan_id, new_maturity_timestamp, new_rate);
+        store::append_economics_epoch(
+            e,
+            loan_id,
+            e.ledger().timestamp(),
+            new_maturity_timestamp,
+            new_rate,
+        );
 
         event::EconomicsAmended {
             loan_id,

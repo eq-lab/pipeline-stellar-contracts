@@ -348,6 +348,119 @@ fn interest_accrues_and_payment_is_recorded() {
     );
 }
 
+// Regression for #967: interest must stop accruing once a loan passes its
+// maturity without a rollover — the on-chain cap that gates `record_payment`.
+#[test]
+fn max_interest_is_capped_at_maturity() {
+    let s = setup();
+    let borrower = Address::generate(&s.env);
+    let loan_id = draw_default_loan(&s, &borrower);
+
+    // A full year of interest has accrued at maturity.
+    s.env.ledger().set_timestamp(YEAR as u64);
+    let at_maturity = s.registry.max_interest(&loan_id);
+    assert_eq!(at_maturity, 100_000_000);
+
+    // Well past maturity without a rollover: accrual is frozen. Pre-fix this
+    // kept growing (~200_000_000 here), loosening the repayment cap every second.
+    s.env.ledger().set_timestamp(2 * YEAR as u64);
+    assert_eq!(s.registry.max_interest(&loan_id), at_maturity);
+    s.env.ledger().set_timestamp(10 * YEAR as u64);
+    assert_eq!(s.registry.max_interest(&loan_id), at_maturity);
+}
+
+// #967 cap × epoch-per-payment interaction: `record_payment` opens a new epoch
+// at `now`, so a payment recorded after maturity leaves an epoch whose
+// `effective_from` is past its own `maturity_date`. The capped span must
+// saturate to zero rather than underflow, and the cap must still hold.
+#[test]
+fn post_maturity_payment_does_not_underflow_or_uncap() {
+    let s = setup();
+    let borrower = Address::generate(&s.env);
+    let loan_id = draw_default_loan(&s, &borrower);
+    let e = &s.env;
+
+    // Record a payment two years in — long after the one-year maturity.
+    s.env.ledger().set_timestamp(2 * YEAR as u64);
+    let repayment = RepaymentData {
+        offtaker_received: 60_000_000,
+        senior_principal_repaid: 10_000_000,
+        senior_interest: 50_000_000,
+        equity_distributed: 0,
+        mgmt_fee: 0,
+        perf_fee: 0,
+        oet_alloc: 0,
+    };
+    exec_via_access_manager(
+        &s,
+        &s.servicer,
+        "record_payment",
+        vec![e, loan_id.into_val(e), repayment.into_val(e)],
+    );
+
+    // 100_000_000 capped accrual minus the 50_000_000 interest just paid. The
+    // open epoch is now post-maturity (effective_from = 2*YEAR > maturity = YEAR)
+    // and must contribute zero without panicking.
+    assert_eq!(s.registry.max_interest(&loan_id), 50_000_000);
+    assert_eq!(
+        s.registry
+            .mutable_loan_data(&loan_id)
+            .next_economics_epochs_id,
+        2
+    );
+
+    // Advancing further leaves it unchanged — still capped, still no underflow.
+    s.env.ledger().set_timestamp(5 * YEAR as u64);
+    assert_eq!(s.registry.max_interest(&loan_id), 50_000_000);
+}
+
+// #967: after a rollover the reopened epoch starts at the prior maturity, so the
+// overdue gap is charged at the new rate (reconciling with the off-chain
+// reference), and accrual re-caps at the new maturity.
+#[test]
+fn rollover_after_maturity_resumes_from_prior_maturity() {
+    let s = setup();
+    let borrower = Address::generate(&s.env);
+    let loan_id = draw_default_loan(&s, &borrower);
+    let e = &s.env;
+
+    // Overdue by a year: accrual frozen at one year of interest.
+    s.env.ledger().set_timestamp(2 * YEAR as u64);
+    assert_eq!(s.registry.max_interest(&loan_id), 100_000_000);
+
+    // Roll onto a new maturity of 3*YEAR at the same rate.
+    let new_maturity = 3 * YEAR as u64;
+    exec_via_access_manager(
+        &s,
+        &s.servicer,
+        "rollover",
+        vec![
+            e,
+            loan_id.into_val(e),
+            DEFAULT_RATE.into_val(e),
+            new_maturity.into_val(e),
+        ],
+    );
+
+    // The reopened epoch starts at the prior maturity (YEAR), not the rollover
+    // time (2*YEAR).
+    let reopened = s.registry.economics_epoch(&loan_id, &1);
+    assert_eq!(reopened.effective_from, YEAR as u64);
+    assert_eq!(reopened.maturity_date, new_maturity);
+
+    // Still at 2*YEAR: the frozen 100M plus the [YEAR, 2*YEAR] gap now charged at
+    // the new rate = another 100M.
+    assert_eq!(s.registry.max_interest(&loan_id), 200_000_000);
+
+    // A further year to the new maturity accrues a third 100M.
+    s.env.ledger().set_timestamp(new_maturity);
+    assert_eq!(s.registry.max_interest(&loan_id), 300_000_000);
+
+    // Past the new maturity without another rollover: capped again.
+    s.env.ledger().set_timestamp(4 * YEAR as u64);
+    assert_eq!(s.registry.max_interest(&loan_id), 300_000_000);
+}
+
 #[test]
 fn record_payment_rejects_overallocation() {
     let s = setup();
