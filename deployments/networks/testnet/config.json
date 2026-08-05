@@ -1,18 +1,15 @@
 {
-  "account": "playground",
-  "operator": "GAMFLDPQ6NVSQKETQEO35DM2TKO75TBFUYHZFBHXN3UBISDTQCCUDOXG",
-  "custodian": "GC5SUAXMROK67LIE3DDMJG3AHHEVSFDAZ55A4WS655XYSKIN46RG7ACM",
+  "account": "pipelineDeployer",
   "asset_code": "PLUSD",
-  "usdc": "",
-  "usdc_mock_code": "USDC",
+  "usdc": "CB3SHE2S5QMO4GLM65B6DADFRL7K5JPUSKNVJIXJG37ZRABZJRN5DEE6",
   "rpc_url": "",
   "allowance_ttl": "518400",
-
   "access_manager": {
-    "admin": ""
+    "admin": "GCKNQ7XCKEOSOZVQUBOB7UEYAATPS6KU35PHMLJHUFHRCPU6KJFARGY5"
   },
   "deposit_manager": {
-    "verifier": "GAMFLDPQ6NVSQKETQEO35DM2TKO75TBFUYHZFBHXN3UBISDTQCCUDOXG",
+    "custodian": "GD6H753ZULZJVYJ7UEYVFPCLOHC6235ALM2PNBXGUREHVGBEN4ZSFKRH",
+    "verifier": "GCZAXE3CKBUT7KLRARIJG2FZ4COLNIPQA4ZQKN2SLVW2AUHNAJ2JCBV2",
     "min_deposit": "10000000000",
     "tx_limit": "50000000000000",
     "window_limit": "100000000000000",
@@ -20,8 +17,9 @@
     "shift": "0"
   },
   "withdrawal_queue": {
-    "verifier": "GAMFLDPQ6NVSQKETQEO35DM2TKO75TBFUYHZFBHXN3UBISDTQCCUDOXG",
-    "approve_amount": "1000000000000000"
+    "custodian": "GA5TTGWUQY33KGD2JYG7AJR4LTGUWADISMFWZ7AUHSOTUYINT4VUVQ27",
+    "verifier": "GCZAXE3CKBUT7KLRARIJG2FZ4COLNIPQA4ZQKN2SLVW2AUHNAJ2JCBV2",
+    "approve_amount": "0"
   },
   "staked_pl_usd": {
     "name": "Staked Pipeline USD",
@@ -33,14 +31,21 @@
     "symbol": "PLLR"
   },
   "yield_minter": {
-    "treasury": "GAMFLDPQ6NVSQKETQEO35DM2TKO75TBFUYHZFBHXN3UBISDTQCCUDOXG"
+    "treasury": "GCKNQ7XCKEOSOZVQUBOB7UEYAATPS6KU35PHMLJHUFHRCPU6KJFARGY5"
   },
-
   "access": {
-    "trustee": "GAMFLDPQ6NVSQKETQEO35DM2TKO75TBFUYHZFBHXN3UBISDTQCCUDOXG",
-    "risk_council": "",
-    "mint_safe": "",
-    "guardian": "",
-    "risk_council_delay": "86400"
+    "whitelist_admin": [
+        { "address": "GCOBEHPPNIX6CNQUUUJLDIBKL3CJTEWBMHGS3TDAAO4QCMQZJQ4X4RVE", "delay": "0" },
+        { "address": "GCKNQ7XCKEOSOZVQUBOB7UEYAATPS6KU35PHMLJHUFHRCPU6KJFARGY5", "delay": "0" }
+    ],
+    "trustee": [
+        { "address": "GAZFDDYKOOHWNMBAQWDURXBV3WNFQIT4UR2NWV5SGTKA4CCV7LIEZH6G", "delay": "0" },
+        { "address": "GCGQVOJHQNDO4UWCKQ2Y2R6JU7EUD63UT4DRME3NXMP6LPBE7DIOGQ5C", "delay": "0" }
+    ],
+    "risk_council": [{ "address": "", "delay": "86400" }],
+    "yield_caller": [{ "address": "GCOBEHPPNIX6CNQUUUJLDIBKL3CJTEWBMHGS3TDAAO4QCMQZJQ4X4RVE", "delay": "0" }],
+    "guardian": [{ "address": "", "delay": "0" }],
+    "pauser": [{ "address": "", "delay": "0" }],
+    "upgrader": [{ "address": "", "delay": "0" }]
   }
 }

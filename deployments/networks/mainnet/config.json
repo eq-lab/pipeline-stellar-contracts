@@ -1,0 +1,51 @@
+{
+  "account": "pipelineDeployer",
+  "asset_code": "PLUSD",
+  "usdc": "CCW67TSZV3SSS2HXMBQ5JFGCKJNXKZM7UQUWUZPUTHXSTZLEO7SJMI75",
+  "rpc_url": "",
+  "allowance_ttl": "518400",
+  "access_manager": {
+    "admin": "GCKNQ7XCKEOSOZVQUBOB7UEYAATPS6KU35PHMLJHUFHRCPU6KJFARGY5"
+  },
+  "deposit_manager": {
+    "custodian": "GD6H753ZULZJVYJ7UEYVFPCLOHC6235ALM2PNBXGUREHVGBEN4ZSFKRH",
+    "verifier": "GCZAXE3CKBUT7KLRARIJG2FZ4COLNIPQA4ZQKN2SLVW2AUHNAJ2JCBV2",
+    "min_deposit": "10000000000",
+    "tx_limit": "50000000000000",
+    "window_limit": "100000000000000",
+    "window": "86400",
+    "shift": "0"
+  },
+  "withdrawal_queue": {
+    "custodian": "GA5TTGWUQY33KGD2JYG7AJR4LTGUWADISMFWZ7AUHSOTUYINT4VUVQ27",
+    "verifier": "GCZAXE3CKBUT7KLRARIJG2FZ4COLNIPQA4ZQKN2SLVW2AUHNAJ2JCBV2",
+    "approve_amount": "0"
+  },
+  "staked_pl_usd": {
+    "name": "Staked Pipeline USD",
+    "symbol": "sPLUSD",
+    "decimals_offset": "0"
+  },
+  "loan_registry": {
+    "name": "Pipeline Loan Registry",
+    "symbol": "PLLR"
+  },
+  "yield_minter": {
+    "treasury": "GCKNQ7XCKEOSOZVQUBOB7UEYAATPS6KU35PHMLJHUFHRCPU6KJFARGY5"
+  },
+  "access": {
+    "whitelist_admin": [
+        { "address": "GCOBEHPPNIX6CNQUUUJLDIBKL3CJTEWBMHGS3TDAAO4QCMQZJQ4X4RVE", "delay": "0" },
+        { "address": "GCKNQ7XCKEOSOZVQUBOB7UEYAATPS6KU35PHMLJHUFHRCPU6KJFARGY5", "delay": "0" }
+    ],
+    "trustee": [
+        { "address": "GAZFDDYKOOHWNMBAQWDURXBV3WNFQIT4UR2NWV5SGTKA4CCV7LIEZH6G", "delay": "0" },
+        { "address": "GCGQVOJHQNDO4UWCKQ2Y2R6JU7EUD63UT4DRME3NXMP6LPBE7DIOGQ5C", "delay": "0" }
+    ],
+    "risk_council": [{ "address": "", "delay": "86400" }],
+    "yield_caller": [{ "address": "GCOBEHPPNIX6CNQUUUJLDIBKL3CJTEWBMHGS3TDAAO4QCMQZJQ4X4RVE", "delay": "0" }],
+    "guardian": [{ "address": "", "delay": "0" }],
+    "pauser": [{ "address": "", "delay": "0" }],
+    "upgrader": [{ "address": "", "delay": "0" }]
+  }
+}

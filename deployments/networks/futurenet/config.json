@@ -1,7 +1,5 @@
 {
   "account": "pipelineDeployerTestnet",
-  "operator": "",
-  "custodian": "",
   "asset_code": "PLUSD",
   "usdc": "",
   "usdc_mock_code": "USDC",
@@ -12,6 +10,7 @@
     "admin": ""
   },
   "deposit_manager": {
+    "custodian": "",
     "verifier": "GAMFLDPQ6NVSQKETQEO35DM2TKO75TBFUYHZFBHXN3UBISDTQCCUDOXG",
     "min_deposit": "10000000000",
     "tx_limit": "50000000000000",
@@ -20,6 +19,7 @@
     "shift": "345600"
   },
   "withdrawal_queue": {
+    "custodian": "",
     "verifier": "GAMFLDPQ6NVSQKETQEO35DM2TKO75TBFUYHZFBHXN3UBISDTQCCUDOXG",
     "approve_amount": "1000000000000000"
   },
@@ -37,10 +37,12 @@
   },
 
   "access": {
-    "trustee": "",
-    "risk_council": "",
-    "mint_safe": "",
-    "guardian": "",
-    "risk_council_delay": "86400"
+    "whitelist_admin": [{ "address": "", "delay": "0" }],
+    "trustee": [{ "address": "", "delay": "0" }],
+    "risk_council": [{ "address": "", "delay": "86400" }],
+    "yield_caller": [{ "address": "", "delay": "0" }],
+    "guardian": [{ "address": "", "delay": "0" }],
+    "pauser": [{ "address": "", "delay": "0" }],
+    "upgrader": [{ "address": "", "delay": "0" }]
   }
 }
