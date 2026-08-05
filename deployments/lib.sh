@@ -25,6 +25,30 @@ cfg() {
     printf '%s' "${val:-$def}"
 }
 
+# access_accounts <role>
+# Prints one "address<TAB>delay" line per account configured to hold AM role
+# <role>, read from the `access.<role>` config array — a JSON array of
+# {address, delay} objects, since a role may be granted to more than one
+# account (e.g. several trustees). An entry with an absent delay defaults to 0.
+# An entry with an empty/absent address is skipped entirely — no fallback to
+# any default account, so a role left unconfigured is simply never granted
+# rather than silently landing on the deployer/issuer key.
+access_accounts() {
+    local role="$1" rows
+    # Joined with "|", not a real TSV: bash's `read` treats tab as IFS-whitespace
+    # and silently collapses/strips leading empty fields, which would swallow an
+    # intentionally-empty address.
+    rows=$(jq -r --arg r "$role" \
+        '(.access[$r] // []) | .[] | (.address // "") + "|" + ((.delay // 0) | tostring)' \
+        "$CONFIG" 2>/dev/null)
+    [ -z "$rows" ] && return 0
+    printf '%s\n' "$rows" | while IFS='|' read -r addr delay; do
+        [ -n "$addr" ] && printf '%s\t%s\n' "$addr" "$delay"
+    done
+    return 0   # the while's last test can be false (e.g. a skipped blank address);
+               # that must not read as this function's own failure under `set -e`
+}
+
 # addr <key>
 # Returns a previously-saved deployed address for the active network, or empty.
 addr() {

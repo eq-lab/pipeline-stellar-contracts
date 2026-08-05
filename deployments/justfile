@@ -102,9 +102,10 @@ init-asset:
 
 # Whitelist (authorize) an address to hold/receive PLUSD.
 # PLUSD admin lives in the access-manager, so this routes through
-# AM.execute(set_authorized). The caller (config `operator`, else issuer) must
-# hold the `WHITELIST_ADMIN` role on the AM (granted by `setup-access`, or via
-# `just grant-role WHITELIST_ADMIN <addr>`). Requires init-asset (AUTH_REQUIRED) on PLUSD.
+# AM.execute(set_authorized). The caller (the first account in config
+# `access.whitelist_admin`) must hold the `WHITELIST_ADMIN` role on the AM
+# (granted by `setup-access`, or via `just grant-role WHITELIST_ADMIN <addr>`).
+# Requires init-asset (AUTH_REQUIRED) on PLUSD.
 [group('plusd')]
 whitelist address:
     #!/usr/bin/env bash
@@ -112,7 +113,8 @@ whitelist address:
     source "{{ justfile_directory() }}/lib.sh"
     account=$(cfg account); code=$(cfg asset_code)
     issuer=$(stellar keys address "$account")
-    caller=$(cfg operator); [ -z "$caller" ] && caller=$issuer
+    caller=$(access_accounts whitelist_admin | head -n1 | cut -f1)
+    [ -n "$caller" ] || { echo "ERROR: no account configured for access.whitelist_admin"; exit 1; }
     plusd=$(addr plusd); [ -z "$plusd" ] && plusd=$(stellar contract id asset --asset "$code:$issuer" --network "$NETWORK")
     access_manager=$(addr access_manager); [ -z "$access_manager" ] && access_manager=access-manager
     args="[{\"address\":\"{{ address }}\"},{\"bool\":true}]"
@@ -151,7 +153,7 @@ deploy-access-manager: build
 # the contract owner, so the manager is governed through it), a DepositManagerConfig
 # struct, and a RateLimitConfig struct.
 #   asset       -> USDC (config `usdc`, else saved), share -> PLUSD (derived).
-#   custodian   -> config `custodian`, else issuer.
+#   custodian   -> config `deposit_manager.custodian`, else issuer.
 #   verifier    -> config `deposit_manager.verifier` (a G-address, decoded to BytesN<32>).
 #   min_deposit / tx_limit / window_limit -> i128 (raw, 7 decimals) from config.
 #   window / shift -> u64 seconds from config (rate-limit window and its offset).
@@ -165,7 +167,7 @@ deploy-deposit-manager: build
     [ -n "$usdc" ] || { echo "ERROR: no USDC asset. Run deploy-usdc-mock, or set \"usdc\" in config.json (or USDC=C... env)"; exit 1; }
     issuer=$(stellar keys address "$account")
     access_manager=$(addr access_manager); [ -z "$access_manager" ] && access_manager=access-manager
-    custodian=$(cfg custodian); [ -z "$custodian" ] && custodian=$issuer
+    custodian=$(cfg deposit_manager.custodian); [ -z "$custodian" ] && custodian=$issuer
     verifier=$(strkey_to_pubkey "$(cfg deposit_manager.verifier)")  # config holds a G-address; constructor wants BytesN<32>
     share=$(stellar contract id asset --asset "$code:$issuer" --network "$NETWORK")
     min_deposit=$(cfg deposit_manager.min_deposit 10000000000)
@@ -204,7 +206,7 @@ deploy-withdrawal-queue: build
     [ -n "$usdc" ] || { echo "ERROR: no USDC asset. Run deploy-usdc-mock, or set \"usdc\" in config.json (or USDC=C... env)"; exit 1; }
     issuer=$(stellar keys address "$account")
     access_manager=$(addr access_manager); [ -z "$access_manager" ] && access_manager=access-manager
-    custodian=$(cfg custodian); [ -z "$custodian" ] && custodian=$issuer
+    custodian=$(cfg withdrawal_queue.custodian); [ -z "$custodian" ] && custodian=$issuer
     verifier=$(strkey_to_pubkey "$(cfg withdrawal_queue.verifier)")  # config holds a G-address; constructor wants BytesN<32>
     share=$(stellar contract id asset --asset "$code:$issuer" --network "$NETWORK")
     echo "withdrawal-queue: owner(access-manager)=$access_manager asset(USDC)=$usdc share(PLUSD)=$share custodian=$custodian"
@@ -349,15 +351,22 @@ set-yield-minter yield_minter="":
 
 # Custodian approves the withdrawal-queue to spend `amount` of USDC (raw), enabling
 # withdrawal-queue.claim_request's transfer_from(custodian -> user). The signer (`account`)
-# must own the custodian address. Expiration = latest ledger + allowance_ttl.
+# must own the custodian address (config `withdrawal_queue.custodian`, else issuer).
+# Expiration = latest ledger + allowance_ttl. A no-op (skipped, not an error) when
+# `amount` is unset/empty or `0` — e.g. `deploy-all` passes the configured
+# `withdrawal_queue.approve_amount` as-is, so leaving it unset there skips this step.
 [group('wiring')]
 approve-usdc amount:
     #!/usr/bin/env bash
     set -euo pipefail
     source "{{ justfile_directory() }}/lib.sh"
+    if [ -z "{{ amount }}" ] || [ "{{ amount }}" = "0" ]; then
+        echo "approve-usdc: skipped (amount is unset/0)"
+        exit 0
+    fi
     account=$(cfg account)
     issuer=$(stellar keys address "$account")
-    custodian=$(cfg custodian); [ -z "$custodian" ] && custodian=$issuer
+    custodian=$(cfg withdrawal_queue.custodian); [ -z "$custodian" ] && custodian=$issuer
     usdc=$(cfg usdc); [ -z "$usdc" ] && usdc=$(addr usdc)
     [ -n "$usdc" ] || { echo "ERROR: no USDC asset. Run deploy-usdc-mock or set \"usdc\" in config.json"; exit 1; }
     withdrawal_queue=$(addr withdrawal_queue)
@@ -409,20 +418,24 @@ deploy-all: build
     # ── PLUSD-holding contracts get whitelisted; custodian pre-approves the queue ──
     step whitelist "$vault"
     step whitelist "$withdrawal_queue"
-    step approve-usdc "$(cfg withdrawal_queue.approve_amount 1000000000000000)"
+    step approve-usdc "$(cfg withdrawal_queue.approve_amount)"
 
     echo; echo "deploy-all complete on $NETWORK. Addresses: networks/$NETWORK/addresses.json"
 
 # Wire AccessManager roles: map every privileged method on the deployed contracts
 # to a role, then grant those roles to the configured accounts. Idempotent, and
-# signed by the AM admin (config `access_manager.admin`, else issuer). Role-holder
-# accounts come from the `access` config block; each defaults to `operator`, which
-# itself defaults to the issuer — fine for a single-key test deploy, split them for
-# production. The role-to-method assignment follows the protocol's access spec.
+# signed by the AM admin (config `access_manager.admin`, else issuer). Each
+# role's holders come from an `access.<role>` array of `{address, delay}` pairs
+# (a role may be granted to more than one account, e.g. several trustees); an
+# entry with an empty/missing address is skipped — no fallback to any default
+# account, so a role left unconfigured is simply never granted to anyone rather
+# than silently landing on the deployer/issuer key.
+# `delay` is the AM execution delay (seconds) applied when granting that entry.
+# The role-to-method assignment follows the protocol's access spec.
 #
-# Note: the ADMIN/GUARDIAN time-locks from the spec (e.g. 48h on admin ops, 14d on
-# setTargetAdminDelay) are NOT applied here — an execution delay on the admin role
-# would lock the admin out of this recipe. Apply those as a separate hardening pass.
+# Note: ADMIN_ROLE itself has no entry in `access` and is always granted with
+# delay 0 (to deploy-access-manager's admin) — an execution delay on the admin
+# role would lock the admin out of this recipe.
 [group('orchestration')]
 setup-access:
     #!/usr/bin/env bash
@@ -433,21 +446,20 @@ setup-access:
     admin=$(cfg access_manager.admin); [ -z "$admin" ] && admin=$issuer
     access_manager=$(addr access_manager); [ -z "$access_manager" ] && access_manager=access-manager
 
-    operator=$(cfg operator); [ -z "$operator" ] && operator=$issuer
-    trustee=$(cfg access.trustee); [ -z "$trustee" ] && trustee=$operator
-    risk_council=$(cfg access.risk_council); [ -z "$risk_council" ] && risk_council=$operator
-    mint_safe=$(cfg access.mint_safe); [ -z "$mint_safe" ] && mint_safe=$operator
-    guardian=$(cfg access.guardian); [ -z "$guardian" ] && guardian=$operator
-    risk_council_delay=$(cfg access.risk_council_delay 86400)
-
-    plusd=$(addr plusd); deposit_manager=$(addr deposit_manager); registry=$(addr loan_registry); yield_minter=$(addr yield_minter)
-    [ -n "$plusd" ] && [ -n "$deposit_manager" ] && [ -n "$registry" ] && [ -n "$yield_minter" ] || \
-        { echo "ERROR: deploy PLUSD + deposit-manager + loan-registry + yield-minter before setup-access"; exit 1; }
+    plusd=$(addr plusd); deposit_manager=$(addr deposit_manager); withdrawal_queue=$(addr withdrawal_queue)
+    registry=$(addr loan_registry); yield_minter=$(addr yield_minter); vault=$(addr staked_pl_usd)
+    [ -n "$plusd" ] && [ -n "$deposit_manager" ] && [ -n "$withdrawal_queue" ] && [ -n "$registry" ] && [ -n "$yield_minter" ] && [ -n "$vault" ] || \
+        { echo "ERROR: deploy PLUSD + deposit-manager + withdrawal-queue + staked-pl-usd + loan-registry + yield-minter before setup-access"; exit 1; }
 
     access_manager_invoke()   { submit stellar contract invoke --id "$access_manager" --source-account "$account" --network "$NETWORK" -- "$@"; }
     map_role() { echo "  map  $3  <-  $1 $2"; access_manager_invoke set_target_function_role --target "$1" --functions "$2" --role "$3" --caller "$admin"; }
     grant() { echo "  grant $1 -> $2 (delay ${3:-0})"; access_manager_invoke grant_role --role "$1" --account "$2" --execution_delay "${3:-0}" --caller "$admin"; }
     guard() { access_manager_invoke set_role_guardian --role "$1" --guardian GUARDIAN --caller "$admin"; }
+    grant_all() {
+        local role="$1" cfg_key="$2" acct delay any=0
+        while IFS=$'\t' read -r acct delay; do any=1; grant "$role" "$acct" "$delay"; done < <(access_accounts "$cfg_key")
+        [ "$any" = 1 ] || echo "  skip $role (no accounts configured under access.$cfg_key)"
+    }
 
     echo "Mapping privileged methods to roles on access-manager ($access_manager)"
     map_role "$plusd"    '["mint"]'                                                                MINTER
@@ -456,17 +468,34 @@ setup-access:
     map_role "$registry" '["amend_economics","set_default"]'                                       RISK_COUNCIL
     map_role "$yield_minter"       '["mint_yield"]'                                                          YIELD_CALLER
 
+    # Already the AM's implicit default for an unmapped function (ADMIN is the
+    # fallback role), but mapped explicitly so the access spec is legible from
+    # on-chain state rather than relying on that fallback.
+    map_role "$deposit_manager"  '["set_custodian"]'                                                 ADMIN
+    map_role "$withdrawal_queue" '["set_custodian"]'                                                 ADMIN
+    map_role "$yield_minter"     '["set_treasury"]'                                                  ADMIN
+    map_role "$registry"         '["set_yield_minter"]'                                              ADMIN
+
+    # pause/upgrade on every Pausable/Upgradeable contract (yield-minter and the
+    # access-manager itself implement neither, so they're not mapped here).
+    for c in "$deposit_manager" "$withdrawal_queue" "$registry" "$vault"; do
+        map_role "$c" '["pause"]'   PAUSER
+        map_role "$c" '["upgrade"]' UPGRADER
+    done
+
     echo "Granting roles to accounts"
-    grant MINTER          "$deposit_manager"                          # deposit-manager relays PLUSD mint on claim
-    grant MINTER          "$yield_minter"                          # yield-minter relays PLUSD mint for yield
-    grant WHITELIST_ADMIN "$operator"                    # whitelists PLUSD holders
-    grant TRUSTEE         "$trustee"                     # loan origination + servicing
-    grant RISK_COUNCIL    "$risk_council" "$risk_council_delay"  # risk actions, time-locked
-    grant YIELD_CALLER    "$mint_safe"                   # triggers mint_yield
+    grant MINTER          "$deposit_manager"     # deposit-manager relays PLUSD mint on claim
+    grant MINTER          "$yield_minter"        # yield-minter relays PLUSD mint for yield
+    grant_all WHITELIST_ADMIN whitelist_admin    # whitelists PLUSD holders
+    grant_all TRUSTEE trustee                    # loan origination + servicing
+    grant_all RISK_COUNCIL risk_council          # risk actions, time-locked
+    grant_all YIELD_CALLER yield_caller          # triggers mint_yield
+    grant_all PAUSER pauser                      # emergency pause
+    grant_all UPGRADER upgrader                  # contract upgrades
 
     echo "Granting GUARDIAN and setting it as guardian of the operational roles"
-    grant GUARDIAN "$guardian"
-    for r in MINTER WHITELIST_ADMIN TRUSTEE RISK_COUNCIL YIELD_CALLER; do guard "$r"; done
+    grant_all GUARDIAN guardian
+    for r in MINTER WHITELIST_ADMIN TRUSTEE RISK_COUNCIL YIELD_CALLER PAUSER UPGRADER; do guard "$r"; done
 
     echo; echo "setup-access complete on $NETWORK."
 
