@@ -1,0 +1,19 @@
+[package]
+name = "deal-token-factory"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["lib", "cdylib"]
+doctest = false
+
+[dependencies]
+soroban-sdk = { workspace = true, features = ["hazmat-address"] }
+stellar-access = { workspace = true }
+stellar-macros = { workspace = true }
+ttl = { path = "../ttl" }
+
+[dev-dependencies]
+soroban-sdk = { workspace = true, features = ["hazmat-address", "testutils"] }
+access-manager = { path = "../access-manager" }
