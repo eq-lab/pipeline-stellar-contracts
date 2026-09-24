@@ -8,4 +8,5 @@ pub enum WithdrawalQueueError {
     TooEarly = 2,
     InvalidRate = 3,
     InvalidAmount = 4,
+    AlreadyInShutdown = 5,
 }

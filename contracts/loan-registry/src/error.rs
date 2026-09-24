@@ -14,28 +14,47 @@ pub enum LoanRegistryError {
     NonTransferable = 4,
     /// A repayment's allocations sum to more than the off-taker received.
     WrongRepaymentData = 5,
-    /// The initial collateral coverage ratio is below `ONE` (100%).
-    LowCcr = 6,
-    /// The yield for this `(loan_id, repayment_id)` was already minted.
-    AlreadyMinted = 7,
     /// `repayment_id` does not exist for the loan.
-    NonExistentRepayment = 8,
+    NonExistentRepayment = 6,
     /// A repayment's senior interest exceeds the accrued maximum.
-    InterestExceedsMax = 9,
-    /// Cumulative senior principal repaid would exceed the original tranche.
-    PrincipalExceedsTranche = 10,
+    InterestExceedsMax = 7,
     /// Senior + equity tranches do not sum to the facility size.
-    InvalidTranches = 11,
+    InvalidTranches = 8,
     /// The maturity date is not strictly after the origination date.
-    InvalidMaturityDate = 12,
-    /// The origination date is greater than current ledger timestamp.
-    InvalidOriginationDate = 13,
+    InvalidMaturityDate = 9,
     /// The off-taker price is below the facility size.
-    InvalidOfftakerPrice = 14,
+    InvalidOfftakerPrice = 10,
     /// A rollover was attempted before the loan matured.
-    NotMatured = 15,
-    /// `consume_yield` was called before a yield minter was configured.
-    YieldMinterNotConfigured = 16,
+    NotMatured = 11,
     /// Cumulative off-taker amount received would exceed the original price.
-    OfftakerExceedsPrice = 17,
+    OfftakerExceedsPrice = 12,
+    /// Cumulative net disbursed would exceed the original senior tranche.
+    DisbursementExceedsTranche = 13,
+    /// `undisburse` was called with no outstanding disbursement to reverse.
+    NoDisbursements = 14,
+    /// `undisburse` amount exceeds the last disbursement's remaining balance.
+    AmountExceedsRemaining = 15,
+    /// Amount exceeds the loan's current outstanding balance.
+    AmountExceedsOutstanding = 16,
+    /// Cumulative repaid + written-down would exceed cumulative disbursed.
+    RepaidExceedsDisbursed = 17,
+    /// Fees exceed `max_fee_bps` of this repayment's interest + fees.
+    FeesExceedCap = 18,
+    /// Fees or equity distribution must be zero while the loan is `Default`.
+    NonZeroOnDefault = 19,
+    /// This repayment was already reversed via `unrecord_payment`.
+    RepaymentAlreadyReversed = 20,
+    /// `cure` requires the loan's provision to be zero.
+    ProvisionNotZero = 21,
+    /// The loan's outstanding balance must be zero for this call.
+    OutstandingNotZero = 22,
+    /// Unpaid interest at closure exceeds `max_residual`.
+    ResidualExceedsMax = 23,
+    /// This `ClosureReason` is not valid for the method called.
+    InvalidClosureReason = 24,
+    /// Amount must be greater than zero.
+    InvalidAmount = 25,
+    /// A required instance config value (minter / capital_wallet /
+    /// staked_plusd) has not been set yet.
+    NotConfigured = 26,
 }

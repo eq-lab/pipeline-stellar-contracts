@@ -475,6 +475,21 @@ fn set_rate_invalid_rates() {
 }
 
 #[test]
+fn set_rate_rejects_repeated_shutdown() {
+    let s = setup();
+    let new_rate = RATE_ONE / 4;
+
+    s.client.mock_all_auths().set_rate(&new_rate);
+    assert_eq!(s.client.rate(), new_rate);
+
+    assert_eq!(
+        s.client.mock_all_auths().try_set_rate(&(new_rate / 2)),
+        Err(Ok(WithdrawalQueueError::AlreadyInShutdown.into()))
+    );
+    assert_eq!(s.client.rate(), new_rate);
+}
+
+#[test]
 fn pauses() {
     let s = setup();
     s.share.mock_all_auths().mint(&s.user, &USER_SHARES);

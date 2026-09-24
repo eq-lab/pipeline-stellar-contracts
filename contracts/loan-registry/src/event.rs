@@ -1,22 +1,20 @@
-use soroban_sdk::{contractevent, Address, String};
+use soroban_sdk::{contractevent, Address, BytesN, String};
 
 use crate::types::{ClosureReason, LoanStatus, RepaymentData};
 
-/// Emitted when a new loan is drawn (minted).
+/// Emitted when a new loan is drawn (minted to `capital_wallet`).
 ///
-/// * topics - `["loan_drawn", loan_id: u32, holder: Address]`
+/// * topics - `["loan_drawn", loan_id: u32]`
 /// * data - `[metadata_uri: String]`
 #[contractevent]
 #[derive(Clone)]
 pub struct LoanDrawn {
     #[topic]
     pub loan_id: u32,
-    #[topic]
-    pub holder: Address,
     pub metadata_uri: String,
 }
 
-/// Emitted when a loan's status changes.
+/// Emitted whenever a loan's status actually changes.
 ///
 /// * topics - `["status_updated", loan_id: u32, new_status: LoanStatus]`
 #[contractevent]
@@ -28,40 +26,125 @@ pub struct StatusUpdated {
     pub new_status: LoanStatus,
 }
 
-/// Emitted when a loan's collateral coverage ratio is updated.
+/// Emitted when a disbursement is drawn against the senior tranche.
 ///
-/// * topics - `["ccr_updated", loan_id: u32]`
-/// * data - `[new_ccr: u32]`
+/// * topics - `["disbursed", loan_id: u32]`
+/// * data - `[amount: u128, outstanding: u128]`
 #[contractevent]
 #[derive(Clone)]
-pub struct CcrUpdated {
+pub struct Disbursed {
     #[topic]
     pub loan_id: u32,
-    pub new_ccr: u32,
+    pub amount: u128,
+    pub outstanding: u128,
 }
 
-/// Emitted when a loan's collateral location is updated.
+/// Emitted when a disbursement is reversed.
 ///
-/// * topics - `["location_updated", loan_id: u32, new_location: String]`
+/// * topics - `["undisbursed", loan_id: u32]`
+/// * data - `[amount: u128, outstanding: u128]`
 #[contractevent]
 #[derive(Clone)]
-pub struct LocationUpdated {
+pub struct Undisbursed {
+    #[topic]
+    pub loan_id: u32,
+    pub amount: u128,
+    pub outstanding: u128,
+}
+
+/// Emitted when a repayment is recorded.
+///
+/// * topics - `["payment_recorded", loan_id: u32, repayment_id: u32]`
+/// * data - `[repayment: RepaymentData, outstanding: u128]`
+#[contractevent]
+#[derive(Clone)]
+pub struct PaymentRecorded {
     #[topic]
     pub loan_id: u32,
     #[topic]
-    pub new_location: String,
+    pub repayment_id: u32,
+    pub repayment: RepaymentData,
+    pub outstanding: u128,
+}
+
+/// Emitted when a repayment is reversed.
+///
+/// * topics - `["payment_unrecorded", loan_id: u32, repayment_id: u32]`
+/// * data - `[repayment: RepaymentData, outstanding: u128]`
+#[contractevent]
+#[derive(Clone)]
+pub struct PaymentUnrecorded {
+    #[topic]
+    pub loan_id: u32,
+    #[topic]
+    pub repayment_id: u32,
+    pub repayment: RepaymentData,
+    pub outstanding: u128,
 }
 
 /// Emitted when a loan is moved into default.
 ///
 /// * topics - `["loan_defaulted", loan_id: u32]`
-/// * data - `[ccr: u32]`
 #[contractevent]
 #[derive(Clone)]
 pub struct LoanDefaulted {
     #[topic]
     pub loan_id: u32,
-    pub ccr: u32,
+}
+
+/// Emitted when a loan's provision is set.
+///
+/// * topics - `["provisioned", loan_id: u32]`
+/// * data - `[old: u128, new: u128]`
+#[contractevent]
+#[derive(Clone)]
+pub struct Provisioned {
+    #[topic]
+    pub loan_id: u32,
+    pub old: u128,
+    pub new: u128,
+}
+
+/// Emitted when a loan's outstanding balance is written down.
+///
+/// * topics - `["loan_written_down", loan_id: u32]`
+/// * data - `[amount: u128, outstanding: u128, burned: u128, unabsorbed: u128]`
+#[contractevent]
+#[derive(Clone)]
+pub struct LoanWrittenDown {
+    #[topic]
+    pub loan_id: u32,
+    pub amount: u128,
+    pub outstanding: u128,
+    pub burned: u128,
+    pub unabsorbed: u128,
+}
+
+/// Emitted when the risk council manually adjusts accrued interest.
+///
+/// * topics - `["interest_adjusted", loan_id: u32]`
+/// * data - `[delta: i128, reason_hash: BytesN<32>]`
+#[contractevent]
+#[derive(Clone)]
+pub struct InterestAdjusted {
+    #[topic]
+    pub loan_id: u32,
+    pub delta: i128,
+    pub reason_hash: BytesN<32>,
+}
+
+/// Emitted at closure with the final interest breakdown.
+///
+/// * topics - `["interest_settled", loan_id: u32]`
+/// * data - `[accrued: u128, paid: u128, waived: u128]`
+#[contractevent]
+#[derive(Clone)]
+pub struct InterestSettled {
+    #[topic]
+    pub loan_id: u32,
+    pub accrued: u128,
+    pub paid: u128,
+    pub waived: u128,
 }
 
 /// Emitted when a loan is closed.
@@ -74,20 +157,6 @@ pub struct LoanClosed {
     pub loan_id: u32,
     #[topic]
     pub reason: ClosureReason,
-}
-
-/// Emitted when a repayment is recorded.
-///
-/// * topics - `["payment_recorded", loan_id: u32, repayment_id: u32]`
-/// * data - `[repayment: RepaymentData]`
-#[contractevent]
-#[derive(Clone)]
-pub struct PaymentRecorded {
-    #[topic]
-    pub loan_id: u32,
-    #[topic]
-    pub repayment_id: u32,
-    pub repayment: RepaymentData,
 }
 
 /// Emitted when a matured loan is rolled over onto new terms.
@@ -116,12 +185,52 @@ pub struct EconomicsAmended {
     pub new_maturity_timestamp: u64,
 }
 
-/// Emitted when the yield minter address is set.
+/// Emitted when the minter address is set.
 ///
-/// * topics - `["yield_minter_set"]`
-/// * data - `[yield_minter: Address]`
+/// * topics - `["minter_set"]`
+/// * data - `[minter: Address]`
 #[contractevent]
 #[derive(Clone)]
-pub struct YieldMinterSet {
-    pub yield_minter: Address,
+pub struct MinterSet {
+    pub minter: Address,
+}
+
+/// Emitted when the capital wallet address is set.
+///
+/// * topics - `["capital_wallet_set"]`
+/// * data - `[capital_wallet: Address]`
+#[contractevent]
+#[derive(Clone)]
+pub struct CapitalWalletSet {
+    pub capital_wallet: Address,
+}
+
+/// Emitted when the staked PLUSD (sPLUSD) address is set.
+///
+/// * topics - `["staked_plusd_set"]`
+/// * data - `[staked_plusd: Address]`
+#[contractevent]
+#[derive(Clone)]
+pub struct StakedPlusdSet {
+    pub staked_plusd: Address,
+}
+
+/// Emitted when the max fee cap (in bps) is set.
+///
+/// * topics - `["max_fee_bps_set"]`
+/// * data - `[max_fee_bps: u32]`
+#[contractevent]
+#[derive(Clone)]
+pub struct MaxFeeBpsSet {
+    pub max_fee_bps: u32,
+}
+
+/// Emitted when the max waivable residual interest is set.
+///
+/// * topics - `["max_residual_set"]`
+/// * data - `[max_residual: u128]`
+#[contractevent]
+#[derive(Clone)]
+pub struct MaxResidualSet {
+    pub max_residual: u128,
 }

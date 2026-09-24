@@ -1,21 +1,33 @@
-use soroban_sdk::{contracttype, panic_with_error, Address, Env};
+use soroban_sdk::{contracttype, panic_with_error, Address, Env, Vec};
 use ttl::extend_persistent;
 
 use crate::error::LoanRegistryError;
-use crate::types::{EconomicsEpoch, ImmutableLoanData, MutableLoanData, RepaymentData};
+use crate::types::{
+    Disbursement, EconomicsEpoch, ImmutableLoanData, LoanStatus, MutableLoanData, RepaymentData,
+};
 use crate::{ONE, YEAR};
 
 #[contracttype]
 pub enum DataKey {
     /// The next loan ID to assign (also the count of loans drawn).
     NextLoanId,
-    /// Address allowed to call `consume_yield`.
-    YieldMinter,
+    /// Address allowed to call the minter-gated methods.
+    Minter,
+    /// Address every loan NFT is minted to.
+    CapitalWallet,
+    /// The sPLUSD contract, called by `write_down` to absorb losses.
+    StakedPlusd,
+    MaxFeeBps,
+    MaxResidual,
+    OutstandingTotal,
+    ProvisionsTotal,
+    UnabsorbedTotal,
     Immutable(u32),
     Mutable(u32),
     CumulativeRepayment(u32),
     Repayment(u32, u32),
-    Minted(u32, u32),
+    ReversedRepayment(u32, u32),
+    Disbursements(u32),
     Epoch(u32, u32),
 }
 
@@ -28,14 +40,6 @@ pub fn next_loan_id(e: &Env) -> u32 {
         .unwrap_or(0)
 }
 
-pub fn set_yield_minter(e: &Env, addr: &Address) {
-    e.storage().instance().set(&DataKey::YieldMinter, addr);
-}
-
-pub fn yield_minter(e: &Env) -> Option<Address> {
-    e.storage().instance().get(&DataKey::YieldMinter)
-}
-
 pub fn set_next_loan_id(e: &Env, id: u32) {
     e.storage().instance().set(&DataKey::NextLoanId, &id);
 }
@@ -46,6 +50,123 @@ pub fn ensure_loan_exists(e: &Env, loan_id: u32) {
     if loan_id >= next_loan_id(e) {
         panic_with_error!(e, LoanRegistryError::NonExistentLoanId);
     }
+}
+
+// ################## INSTANCE CONFIG ##################
+
+/// Panics with [`LoanRegistryError::NotConfigured`] unless `set_minter` has
+/// been called.
+pub fn minter(e: &Env) -> Address {
+    e.storage()
+        .instance()
+        .get(&DataKey::Minter)
+        .unwrap_or_else(|| panic_with_error!(e, LoanRegistryError::NotConfigured))
+}
+
+pub fn set_minter(e: &Env, addr: &Address) {
+    e.storage().instance().set(&DataKey::Minter, addr);
+}
+
+/// Panics with [`LoanRegistryError::NotConfigured`] unless
+/// `set_capital_wallet` has been called.
+pub fn capital_wallet(e: &Env) -> Address {
+    e.storage()
+        .instance()
+        .get(&DataKey::CapitalWallet)
+        .unwrap_or_else(|| panic_with_error!(e, LoanRegistryError::NotConfigured))
+}
+
+pub fn set_capital_wallet(e: &Env, addr: &Address) {
+    e.storage().instance().set(&DataKey::CapitalWallet, addr);
+}
+
+/// Panics with [`LoanRegistryError::NotConfigured`] unless `set_staked_plusd`
+/// has been called.
+pub fn staked_plusd(e: &Env) -> Address {
+    e.storage()
+        .instance()
+        .get(&DataKey::StakedPlusd)
+        .unwrap_or_else(|| panic_with_error!(e, LoanRegistryError::NotConfigured))
+}
+
+pub fn set_staked_plusd(e: &Env, addr: &Address) {
+    e.storage().instance().set(&DataKey::StakedPlusd, addr);
+}
+
+pub fn max_fee_bps(e: &Env) -> u32 {
+    e.storage().instance().get(&DataKey::MaxFeeBps).unwrap_or(0)
+}
+
+pub fn set_max_fee_bps(e: &Env, bps: u32) {
+    e.storage().instance().set(&DataKey::MaxFeeBps, &bps);
+}
+
+pub fn max_residual(e: &Env) -> u128 {
+    e.storage()
+        .instance()
+        .get(&DataKey::MaxResidual)
+        .unwrap_or(0)
+}
+
+pub fn set_max_residual(e: &Env, amount: u128) {
+    e.storage().instance().set(&DataKey::MaxResidual, &amount);
+}
+
+// ################## RUNNING SUMS ##################
+
+pub fn outstanding_total(e: &Env) -> u128 {
+    e.storage()
+        .instance()
+        .get(&DataKey::OutstandingTotal)
+        .unwrap_or(0)
+}
+
+fn set_outstanding_total(e: &Env, v: u128) {
+    e.storage().instance().set(&DataKey::OutstandingTotal, &v);
+}
+
+pub fn increase_outstanding_total(e: &Env, amount: u128) {
+    set_outstanding_total(e, outstanding_total(e) + amount);
+}
+
+pub fn decrease_outstanding_total(e: &Env, amount: u128) {
+    set_outstanding_total(e, outstanding_total(e) - amount);
+}
+
+pub fn provisions_total(e: &Env) -> u128 {
+    e.storage()
+        .instance()
+        .get(&DataKey::ProvisionsTotal)
+        .unwrap_or(0)
+}
+
+fn set_provisions_total(e: &Env, v: u128) {
+    e.storage().instance().set(&DataKey::ProvisionsTotal, &v);
+}
+
+/// Folds a per-loan provision change (`old` -> `new`) into the running total.
+pub fn adjust_provisions_total(e: &Env, old: u128, new: u128) {
+    let total = provisions_total(e);
+    let updated = if new >= old {
+        total + (new - old)
+    } else {
+        total - (old - new)
+    };
+    set_provisions_total(e, updated);
+}
+
+pub fn unabsorbed_total(e: &Env) -> u128 {
+    e.storage()
+        .instance()
+        .get(&DataKey::UnabsorbedTotal)
+        .unwrap_or(0)
+}
+
+pub fn increase_unabsorbed_total(e: &Env, amount: u128) {
+    let total = unabsorbed_total(e);
+    e.storage()
+        .instance()
+        .set(&DataKey::UnabsorbedTotal, &(total + amount));
 }
 
 // ################## LOAN DATA ##################
@@ -111,8 +232,8 @@ pub fn get_repayment(e: &Env, loan_id: u32, repayment_id: u32) -> RepaymentData 
         .unwrap_or_else(|| panic_with_error!(e, LoanRegistryError::NonExistentRepayment))
 }
 
-pub fn is_minted(e: &Env, loan_id: u32, repayment_id: u32) -> bool {
-    let key = DataKey::Minted(loan_id, repayment_id);
+pub fn is_reversed(e: &Env, loan_id: u32, repayment_id: u32) -> bool {
+    let key = DataKey::ReversedRepayment(loan_id, repayment_id);
     e.storage()
         .persistent()
         .get(&key)
@@ -120,10 +241,53 @@ pub fn is_minted(e: &Env, loan_id: u32, repayment_id: u32) -> bool {
         .unwrap_or(false)
 }
 
-pub fn set_minted(e: &Env, loan_id: u32, repayment_id: u32) {
-    let key = DataKey::Minted(loan_id, repayment_id);
+pub fn set_reversed(e: &Env, loan_id: u32, repayment_id: u32) {
+    let key = DataKey::ReversedRepayment(loan_id, repayment_id);
     e.storage().persistent().set(&key, &true);
     extend_persistent(e, &key);
+}
+
+pub fn get_disbursements(e: &Env, loan_id: u32) -> Vec<Disbursement> {
+    let key = DataKey::Disbursements(loan_id);
+    e.storage()
+        .persistent()
+        .get(&key)
+        .inspect(|_| extend_persistent(e, &key))
+        .unwrap_or_else(|| Vec::new(e))
+}
+
+fn set_disbursements(e: &Env, loan_id: u32, list: &Vec<Disbursement>) {
+    let key = DataKey::Disbursements(loan_id);
+    e.storage().persistent().set(&key, list);
+    extend_persistent(e, &key);
+}
+
+pub fn push_disbursement(e: &Env, loan_id: u32, amount: u128) {
+    let mut list = get_disbursements(e, loan_id);
+    list.push_back(Disbursement {
+        amount,
+        remaining: amount,
+    });
+    set_disbursements(e, loan_id, &list);
+}
+
+/// Reduces (or, if fully spent, pops) the most recent disbursement by
+/// `amount`. Panics with [`LoanRegistryError::NoDisbursements`] if none
+/// remain, or [`LoanRegistryError::AmountExceedsRemaining`] if `amount`
+/// exceeds the last disbursement's remaining balance.
+pub fn pop_disbursement(e: &Env, loan_id: u32, amount: u128) {
+    let mut list = get_disbursements(e, loan_id);
+    let mut last = list
+        .pop_back()
+        .unwrap_or_else(|| panic_with_error!(e, LoanRegistryError::NoDisbursements));
+    if amount > last.remaining {
+        panic_with_error!(e, LoanRegistryError::AmountExceedsRemaining);
+    }
+    last.remaining -= amount;
+    if last.remaining > 0 {
+        list.push_back(last);
+    }
+    set_disbursements(e, loan_id, &list);
 }
 
 pub fn set_epoch(e: &Env, loan_id: u32, epoch_id: u32, epoch: &EconomicsEpoch) {
@@ -155,61 +319,116 @@ pub fn zero_repayment() -> RepaymentData {
 
 // ################## INTEREST MATH ##################
 
-/// Interest factor (ONE-scaled) accrued under the latest epoch's terms since it
-/// took effect: `(now - effective_from) * rate / YEAR`.
-fn last_epoch_interest_factor(e: &Env, loan_id: u32) -> u128 {
-    let mutable = get_mutable(e, loan_id);
-    let epoch = get_epoch(e, loan_id, mutable.next_economics_epochs_id - 1);
-    let elapsed = u128::from(e.ledger().timestamp() - epoch.effective_from);
-    elapsed * u128::from(epoch.senior_interest_rate) / YEAR
+/// The loan's outstanding balance: disbursed − repaid − written down.
+pub fn outstanding(e: &Env, loan_id: u32) -> u128 {
+    let m = get_mutable(e, loan_id);
+    m.disbursed - m.repaid - m.written_down
 }
 
-/// Closes the current epoch — capitalizing the interest accrued under it onto
-/// the running `accrued_interest` total — and opens a new one effective now
-/// with the given terms.
-pub fn append_economics_epoch(
-    e: &Env,
-    loan_id: u32,
-    maturity_date: u64,
-    senior_interest_rate: u32,
-) {
-    let factor = last_epoch_interest_factor(e, loan_id);
-    let immutable = get_immutable(e, loan_id);
-    let cumulative = get_cumulative_repayment(e, loan_id);
-    let outstanding = immutable.original_senior_tranche - cumulative.senior_principal_repaid;
-    let last_epoch_interest = factor * outstanding / ONE;
+/// Interest accrued under `epoch`'s terms, on `outstanding`, since it took
+/// effect: `elapsed * rate * outstanding / (YEAR * ONE)`.
+fn epoch_interest(e: &Env, epoch: &EconomicsEpoch, outstanding: u128) -> u128 {
+    let elapsed = u128::from(e.ledger().timestamp() - epoch.effective_from);
+    elapsed * u128::from(epoch.senior_interest_rate) * outstanding / (YEAR * ONE)
+}
 
+/// Closes the currently open epoch — capitalizing interest accrued on the
+/// outstanding balance in effect immediately before this change — and opens
+/// a new one effective now, carrying the same maturity/rate forward. If no
+/// epoch is open yet (the loan is still `Approved`), opens epoch 0 at now
+/// instead using `current_rate`/`current_maturity_timestamp`, and returns
+/// `true` to signal this was the first disbursement.
+///
+/// Must be called before any change to `disbursed`, `repaid`, or
+/// `written_down`.
+pub fn advance_epoch(e: &Env, loan_id: u32) -> bool {
     let mut mutable = get_mutable(e, loan_id);
-    let epoch_id = mutable.next_economics_epochs_id;
-    let prev_accrued = get_epoch(e, loan_id, epoch_id - 1).accrued_interest;
+    if mutable.next_economics_epochs_id == 0 {
+        set_epoch(
+            e,
+            loan_id,
+            0,
+            &EconomicsEpoch {
+                accrued_interest: 0,
+                effective_from: e.ledger().timestamp(),
+                maturity_date: mutable.current_maturity_timestamp,
+                senior_interest_rate: mutable.current_rate,
+            },
+        );
+        mutable.next_economics_epochs_id = 1;
+        set_mutable(e, loan_id, &mutable);
+        true
+    } else {
+        let outstanding_before = mutable.disbursed - mutable.repaid - mutable.written_down;
+        let epoch_id = mutable.next_economics_epochs_id;
+        let prev = get_epoch(e, loan_id, epoch_id - 1);
+        let accrued = epoch_interest(e, &prev, outstanding_before);
+        set_epoch(
+            e,
+            loan_id,
+            epoch_id,
+            &EconomicsEpoch {
+                accrued_interest: prev.accrued_interest + accrued,
+                effective_from: e.ledger().timestamp(),
+                maturity_date: prev.maturity_date,
+                senior_interest_rate: prev.senior_interest_rate,
+            },
+        );
+        mutable.next_economics_epochs_id += 1;
+        set_mutable(e, loan_id, &mutable);
+        false
+    }
+}
 
-    set_epoch(
-        e,
-        loan_id,
-        epoch_id,
-        &EconomicsEpoch {
-            accrued_interest: prev_accrued + last_epoch_interest,
-            effective_from: e.ledger().timestamp(),
-            maturity_date,
-            senior_interest_rate,
-        },
-    );
-
-    mutable.next_economics_epochs_id += 1;
+/// Rollover / amendment: closes the open epoch under its old terms (if one
+/// is open — a loan can be amended while still `Approved`, before any epoch
+/// exists) and records the new rate/maturity, opening a fresh epoch only if
+/// one was already open.
+pub fn set_terms(e: &Env, loan_id: u32, new_rate: u32, new_maturity_timestamp: u64) {
+    let mut mutable = get_mutable(e, loan_id);
+    if mutable.next_economics_epochs_id > 0 {
+        let outstanding_before = mutable.disbursed - mutable.repaid - mutable.written_down;
+        let epoch_id = mutable.next_economics_epochs_id;
+        let prev = get_epoch(e, loan_id, epoch_id - 1);
+        let accrued = epoch_interest(e, &prev, outstanding_before);
+        set_epoch(
+            e,
+            loan_id,
+            epoch_id,
+            &EconomicsEpoch {
+                accrued_interest: prev.accrued_interest + accrued,
+                effective_from: e.ledger().timestamp(),
+                maturity_date: new_maturity_timestamp,
+                senior_interest_rate: new_rate,
+            },
+        );
+        mutable.next_economics_epochs_id += 1;
+    }
+    mutable.current_rate = new_rate;
+    mutable.current_maturity_timestamp = new_maturity_timestamp;
     set_mutable(e, loan_id, &mutable);
 }
 
-/// Maximum senior interest currently chargeable: total accrued (capitalized
-/// plus the open epoch's pro-rata) minus interest already paid.
-pub fn calculate_max_interest(e: &Env, loan_id: u32) -> u128 {
-    let immutable = get_immutable(e, loan_id);
+/// Total senior interest currently owed: gross accrued (capitalized plus the
+/// open epoch's pro-rata), plus any risk-council adjustment, minus interest
+/// and fees already recorded via `record_payment`. Zero while `Approved` (no
+/// epoch yet) or once `Closed`.
+pub fn accrued_interest(e: &Env, loan_id: u32) -> u128 {
     let mutable = get_mutable(e, loan_id);
-    let cumulative = get_cumulative_repayment(e, loan_id);
+    if mutable.next_economics_epochs_id == 0 || mutable.status == LoanStatus::Closed {
+        return 0;
+    }
     let epoch = get_epoch(e, loan_id, mutable.next_economics_epochs_id - 1);
+    let outstanding = mutable.disbursed - mutable.repaid - mutable.written_down;
+    let gross = epoch.accrued_interest + epoch_interest(e, &epoch, outstanding);
 
-    let factor = last_epoch_interest_factor(e, loan_id);
-    let outstanding = immutable.original_senior_tranche - cumulative.senior_principal_repaid;
-    let last_epoch_interest = factor * outstanding / ONE;
+    let cumulative = get_cumulative_repayment(e, loan_id);
+    let recorded = cumulative.senior_interest + cumulative.mgmt_fee + cumulative.perf_fee;
 
-    epoch.accrued_interest + last_epoch_interest - cumulative.senior_interest
+    let net = gross as i128 - recorded as i128 + mutable.interest_adjustment;
+    if net < 0 {
+        0
+    } else {
+        net as u128
+    }
 }
