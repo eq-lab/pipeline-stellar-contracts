@@ -82,15 +82,7 @@ impl YieldMinter {
         Self::ensure_can_call(e, &caller, "mint_yield");
         extend_instance(e);
 
-        // Atomically claim the repayment's yield: the registry marks it minted
-        // (reverting on a second claim) and returns its data in one call. This
-        // contract is the registry's configured yield minter, so the call is
-        // direct (no access-manager relay).
-        let repayment: interface::RepaymentData = e.invoke_contract(
-            &store::loan_registry(e),
-            &Symbol::new(e, "consume_yield"),
-            vec![e, loan_id.into_val(e), repayment_id.into_val(e)],
-        );
+        let repayment = Self::consume_yield(e, loan_id, repayment_id);
 
         let s_plusd_amount = repayment.senior_interest;
         let treasury_amount = repayment.mgmt_fee + repayment.perf_fee + repayment.oet_alloc;
@@ -136,6 +128,20 @@ impl YieldMinter {
     }
 
     // ################## INTERNAL ##################
+
+    /// Claims a recorded repayment's yield from the loan registry and returns
+    /// its data.
+    ///
+    /// TODO: the reworked `loan-registry` no longer exposes `consume_yield`
+    /// (it records and mints in one call, gated on its `minter`), so this
+    /// fails against it until `mint_yield` is redesigned around that flow.
+    fn consume_yield(e: &Env, loan_id: u32, repayment_id: u32) -> interface::RepaymentData {
+        e.invoke_contract(
+            &store::loan_registry(e),
+            &Symbol::new(e, "consume_yield"),
+            vec![e, loan_id.into_val(e), repayment_id.into_val(e)],
+        )
+    }
 
     /// Authorizes `caller` to invoke `function` on this contract by deferring to
     /// the access-manager — the same `require_auth` + `can_call` check that

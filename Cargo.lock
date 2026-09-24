@@ -275,6 +275,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "collateral-registry"
+version = "0.0.0"
+dependencies = [
+ "access-manager",
+ "loan-registry",
+ "soroban-sdk",
+ "stellar-access",
+ "stellar-contract-utils",
+ "stellar-macros",
+ "ttl",
+]
+
+[[package]]
 name = "const-oid"
 version = "0.9.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"

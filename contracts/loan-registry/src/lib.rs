@@ -1,5 +1,7 @@
 #![no_std]
-use soroban_sdk::{contract, contractimpl, panic_with_error, Address, BytesN, Env, String};
+use soroban_sdk::{
+    contract, contractimpl, panic_with_error, vec, Address, BytesN, Env, IntoVal, String, Symbol,
+};
 use stellar_access::ownable::{self as ownable, Ownable};
 use stellar_contract_utils::pausable::{self as pausable, Pausable};
 use stellar_contract_utils::upgradeable::{self as upgradeable, Upgradeable};
@@ -14,7 +16,7 @@ mod types;
 
 pub use error::LoanRegistryError;
 pub use types::{
-    ClosureReason, EconomicsEpoch, ImmutableLoanData, LoanStatus, LocationType, LocationUpdate,
+    ClosureReason, Disbursement, EconomicsEpoch, ImmutableLoanData, LoanMoney, LoanStatus,
     MutableLoanData, RepaymentData,
 };
 
@@ -47,23 +49,13 @@ impl LoanRegistry {
 
     // ################## LOAN LIFECYCLE ##################
 
-    /// Draws a new loan: validates economics, records origination state, opens
-    /// the first interest epoch, and mints the soulbound loan token to `to`.
-    /// Returns the new loan ID.
+    /// Draws a new loan in `Approved` status: validates economics, records
+    /// origination state (no epoch opened yet), and mints the soulbound loan
+    /// token to the configured `capital_wallet`. Returns the new loan ID.
     #[only_owner]
     #[when_not_paused]
-    pub fn draw_loan(
-        e: &Env,
-        to: Address,
-        metadata_uri: String,
-        economics: ImmutableLoanData,
-        initial_ccr: u32,
-        initial_location: LocationUpdate,
-    ) -> u32 {
+    pub fn draw_loan(e: &Env, metadata_uri: String, economics: ImmutableLoanData) -> u32 {
         extend_instance(e);
-        if u128::from(initial_ccr) < ONE {
-            panic_with_error!(e, LoanRegistryError::LowCcr);
-        }
         if economics.original_senior_tranche + economics.original_equity_tranche
             != economics.original_facility_size
         {
@@ -72,12 +64,11 @@ impl LoanRegistry {
         if economics.original_maturity_date <= economics.origination_date {
             panic_with_error!(e, LoanRegistryError::InvalidMaturityDate);
         }
-        if economics.origination_date > e.ledger().timestamp() {
-            panic_with_error!(e, LoanRegistryError::InvalidOriginationDate);
-        }
         if economics.original_offtaker_price < economics.original_facility_size {
             panic_with_error!(e, LoanRegistryError::InvalidOfftakerPrice);
         }
+
+        let capital_wallet = store::capital_wallet(e);
 
         let loan_id = store::next_loan_id(e);
 
@@ -86,57 +77,45 @@ impl LoanRegistry {
             e,
             loan_id,
             &MutableLoanData {
-                next_economics_epochs_id: 1,
+                next_economics_epochs_id: 0,
                 next_repayment_id: 0,
-                status: LoanStatus::Performing,
-                ccr: initial_ccr,
-                last_reported_ccr_timestamp: e.ledger().timestamp(),
+                status: LoanStatus::Approved,
                 current_maturity_timestamp: economics.original_maturity_date,
+                current_rate: economics.senior_interest_rate,
                 closure_reason: ClosureReason::None,
-                current_location: initial_location,
                 metadata_uri: metadata_uri.clone(),
-            },
-        );
-        store::set_epoch(
-            e,
-            loan_id,
-            0,
-            &EconomicsEpoch {
-                accrued_interest: 0,
-                effective_from: economics.origination_date,
-                maturity_date: economics.original_maturity_date,
-                senior_interest_rate: economics.senior_interest_rate,
+                disbursed: 0,
+                repaid: 0,
+                written_down: 0,
+                provision: 0,
+                interest_adjustment: 0,
             },
         );
 
-        Base::mint(e, &to, loan_id);
+        Base::mint(e, &capital_wallet, loan_id);
         store::set_next_loan_id(e, loan_id + 1);
 
         event::LoanDrawn {
             loan_id,
-            holder: to,
             metadata_uri,
+        }
+        .publish(e);
+        event::StatusUpdated {
+            loan_id,
+            new_status: LoanStatus::Approved,
         }
         .publish(e);
         loan_id
     }
 
-    /// Updates the mutable, off-chain-reported fields of an active loan
-    /// (metadata, status, CCR, location). `status` must be below `Default`.
+    /// Updates a loan's off-chain-reported metadata and, within limits, its
+    /// status. On `Approved`/`Default`, `status` must equal the current
+    /// status (metadata-only update); on `Performing`/`WatchList`, `status`
+    /// may only stay put or toggle between the two.
     #[only_owner]
     #[when_not_paused]
-    pub fn update_mutable(
-        e: &Env,
-        loan_id: u32,
-        metadata_uri: String,
-        status: LoanStatus,
-        new_ccr: u32,
-        new_location: LocationUpdate,
-    ) {
+    pub fn update_mutable(e: &Env, loan_id: u32, status: LoanStatus, metadata_uri: String) {
         extend_instance(e);
-        if status.rank() >= LoanStatus::Default.rank() {
-            panic_with_error!(e, LoanRegistryError::WrongCurrentStatus);
-        }
         store::ensure_loan_exists(e, loan_id);
 
         let mut mutable = store::get_mutable(e, loan_id);
@@ -144,46 +123,160 @@ impl LoanRegistry {
             panic_with_error!(e, LoanRegistryError::AlreadyClosed);
         }
 
+        let current = mutable.status.clone();
+        let allowed = match current {
+            LoanStatus::Approved | LoanStatus::Default => status == current,
+            _ => status == LoanStatus::Performing || status == LoanStatus::WatchList,
+        };
+        if !allowed {
+            panic_with_error!(e, LoanRegistryError::WrongCurrentStatus);
+        }
+
+        let changed = status != current;
         mutable.metadata_uri = metadata_uri;
         mutable.status = status.clone();
-        mutable.ccr = new_ccr;
-        mutable.last_reported_ccr_timestamp = e.ledger().timestamp();
-        mutable.current_location = new_location.clone();
         store::set_mutable(e, loan_id, &mutable);
 
-        event::StatusUpdated {
+        if changed {
+            event::StatusUpdated {
+                loan_id,
+                new_status: status,
+            }
+            .publish(e);
+        }
+    }
+
+    /// Draws `amount` against the senior tranche. The first call on a loan
+    /// opens interest epoch 0 and moves it `Approved` -> `Performing`;
+    /// subsequent calls close and reopen the current epoch.
+    #[when_not_paused]
+    pub fn disburse(e: &Env, loan_id: u32, amount: u128) {
+        let minter = store::minter(e);
+        minter.require_auth();
+        extend_instance(e);
+        store::ensure_loan_exists(e, loan_id);
+
+        if amount == 0 {
+            panic_with_error!(e, LoanRegistryError::InvalidAmount);
+        }
+
+        let mutable = store::get_mutable(e, loan_id);
+        Self::require_status_range(
+            e,
+            &mutable.status,
+            &LoanStatus::Approved,
+            &LoanStatus::WatchList,
+        );
+
+        if mutable.disbursed + amount > store::get_immutable(e, loan_id).original_senior_tranche {
+            panic_with_error!(e, LoanRegistryError::DisbursementExceedsTranche);
+        }
+
+        let is_first = store::advance_epoch(e, loan_id);
+
+        let mut mutable = store::get_mutable(e, loan_id);
+        mutable.disbursed += amount;
+        if is_first {
+            mutable.status = LoanStatus::Performing;
+        }
+        store::set_mutable(e, loan_id, &mutable);
+        store::push_disbursement(e, loan_id, amount);
+        store::increase_outstanding_total(e, amount);
+
+        let outstanding = store::outstanding(e, loan_id);
+        event::Disbursed {
             loan_id,
-            new_status: status,
+            amount,
+            outstanding,
         }
         .publish(e);
-        event::CcrUpdated { loan_id, new_ccr }.publish(e);
-        event::LocationUpdated {
+        if is_first {
+            event::StatusUpdated {
+                loan_id,
+                new_status: LoanStatus::Performing,
+            }
+            .publish(e);
+        }
+    }
+
+    /// Reverses `amount` of the most recent disbursement. Status is
+    /// unchanged.
+    #[when_not_paused]
+    pub fn undisburse(e: &Env, loan_id: u32, amount: u128) {
+        let minter = store::minter(e);
+        minter.require_auth();
+        extend_instance(e);
+        store::ensure_loan_exists(e, loan_id);
+
+        if amount == 0 {
+            panic_with_error!(e, LoanRegistryError::InvalidAmount);
+        }
+
+        let mutable = store::get_mutable(e, loan_id);
+        Self::require_status_range(
+            e,
+            &mutable.status,
+            &LoanStatus::Performing,
+            &LoanStatus::Default,
+        );
+
+        if amount > store::outstanding(e, loan_id) {
+            panic_with_error!(e, LoanRegistryError::AmountExceedsOutstanding);
+        }
+
+        store::advance_epoch(e, loan_id);
+        store::pop_disbursement(e, loan_id, amount);
+
+        let mut mutable = store::get_mutable(e, loan_id);
+        mutable.disbursed -= amount;
+        store::set_mutable(e, loan_id, &mutable);
+        store::decrease_outstanding_total(e, amount);
+
+        let outstanding = store::outstanding(e, loan_id);
+        event::Undisbursed {
             loan_id,
-            new_location: new_location.location_identifier,
+            amount,
+            outstanding,
         }
         .publish(e);
     }
 
-    /// Records a repayment against a loan, accumulating it into the cumulative
-    /// total and capitalizing interest accrued so far. Returns the repayment ID.
-    #[only_owner]
+    /// Records a repayment against a loan (recoveries included, on
+    /// `Default`), capitalizing interest accrued so far. Returns the
+    /// repayment ID.
     #[when_not_paused]
     pub fn record_payment(e: &Env, loan_id: u32, repayment: RepaymentData) -> u32 {
+        let minter = store::minter(e);
+        minter.require_auth();
         extend_instance(e);
-        Self::validate_repayment(e, loan_id, &repayment);
+        store::ensure_loan_exists(e, loan_id);
 
-        // Capitalize interest accrued under the current terms before booking the
-        // payment; carry the same maturity/rate forward into the new epoch.
-        let last_epoch = {
-            let mutable = store::get_mutable(e, loan_id);
-            store::get_epoch(e, loan_id, mutable.next_economics_epochs_id - 1)
-        };
-        store::append_economics_epoch(
+        let mutable = store::get_mutable(e, loan_id);
+        Self::require_status_range(
             e,
-            loan_id,
-            last_epoch.maturity_date,
-            last_epoch.senior_interest_rate,
+            &mutable.status,
+            &LoanStatus::Performing,
+            &LoanStatus::Default,
         );
+        Self::validate_repayment(e, loan_id, &mutable, &repayment);
+
+        store::advance_epoch(e, loan_id);
+
+        let mut mutable = store::get_mutable(e, loan_id);
+        mutable.repaid += repayment.senior_principal_repaid;
+
+        if mutable.status == LoanStatus::Default {
+            let outstanding = mutable.disbursed - mutable.repaid - mutable.written_down;
+            if mutable.provision > outstanding {
+                store::adjust_provisions_total(e, mutable.provision, outstanding);
+                mutable.provision = outstanding;
+            }
+        }
+
+        let repayment_id = mutable.next_repayment_id;
+        mutable.next_repayment_id += 1;
+        store::set_mutable(e, loan_id, &mutable);
+        store::decrease_outstanding_total(e, repayment.senior_principal_repaid);
 
         let mut cumulative = store::get_cumulative_repayment(e, loan_id);
         cumulative.offtaker_received += repayment.offtaker_received;
@@ -194,43 +287,90 @@ impl LoanRegistry {
         cumulative.perf_fee += repayment.perf_fee;
         cumulative.oet_alloc += repayment.oet_alloc;
         store::set_cumulative_repayment(e, loan_id, &cumulative);
-
-        let mut mutable = store::get_mutable(e, loan_id);
-        let repayment_id = mutable.next_repayment_id;
         store::set_repayment(e, loan_id, repayment_id, &repayment);
-        mutable.next_repayment_id += 1;
-        store::set_mutable(e, loan_id, &mutable);
 
+        let outstanding = store::outstanding(e, loan_id);
         event::PaymentRecorded {
             loan_id,
             repayment_id,
             repayment,
+            outstanding,
         }
         .publish(e);
         repayment_id
     }
 
-    /// Rolls a matured, non-defaulted loan onto new terms, reopening it as
-    /// `Performing`.
+    /// Reverses a previously recorded repayment (once only). Returns the
+    /// reversed [`RepaymentData`].
+    #[when_not_paused]
+    pub fn unrecord_payment(e: &Env, loan_id: u32, id: u32) -> RepaymentData {
+        let minter = store::minter(e);
+        minter.require_auth();
+        extend_instance(e);
+        store::ensure_loan_exists(e, loan_id);
+
+        let mutable = store::get_mutable(e, loan_id);
+        Self::require_status_range(
+            e,
+            &mutable.status,
+            &LoanStatus::Performing,
+            &LoanStatus::Default,
+        );
+
+        if store::is_reversed(e, loan_id, id) {
+            panic_with_error!(e, LoanRegistryError::RepaymentAlreadyReversed);
+        }
+        let repayment = store::get_repayment(e, loan_id, id);
+        store::set_reversed(e, loan_id, id);
+
+        store::advance_epoch(e, loan_id);
+
+        let mut mutable = store::get_mutable(e, loan_id);
+        mutable.repaid -= repayment.senior_principal_repaid;
+        store::set_mutable(e, loan_id, &mutable);
+        store::increase_outstanding_total(e, repayment.senior_principal_repaid);
+
+        let mut cumulative = store::get_cumulative_repayment(e, loan_id);
+        cumulative.offtaker_received -= repayment.offtaker_received;
+        cumulative.equity_distributed -= repayment.equity_distributed;
+        cumulative.senior_principal_repaid -= repayment.senior_principal_repaid;
+        cumulative.senior_interest -= repayment.senior_interest;
+        cumulative.mgmt_fee -= repayment.mgmt_fee;
+        cumulative.perf_fee -= repayment.perf_fee;
+        cumulative.oet_alloc -= repayment.oet_alloc;
+        store::set_cumulative_repayment(e, loan_id, &cumulative);
+
+        let outstanding = store::outstanding(e, loan_id);
+        event::PaymentUnrecorded {
+            loan_id,
+            repayment_id: id,
+            repayment: repayment.clone(),
+            outstanding,
+        }
+        .publish(e);
+        repayment
+    }
+
+    /// Rolls a matured, non-defaulted loan onto new terms. Status is
+    /// unchanged.
     #[only_owner]
     #[when_not_paused]
     pub fn rollover(e: &Env, loan_id: u32, new_rate: u32, new_maturity_timestamp: u64) {
         extend_instance(e);
         store::ensure_loan_exists(e, loan_id);
 
-        let mut mutable = store::get_mutable(e, loan_id);
-        if mutable.status.rank() >= LoanStatus::Default.rank() {
-            panic_with_error!(e, LoanRegistryError::WrongCurrentStatus);
-        }
+        let mutable = store::get_mutable(e, loan_id);
+        Self::require_status_range(
+            e,
+            &mutable.status,
+            &LoanStatus::Performing,
+            &LoanStatus::WatchList,
+        );
         if mutable.current_maturity_timestamp > e.ledger().timestamp() {
             panic_with_error!(e, LoanRegistryError::NotMatured);
         }
 
-        mutable.current_maturity_timestamp = new_maturity_timestamp;
-        mutable.status = LoanStatus::Performing;
-        store::set_mutable(e, loan_id, &mutable);
-
-        store::append_economics_epoch(e, loan_id, new_maturity_timestamp, new_rate);
+        store::set_terms(e, loan_id, new_rate, new_maturity_timestamp);
 
         event::LoanRolledOver {
             loan_id,
@@ -240,24 +380,20 @@ impl LoanRegistry {
         .publish(e);
     }
 
-    /// Amends a non-closed loan's rate and maturity, resetting it to
-    /// `Performing`.
+    /// Amends a non-closed loan's rate and maturity. Status is unchanged;
+    /// allowed even while `Approved` (before any epoch exists) or `Default`.
     #[only_owner]
     #[when_not_paused]
     pub fn amend_economics(e: &Env, loan_id: u32, new_rate: u32, new_maturity_timestamp: u64) {
         extend_instance(e);
         store::ensure_loan_exists(e, loan_id);
 
-        let mut mutable = store::get_mutable(e, loan_id);
+        let mutable = store::get_mutable(e, loan_id);
         if mutable.status == LoanStatus::Closed {
             panic_with_error!(e, LoanRegistryError::AlreadyClosed);
         }
 
-        mutable.current_maturity_timestamp = new_maturity_timestamp;
-        mutable.status = LoanStatus::Performing;
-        store::set_mutable(e, loan_id, &mutable);
-
-        store::append_economics_epoch(e, loan_id, new_maturity_timestamp, new_rate);
+        store::set_terms(e, loan_id, new_rate, new_maturity_timestamp);
 
         event::EconomicsAmended {
             loan_id,
@@ -270,24 +406,162 @@ impl LoanRegistry {
     /// Moves a `Performing`/`WatchList` loan into `Default`.
     #[only_owner]
     #[when_not_paused]
-    pub fn set_default(e: &Env, loan_id: u32, ccr: u32) {
+    pub fn set_default(e: &Env, loan_id: u32) {
         extend_instance(e);
         store::ensure_loan_exists(e, loan_id);
 
         let mut mutable = store::get_mutable(e, loan_id);
-        if mutable.status.rank() > LoanStatus::WatchList.rank() {
-            panic_with_error!(e, LoanRegistryError::WrongCurrentStatus);
-        }
+        Self::require_status_range(
+            e,
+            &mutable.status,
+            &LoanStatus::Performing,
+            &LoanStatus::WatchList,
+        );
 
         mutable.status = LoanStatus::Default;
-        mutable.ccr = ccr;
         store::set_mutable(e, loan_id, &mutable);
 
-        event::LoanDefaulted { loan_id, ccr }.publish(e);
+        event::StatusUpdated {
+            loan_id,
+            new_status: LoanStatus::Default,
+        }
+        .publish(e);
+        event::LoanDefaulted { loan_id }.publish(e);
     }
 
-    /// Closes a loan. A defaulted loan may only be closed with
-    /// `ClosureReason::Default`.
+    /// Sets a defaulted loan's expected-loss provision to `amount`.
+    #[only_owner]
+    #[when_not_paused]
+    pub fn provision(e: &Env, loan_id: u32, amount: u128) {
+        extend_instance(e);
+        store::ensure_loan_exists(e, loan_id);
+
+        let mut mutable = store::get_mutable(e, loan_id);
+        if mutable.status != LoanStatus::Default {
+            panic_with_error!(e, LoanRegistryError::WrongCurrentStatus);
+        }
+        if amount > store::outstanding(e, loan_id) {
+            panic_with_error!(e, LoanRegistryError::AmountExceedsOutstanding);
+        }
+
+        let old = mutable.provision;
+        mutable.provision = amount;
+        store::set_mutable(e, loan_id, &mutable);
+        store::adjust_provisions_total(e, old, amount);
+
+        event::Provisioned {
+            loan_id,
+            old,
+            new: amount,
+        }
+        .publish(e);
+    }
+
+    /// Writes down `amount` of a defaulted loan's outstanding balance,
+    /// absorbing the loss through sPLUSD. No cash moves.
+    #[only_owner]
+    #[when_not_paused]
+    pub fn write_down(e: &Env, loan_id: u32, amount: u128) {
+        extend_instance(e);
+        store::ensure_loan_exists(e, loan_id);
+
+        let mutable = store::get_mutable(e, loan_id);
+        if mutable.status != LoanStatus::Default {
+            panic_with_error!(e, LoanRegistryError::WrongCurrentStatus);
+        }
+        if amount == 0 {
+            panic_with_error!(e, LoanRegistryError::InvalidAmount);
+        }
+        if amount > store::outstanding(e, loan_id) {
+            panic_with_error!(e, LoanRegistryError::AmountExceedsOutstanding);
+        }
+
+        store::advance_epoch(e, loan_id);
+
+        let mut mutable = store::get_mutable(e, loan_id);
+        mutable.written_down += amount;
+        let old_provision = mutable.provision;
+        let reduction = if amount < old_provision {
+            amount
+        } else {
+            old_provision
+        };
+        mutable.provision -= reduction;
+        store::set_mutable(e, loan_id, &mutable);
+        store::adjust_provisions_total(e, old_provision, mutable.provision);
+        store::decrease_outstanding_total(e, amount);
+
+        let (burned, unabsorbed) = Self::absorb_loss(e, amount);
+        store::increase_unabsorbed_total(e, unabsorbed);
+
+        let outstanding = store::outstanding(e, loan_id);
+        event::LoanWrittenDown {
+            loan_id,
+            amount,
+            outstanding,
+            burned,
+            unabsorbed,
+        }
+        .publish(e);
+    }
+
+    /// Adds a signed adjustment (a waiver is negative) to a loan's accrued
+    /// interest.
+    #[only_owner]
+    #[when_not_paused]
+    pub fn adjust_interest(e: &Env, loan_id: u32, delta: i128, reason_hash: BytesN<32>) {
+        extend_instance(e);
+        store::ensure_loan_exists(e, loan_id);
+
+        let mut mutable = store::get_mutable(e, loan_id);
+        Self::require_status_range(
+            e,
+            &mutable.status,
+            &LoanStatus::Performing,
+            &LoanStatus::Default,
+        );
+
+        mutable.interest_adjustment += delta;
+        store::set_mutable(e, loan_id, &mutable);
+
+        event::InterestAdjusted {
+            loan_id,
+            delta,
+            reason_hash,
+        }
+        .publish(e);
+    }
+
+    /// Cures a defaulted loan back to `WatchList`. Requires a zero
+    /// provision.
+    #[only_owner]
+    #[when_not_paused]
+    pub fn cure(e: &Env, loan_id: u32) {
+        extend_instance(e);
+        store::ensure_loan_exists(e, loan_id);
+
+        let mut mutable = store::get_mutable(e, loan_id);
+        if mutable.status != LoanStatus::Default {
+            panic_with_error!(e, LoanRegistryError::WrongCurrentStatus);
+        }
+        if mutable.provision != 0 {
+            panic_with_error!(e, LoanRegistryError::ProvisionNotZero);
+        }
+
+        mutable.status = LoanStatus::WatchList;
+        store::set_mutable(e, loan_id, &mutable);
+
+        event::StatusUpdated {
+            loan_id,
+            new_status: LoanStatus::WatchList,
+        }
+        .publish(e);
+    }
+
+    /// Closes a performing (or never-disbursed) loan. `Cancelled` requires
+    /// net disbursed to be zero; `ScheduledMaturity`/`EarlyRepayment` require
+    /// outstanding to be zero. Any residual accrued interest up to
+    /// `max_residual` is waived.
     #[only_owner]
     #[when_not_paused]
     pub fn close_loan(e: &Env, loan_id: u32, reason: ClosureReason) {
@@ -295,55 +569,148 @@ impl LoanRegistry {
         store::ensure_loan_exists(e, loan_id);
 
         let mut mutable = store::get_mutable(e, loan_id);
-        if mutable.status == LoanStatus::Closed {
-            panic_with_error!(e, LoanRegistryError::AlreadyClosed);
+        Self::require_status_range(
+            e,
+            &mutable.status,
+            &LoanStatus::Approved,
+            &LoanStatus::WatchList,
+        );
+
+        match reason {
+            ClosureReason::Cancelled => {
+                if mutable.disbursed != 0 {
+                    panic_with_error!(e, LoanRegistryError::OutstandingNotZero);
+                }
+            }
+            ClosureReason::ScheduledMaturity | ClosureReason::EarlyRepayment => {
+                if store::outstanding(e, loan_id) != 0 {
+                    panic_with_error!(e, LoanRegistryError::OutstandingNotZero);
+                }
+            }
+            ClosureReason::None | ClosureReason::Default | ClosureReason::OtherWriteDown => {
+                panic_with_error!(e, LoanRegistryError::InvalidClosureReason);
+            }
         }
-        if mutable.status == LoanStatus::Default && reason != ClosureReason::Default {
-            panic_with_error!(e, LoanRegistryError::WrongCurrentStatus);
+
+        let waived = store::accrued_interest(e, loan_id);
+        if waived > store::max_residual(e) {
+            panic_with_error!(e, LoanRegistryError::ResidualExceedsMax);
         }
+        let paid = store::get_cumulative_repayment(e, loan_id).senior_interest;
 
         mutable.status = LoanStatus::Closed;
         mutable.closure_reason = reason.clone();
         store::set_mutable(e, loan_id, &mutable);
 
+        event::StatusUpdated {
+            loan_id,
+            new_status: LoanStatus::Closed,
+        }
+        .publish(e);
+        event::InterestSettled {
+            loan_id,
+            accrued: paid + waived,
+            paid,
+            waived,
+        }
+        .publish(e);
         event::LoanClosed { loan_id, reason }.publish(e);
     }
 
-    /// Sets the address allowed to call [`consume_yield`]. Restricted to the
-    /// owner (the access-manager); configured once the yield minter is deployed.
+    /// Closes a defaulted loan once its outstanding balance and provision
+    /// have both been brought to zero, waiving any residual interest.
     #[only_owner]
-    pub fn set_yield_minter(e: &Env, new_yield_minter: Address) {
+    #[when_not_paused]
+    pub fn close_defaulted(e: &Env, loan_id: u32, reason: ClosureReason) {
         extend_instance(e);
-        store::set_yield_minter(e, &new_yield_minter);
-        event::YieldMinterSet {
-            yield_minter: new_yield_minter,
+        store::ensure_loan_exists(e, loan_id);
+
+        let mut mutable = store::get_mutable(e, loan_id);
+        if mutable.status != LoanStatus::Default {
+            panic_with_error!(e, LoanRegistryError::WrongCurrentStatus);
+        }
+        if !matches!(
+            reason,
+            ClosureReason::Default | ClosureReason::OtherWriteDown
+        ) {
+            panic_with_error!(e, LoanRegistryError::InvalidClosureReason);
+        }
+        if store::outstanding(e, loan_id) != 0 {
+            panic_with_error!(e, LoanRegistryError::OutstandingNotZero);
+        }
+        if mutable.provision != 0 {
+            panic_with_error!(e, LoanRegistryError::ProvisionNotZero);
+        }
+
+        let waived = store::accrued_interest(e, loan_id);
+        let paid = store::get_cumulative_repayment(e, loan_id).senior_interest;
+
+        mutable.status = LoanStatus::Closed;
+        mutable.closure_reason = reason.clone();
+        store::set_mutable(e, loan_id, &mutable);
+
+        event::StatusUpdated {
+            loan_id,
+            new_status: LoanStatus::Closed,
+        }
+        .publish(e);
+        event::InterestSettled {
+            loan_id,
+            accrued: paid + waived,
+            paid,
+            waived,
+        }
+        .publish(e);
+        event::LoanClosed { loan_id, reason }.publish(e);
+    }
+
+    // ################## ADMIN CONFIG ##################
+
+    #[only_owner]
+    pub fn set_minter(e: &Env, new_minter: Address) {
+        extend_instance(e);
+        store::set_minter(e, &new_minter);
+        event::MinterSet { minter: new_minter }.publish(e);
+    }
+
+    #[only_owner]
+    pub fn set_capital_wallet(e: &Env, new_capital_wallet: Address) {
+        extend_instance(e);
+        store::set_capital_wallet(e, &new_capital_wallet);
+        event::CapitalWalletSet {
+            capital_wallet: new_capital_wallet,
         }
         .publish(e);
     }
 
-    /// Atomically claims a repayment's yield exactly once: marks it minted and
-    /// returns its [`RepaymentData`]. Reverts if the repayment was already
-    /// consumed, guarding against double-minting.
-    ///
-    /// Restricted to the configured yield minter (see [`set_yield_minter`]);
-    /// it calls this directly, so no access-manager relay is involved.
-    #[when_not_paused]
-    pub fn consume_yield(e: &Env, loan_id: u32, repayment_id: u32) -> RepaymentData {
-        let yield_minter = store::yield_minter(e)
-            .unwrap_or_else(|| panic_with_error!(e, LoanRegistryError::YieldMinterNotConfigured));
-        yield_minter.require_auth();
+    #[only_owner]
+    pub fn set_staked_plusd(e: &Env, new_staked_plusd: Address) {
         extend_instance(e);
-
-        store::ensure_loan_exists(e, loan_id);
-        if repayment_id >= store::get_mutable(e, loan_id).next_repayment_id {
-            panic_with_error!(e, LoanRegistryError::NonExistentRepayment);
+        store::set_staked_plusd(e, &new_staked_plusd);
+        event::StakedPlusdSet {
+            staked_plusd: new_staked_plusd,
         }
-        if store::is_minted(e, loan_id, repayment_id) {
-            panic_with_error!(e, LoanRegistryError::AlreadyMinted);
-        }
+        .publish(e);
+    }
 
-        store::set_minted(e, loan_id, repayment_id);
-        store::get_repayment(e, loan_id, repayment_id)
+    #[only_owner]
+    pub fn set_max_fee_bps(e: &Env, new_max_fee_bps: u32) {
+        extend_instance(e);
+        store::set_max_fee_bps(e, new_max_fee_bps);
+        event::MaxFeeBpsSet {
+            max_fee_bps: new_max_fee_bps,
+        }
+        .publish(e);
+    }
+
+    #[only_owner]
+    pub fn set_max_residual(e: &Env, new_max_residual: u128) {
+        extend_instance(e);
+        store::set_max_residual(e, new_max_residual);
+        event::MaxResidualSet {
+            max_residual: new_max_residual,
+        }
+        .publish(e);
     }
 
     // ################## VIEWS ##################
@@ -368,40 +735,104 @@ impl LoanRegistry {
         store::get_repayment(e, loan_id, repayment_id)
     }
 
+    pub fn is_repayment_reversed(e: &Env, loan_id: u32, repayment_id: u32) -> bool {
+        store::is_reversed(e, loan_id, repayment_id)
+    }
+
+    pub fn disbursements(e: &Env, loan_id: u32) -> soroban_sdk::Vec<Disbursement> {
+        store::get_disbursements(e, loan_id)
+    }
+
     pub fn economics_epoch(e: &Env, loan_id: u32, epoch_id: u32) -> EconomicsEpoch {
         store::get_epoch(e, loan_id, epoch_id)
     }
 
-    pub fn max_interest(e: &Env, loan_id: u32) -> u128 {
+    pub fn outstanding(e: &Env, loan_id: u32) -> u128 {
         store::ensure_loan_exists(e, loan_id);
-        store::calculate_max_interest(e, loan_id)
+        store::outstanding(e, loan_id)
     }
 
-    pub fn yield_minter(e: &Env) -> Option<Address> {
-        store::yield_minter(e)
+    /// Total senior interest currently owed on the loan. Zero on `Approved`
+    /// and `Closed`.
+    pub fn accrued_interest(e: &Env, loan_id: u32) -> u128 {
+        store::ensure_loan_exists(e, loan_id);
+        store::accrued_interest(e, loan_id)
     }
 
-    /// Whether the yield for `(loan_id, repayment_id)` exists and has not yet
-    /// been consumed — i.e. whether a [`consume_yield`] call would currently
-    /// succeed. Read-only convenience for off-chain callers; never panics.
-    pub fn can_yield_be_minted(e: &Env, loan_id: u32, repayment_id: u32) -> bool {
-        if loan_id >= store::next_loan_id(e) {
-            return false;
+    pub fn loan_money(e: &Env, loan_id: u32) -> LoanMoney {
+        store::ensure_loan_exists(e, loan_id);
+        let mutable = store::get_mutable(e, loan_id);
+        LoanMoney {
+            disbursed: mutable.disbursed,
+            repaid: mutable.repaid,
+            written_down: mutable.written_down,
+            outstanding: store::outstanding(e, loan_id),
+            provision: mutable.provision,
+            accrued_interest: store::accrued_interest(e, loan_id),
         }
-        if repayment_id >= store::get_mutable(e, loan_id).next_repayment_id {
-            return false;
-        }
-        !store::is_minted(e, loan_id, repayment_id)
+    }
+
+    pub fn outstanding_total(e: &Env) -> u128 {
+        store::outstanding_total(e)
+    }
+
+    pub fn provisions_total(e: &Env) -> u128 {
+        store::provisions_total(e)
+    }
+
+    pub fn unabsorbed_total(e: &Env) -> u128 {
+        store::unabsorbed_total(e)
+    }
+
+    pub fn minter(e: &Env) -> Address {
+        store::minter(e)
+    }
+
+    pub fn capital_wallet(e: &Env) -> Address {
+        store::capital_wallet(e)
+    }
+
+    pub fn staked_plusd(e: &Env) -> Address {
+        store::staked_plusd(e)
+    }
+
+    pub fn max_fee_bps(e: &Env) -> u32 {
+        store::max_fee_bps(e)
+    }
+
+    pub fn max_residual(e: &Env) -> u128 {
+        store::max_residual(e)
     }
 
     // ################## INTERNAL ##################
 
-    /// Allocations must sum to exactly the off-taker amount,
-    /// the loan must be active, senior interest must stay
-    /// within the accrued maximum, cumulative principal must stay within the
-    /// senior tranche, and cumulative off-taker receipts must stay within the
-    /// original off-taker price.
-    fn validate_repayment(e: &Env, loan_id: u32, r: &RepaymentData) {
+    // Cross-contract calls live in their own methods so they are easy to stub
+    // or rewire when the counterpart contract changes.
+
+    /// Asks sPLUSD to absorb `amount` of loss; returns `(burned, unabsorbed)`.
+    /// `sPLUSD.absorb` is not implemented in `staked-pipeline-usd` yet.
+    fn absorb_loss(e: &Env, amount: u128) -> (u128, u128) {
+        e.invoke_contract(
+            &store::staked_plusd(e),
+            &Symbol::new(e, "absorb"),
+            vec![e, amount.into_val(e)],
+        )
+    }
+
+    fn require_status_range(e: &Env, status: &LoanStatus, min: &LoanStatus, max: &LoanStatus) {
+        if status.rank() < min.rank() || status.rank() > max.rank() {
+            panic_with_error!(e, LoanRegistryError::WrongCurrentStatus);
+        }
+    }
+
+    /// Allocations must sum to exactly the off-taker amount; on `Default`,
+    /// fees and equity distribution must be zero (recoveries only); senior
+    /// interest must stay within the accrued maximum; fees must stay within
+    /// `max_fee_bps` of this repayment's interest + fees; cumulative
+    /// repaid + written-down must stay within cumulative disbursed; and
+    /// cumulative off-taker receipts must stay within the original off-taker
+    /// price.
+    fn validate_repayment(e: &Env, loan_id: u32, mutable: &MutableLoanData, r: &RepaymentData) {
         let repayment_sum = r
             .senior_principal_repaid
             .saturating_add(r.senior_interest)
@@ -413,26 +844,29 @@ impl LoanRegistry {
             panic_with_error!(e, LoanRegistryError::WrongRepaymentData);
         }
 
-        store::ensure_loan_exists(e, loan_id);
-
-        let mutable = store::get_mutable(e, loan_id);
-        if mutable.status.rank() >= LoanStatus::Default.rank() {
-            panic_with_error!(e, LoanRegistryError::WrongCurrentStatus);
+        if mutable.status == LoanStatus::Default
+            && (r.mgmt_fee != 0 || r.perf_fee != 0 || r.oet_alloc != 0 || r.equity_distributed != 0)
+        {
+            panic_with_error!(e, LoanRegistryError::NonZeroOnDefault);
         }
 
-        let max_senior_interest = store::calculate_max_interest(e, loan_id);
+        let max_senior_interest = store::accrued_interest(e, loan_id);
         if r.senior_interest > max_senior_interest {
             panic_with_error!(e, LoanRegistryError::InterestExceedsMax);
         }
 
-        let cumulative = store::get_cumulative_repayment(e, loan_id);
-        let cumulative_principal = cumulative
-            .senior_principal_repaid
-            .saturating_add(r.senior_principal_repaid);
-        if cumulative_principal > store::get_immutable(e, loan_id).original_senior_tranche {
-            panic_with_error!(e, LoanRegistryError::PrincipalExceedsTranche);
+        let fee_cap = (r.senior_interest + r.mgmt_fee + r.perf_fee)
+            * u128::from(store::max_fee_bps(e))
+            / 10_000;
+        if r.mgmt_fee + r.perf_fee + r.oet_alloc > fee_cap {
+            panic_with_error!(e, LoanRegistryError::FeesExceedCap);
         }
 
+        if mutable.repaid + r.senior_principal_repaid + mutable.written_down > mutable.disbursed {
+            panic_with_error!(e, LoanRegistryError::RepaidExceedsDisbursed);
+        }
+
+        let cumulative = store::get_cumulative_repayment(e, loan_id);
         let cumulative_offtaker = cumulative
             .offtaker_received
             .saturating_add(r.offtaker_received);

@@ -1,10 +1,11 @@
-use soroban_sdk::{contracttype, String};
+use soroban_sdk::{contracttype, BytesN, String};
 
 /// Lifecycle state of a loan. The discriminant order is significant: several
 /// transitions are gated on the relative ordering (see [`LoanStatus::rank`]).
 #[contracttype]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoanStatus {
+    Approved,
     Performing,
     WatchList,
     Default,
@@ -14,10 +15,11 @@ pub enum LoanStatus {
 impl LoanStatus {
     pub fn rank(&self) -> u32 {
         match self {
-            LoanStatus::Performing => 0,
-            LoanStatus::WatchList => 1,
-            LoanStatus::Default => 2,
-            LoanStatus::Closed => 3,
+            LoanStatus::Approved => 0,
+            LoanStatus::Performing => 1,
+            LoanStatus::WatchList => 2,
+            LoanStatus::Default => 3,
+            LoanStatus::Closed => 4,
         }
     }
 }
@@ -29,34 +31,17 @@ pub enum ClosureReason {
     None,
     ScheduledMaturity,
     EarlyRepayment,
+    Cancelled,
     Default,
     OtherWriteDown,
-}
-
-/// Physical custody type backing a loan.
-#[contracttype]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LocationType {
-    Vessel,
-    Warehouse,
-    TankFarm,
-    Other,
-}
-
-/// A point-in-time report of where the financed collateral sits.
-#[contracttype]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LocationUpdate {
-    pub location_type: LocationType,
-    pub location_identifier: String,
-    pub tracking_url: String,
-    pub updated_at: u64,
 }
 
 /// Loan economics fixed at origination.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImmutableLoanData {
+    /// sha256 of the borrower's data-room id.
+    pub borrower_ref: BytesN<32>,
     pub original_facility_size: u128,
     pub original_senior_tranche: u128,
     pub original_equity_tranche: u128,
@@ -66,9 +51,10 @@ pub struct ImmutableLoanData {
     pub original_maturity_date: u64,
 }
 
-/// A segment of constant interest terms. A new epoch is appended whenever the
-/// rate or maturity changes (rollover / amendment) or a payment is recorded,
-/// capturing the interest accrued under the previous terms.
+/// A segment of constant interest terms. A new epoch is appended whenever
+/// `outstanding` changes (disburse / undisburse / record_payment /
+/// unrecord_payment / write_down) or the rate/maturity changes (rollover /
+/// amendment), capturing the interest accrued under the previous terms.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EconomicsEpoch {
@@ -85,12 +71,23 @@ pub struct MutableLoanData {
     pub next_economics_epochs_id: u32,
     pub next_repayment_id: u32,
     pub status: LoanStatus,
-    pub ccr: u32,
-    pub last_reported_ccr_timestamp: u64,
     pub current_maturity_timestamp: u64,
+    /// The rate in effect now. Mirrors the latest epoch's rate once one is
+    /// open; while `Approved` (no epoch yet) it holds the rate epoch 0 will
+    /// open with, kept current by `amend_economics`.
+    pub current_rate: u32,
     pub closure_reason: ClosureReason,
-    pub current_location: LocationUpdate,
     pub metadata_uri: String,
+    /// Cumulative amount disbursed, net of `undisburse`.
+    pub disbursed: u128,
+    /// Cumulative principal repaid via `record_payment`, net of
+    /// `unrecord_payment`.
+    pub repaid: u128,
+    pub written_down: u128,
+    pub provision: u128,
+    /// Risk-council adjustment (waivers are negative) layered onto the
+    /// epoch-derived accrued interest; see [`crate::LoanRegistry::adjust_interest`].
+    pub interest_adjustment: i128,
 }
 
 /// A repayment waterfall allocation. `record_payment` stores each one and
@@ -105,4 +102,26 @@ pub struct RepaymentData {
     pub mgmt_fee: u128,
     pub perf_fee: u128,
     pub oet_alloc: u128,
+}
+
+/// One draw against the senior tranche. `remaining` tracks how much of
+/// `amount` has not yet been reversed via `undisburse`.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Disbursement {
+    pub amount: u128,
+    pub remaining: u128,
+}
+
+/// Snapshot of a loan's money state, combining stored balances with the
+/// derived `outstanding` and `accrued_interest`.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoanMoney {
+    pub disbursed: u128,
+    pub repaid: u128,
+    pub written_down: u128,
+    pub outstanding: u128,
+    pub provision: u128,
+    pub accrued_interest: u128,
 }

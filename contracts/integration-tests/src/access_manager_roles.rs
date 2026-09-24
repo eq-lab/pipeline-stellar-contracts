@@ -228,12 +228,20 @@ fn setup<'a>() -> Setup<'a> {
             &env,
             into_symbol(&env, "draw_loan"),
             into_symbol(&env, "update_mutable"),
-            into_symbol(&env, "record_payment"),
             into_symbol(&env, "rollover"),
             into_symbol(&env, "amend_economics"),
             into_symbol(&env, "set_default"),
             into_symbol(&env, "close_loan"),
-            into_symbol(&env, "set_yield_minter"),
+            into_symbol(&env, "set_minter"),
+            into_symbol(&env, "set_capital_wallet"),
+            into_symbol(&env, "set_staked_plusd"),
+            into_symbol(&env, "set_max_fee_bps"),
+            into_symbol(&env, "set_max_residual"),
+            into_symbol(&env, "provision"),
+            into_symbol(&env, "write_down"),
+            into_symbol(&env, "adjust_interest"),
+            into_symbol(&env, "cure"),
+            into_symbol(&env, "close_defaulted"),
             into_symbol(&env, "pause"),
             into_symbol(&env, "unpause"),
             into_symbol(&env, "upgrade"),
@@ -381,29 +389,33 @@ fn deposit_manager_role_governs_execution() {
 #[test]
 fn withdrawal_queue_role_governs_execution() {
     let s = setup();
-    let function = into_symbol(&s.env, "set_rate");
 
+    // `set_rate` shuts the queue down permanently once called, so the immediate
+    // and delayed paths are each exercised through a distinct governed call.
+    let set_rate = into_symbol(&s.env, "set_rate");
     s.access_manager.execute(
         &s.withdrawal_queue_role_setup.target,
-        &function,
+        &set_rate,
         &into_args(&s.env, &[100i128]),
         &s.withdrawal_queue_role_setup.immediate,
     );
     assert_eq!(s.withdrawal_queue.rate(), 100);
 
+    let set_custodian = into_symbol(&s.env, "set_custodian");
+    let new_custodian = Address::generate(&s.env);
     schedule_and_execute(
         &s,
         &s.withdrawal_queue_role_setup,
-        &function,
-        &into_args(&s.env, &[200i128]),
+        &set_custodian,
+        &into_args(&s.env, &[new_custodian.clone()]),
     );
-    assert_eq!(s.withdrawal_queue.rate(), 200);
+    assert_eq!(s.withdrawal_queue.custodian(), new_custodian);
 }
 
 #[test]
 fn loan_registry_role_governs_execution() {
     let s = setup();
-    let function = into_symbol(&s.env, "set_yield_minter");
+    let function = into_symbol(&s.env, "set_minter");
     let first = Address::generate(&s.env);
     let second = Address::generate(&s.env);
 
@@ -413,7 +425,7 @@ fn loan_registry_role_governs_execution() {
         &into_args(&s.env, core::slice::from_ref(&first)),
         &s.loan_registry_role_setup.immediate,
     );
-    assert_eq!(s.loan_registry.yield_minter(), Some(first));
+    assert_eq!(s.loan_registry.minter(), first);
 
     schedule_and_execute(
         &s,
@@ -421,7 +433,7 @@ fn loan_registry_role_governs_execution() {
         &function,
         &into_args(&s.env, core::slice::from_ref(&second)),
     );
-    assert_eq!(s.loan_registry.yield_minter(), Some(second));
+    assert_eq!(s.loan_registry.minter(), second);
 }
 
 #[test]

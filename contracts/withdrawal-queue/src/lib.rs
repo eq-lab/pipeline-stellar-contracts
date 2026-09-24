@@ -185,6 +185,9 @@ impl WithdrawalQueue {
         if new_rate <= 0 || new_rate >= RATE_ONE {
             panic_with_error!(e, WithdrawalQueueError::InvalidRate);
         }
+        if rate(e) != RATE_ONE {
+            panic_with_error!(e, WithdrawalQueueError::AlreadyInShutdown);
+        }
 
         set_rate(e, &new_rate);
 
