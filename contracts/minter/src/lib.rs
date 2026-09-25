@@ -1,0 +1,1003 @@
+#![no_std]
+// The spec's method signatures (caller first, several refs) are wide.
+#![allow(clippy::too_many_arguments)]
+use soroban_sdk::{contract, contractimpl, panic_with_error, Address, BytesN, Env, Vec};
+use stellar_access::ownable::{self, Ownable};
+use stellar_contract_utils::{
+    pausable::{self, Pausable},
+    upgradeable::{self, Upgradeable},
+};
+use stellar_macros::{only_owner, when_not_paused};
+use ttl::extend_instance;
+
+mod error;
+mod event;
+mod external;
+mod interface;
+mod storage;
+mod types;
+
+pub use error::MinterError;
+pub use interface::RepaymentData;
+pub use types::{
+    CashEntry, CashReason, PoolState, Ramp, RampDirection, RateLimitConfig, Repayment, WireIn,
+    WireInStatus, WireOut, WireOutStatus,
+};
+
+use external as ext;
+use storage as store;
+
+#[cfg(test)]
+mod test;
+
+fn to_i128(e: &Env, amount: u128) -> i128 {
+    i128::try_from(amount).unwrap_or_else(|_| panic_with_error!(e, MinterError::AmountOverflow))
+}
+
+fn to_u128(e: &Env, amount: i128) -> u128 {
+    u128::try_from(amount).unwrap_or_else(|_| panic_with_error!(e, MinterError::InvalidAmount))
+}
+
+fn require_positive(e: &Env, amount: i128) {
+    if amount <= 0 {
+        panic_with_error!(e, MinterError::InvalidAmount);
+    }
+}
+
+fn zero_hash(e: &Env) -> BytesN<32> {
+    BytesN::from_array(e, &[0u8; 32])
+}
+
+#[contract]
+pub struct Minter;
+
+#[contractimpl]
+impl Minter {
+    /// # Arguments
+    ///
+    /// * `access_manager` - Owner of this contract, and of PLUSD, the vault
+    ///   and the loan registry.
+    /// * `staked_plusd` - The sPLUSD vault; its underlying asset is taken as PLUSD.
+    /// * `loan_registry` - The loan registry this contract is the `minter` of.
+    /// * `treasury` - Receives the fee shares.
+    /// * `factory` - The deal-token factory whose `sync_debt` is called.
+    /// * `pocket` - The Pocket for carved-out loans.
+    /// * `usdc` - The USDC token the custodians hold.
+    /// * `rate_limit_config` - The mint budget.
+    pub fn __constructor(
+        e: &Env,
+        access_manager: Address,
+        staked_plusd: Address,
+        loan_registry: Address,
+        treasury: Address,
+        factory: Address,
+        pocket: Address,
+        usdc: Address,
+        rate_limit_config: RateLimitConfig,
+    ) {
+        extend_instance(e);
+        rate_limit_config.require_valid(e);
+        ownable::set_owner(e, &access_manager);
+
+        store::set_plusd(e, &ext::vault_asset(e, &staked_plusd));
+        store::set_staked_plusd(e, &staked_plusd);
+        store::set_loan_registry(e, &loan_registry);
+        store::set_treasury(e, &treasury);
+        store::set_factory(e, &factory);
+        store::set_pocket(e, &pocket);
+        store::set_usdc(e, &usdc);
+
+        store::set_tx_limit(e, rate_limit_config.tx_limit);
+        store::set_window_limit(e, rate_limit_config.window_limit);
+        store::set_window(e, rate_limit_config.window);
+        store::set_shift(e, rate_limit_config.shift);
+    }
+
+    // ################## WIRES IN ##################
+
+    /// Records a bank wire received for `receiver`: books the cash and mints
+    /// PLUSD. An LP `receiver` is staked straight into the vault (shares to
+    /// `receiver`); the minter itself as `receiver` holds the PLUSD in escrow
+    /// until `assign_wire_in` / `return_wire_in`. Returns the wire id.
+    #[when_not_paused]
+    pub fn record_wire_in(
+        e: &Env,
+        caller: Address,
+        receiver: Address,
+        amount: i128,
+        value_date: u64,
+        ref_hash: BytesN<32>,
+        lp_ref: BytesN<32>,
+    ) -> u32 {
+        Self::ensure_can_call(e, &caller, "record_wire_in");
+        extend_instance(e);
+        require_positive(e, amount);
+        Self::consume_ref(e, &ref_hash);
+        Self::apply_budget(e, amount);
+        Self::add_bank_cash(e, amount);
+
+        let this = e.current_contract_address();
+        ext::plusd_mint(e, &this, amount);
+        let status = if receiver == this {
+            WireInStatus::Escrowed
+        } else {
+            Self::stake_for(e, &receiver, amount);
+            WireInStatus::Direct
+        };
+
+        let id = store::new_wire_in(
+            e,
+            &WireIn {
+                receiver: receiver.clone(),
+                amount,
+                value_date,
+                ref_hash: ref_hash.clone(),
+                lp_ref: lp_ref.clone(),
+                status,
+                return_ref: zero_hash(e),
+            },
+        );
+        event::WireIn {
+            id,
+            receiver,
+            amount,
+            value_date,
+            ref_hash,
+            lp_ref,
+        }
+        .publish(e);
+        id
+    }
+
+    /// Stakes an escrowed wire's PLUSD into the vault for `receiver`.
+    #[only_owner]
+    #[when_not_paused]
+    pub fn assign_wire_in(e: &Env, id: u32, receiver: Address, lp_ref: BytesN<32>) {
+        extend_instance(e);
+        let mut wire = store::wire_in(e, id);
+        if wire.status != WireInStatus::Escrowed {
+            panic_with_error!(e, MinterError::WrongWireStatus);
+        }
+        Self::stake_for(e, &receiver, wire.amount);
+
+        wire.status = WireInStatus::Assigned;
+        wire.receiver = receiver.clone();
+        wire.lp_ref = lp_ref.clone();
+        store::set_wire_in(e, id, &wire);
+        event::WireInAssigned {
+            id,
+            receiver,
+            lp_ref,
+        }
+        .publish(e);
+    }
+
+    /// Returns an escrowed wire: burns its PLUSD and takes the cash back out.
+    #[only_owner]
+    pub fn return_wire_in(e: &Env, id: u32, ref_hash: BytesN<32>) {
+        extend_instance(e);
+        let mut wire = store::wire_in(e, id);
+        if wire.status != WireInStatus::Escrowed {
+            panic_with_error!(e, MinterError::WrongWireStatus);
+        }
+        Self::consume_ref(e, &ref_hash);
+        ext::plusd_burn(e, wire.amount);
+        Self::sub_bank_cash(e, wire.amount);
+
+        wire.status = WireInStatus::Returned;
+        wire.return_ref = ref_hash.clone();
+        store::set_wire_in(e, id, &wire);
+        event::WireInReturned {
+            id,
+            amount: wire.amount,
+            ref_hash,
+        }
+        .publish(e);
+    }
+
+    // ################## LOANS ##################
+
+    /// Wires `amount` out to a borrower: takes it from `bank_cash` and records
+    /// the disbursement on the loan registry. Returns the cash entry id.
+    #[only_owner]
+    #[when_not_paused]
+    pub fn disburse(
+        e: &Env,
+        loan_id: u32,
+        amount: i128,
+        value_date: u64,
+        ref_hash: BytesN<32>,
+    ) -> u32 {
+        extend_instance(e);
+        require_positive(e, amount);
+        Self::consume_ref(e, &ref_hash);
+        Self::sub_bank_cash(e, amount);
+        ext::registry_disburse(e, loan_id, to_u128(e, amount));
+        Self::sync_debt(e, loan_id);
+
+        let entry_id = store::new_cash_entry(
+            e,
+            &CashEntry {
+                delta: -amount,
+                reason: CashReason::Disbursed,
+                value_date,
+                ref_hash: ref_hash.clone(),
+                loan_id: Some(loan_id),
+                original: None,
+                reversed: false,
+            },
+        );
+        event::CashDisbursed {
+            loan_id,
+            entry_id,
+            amount,
+            value_date,
+            ref_hash,
+        }
+        .publish(e);
+        entry_id
+    }
+
+    /// Reverses the whole of disbursement entry `original_id` (`amount` must
+    /// match it).
+    #[only_owner]
+    pub fn reverse_disburse(
+        e: &Env,
+        loan_id: u32,
+        amount: i128,
+        ref_hash: BytesN<32>,
+        original_id: u32,
+    ) {
+        extend_instance(e);
+        let mut original = store::cash_entry(e, original_id);
+        if original.reason != CashReason::Disbursed
+            || original.loan_id != Some(loan_id)
+            || original.delta != -amount
+        {
+            panic_with_error!(e, MinterError::WrongEntry);
+        }
+        if original.reversed {
+            panic_with_error!(e, MinterError::AlreadyReversed);
+        }
+        Self::consume_ref(e, &ref_hash);
+        Self::add_bank_cash(e, amount);
+        ext::registry_undisburse(e, loan_id, to_u128(e, amount));
+        Self::sync_debt(e, loan_id);
+
+        original.reversed = true;
+        store::set_cash_entry(e, original_id, &original);
+        let entry_id = store::new_cash_entry(
+            e,
+            &CashEntry {
+                delta: amount,
+                reason: CashReason::DisbursementReversed,
+                value_date: e.ledger().timestamp(),
+                ref_hash: ref_hash.clone(),
+                loan_id: Some(loan_id),
+                original: Some(original_id),
+                reversed: false,
+            },
+        );
+        event::CashDisbursementReversed {
+            loan_id,
+            entry_id,
+            original_id,
+            amount,
+            ref_hash,
+        }
+        .publish(e);
+    }
+
+    /// Books a loan repayment: the cash, the registry record, and the PLUSD
+    /// for the interest (to the vault, or to the Pocket for a carved-out loan)
+    /// and for the fees (staked into the vault for the treasury). Returns the
+    /// registry's repayment id.
+    #[when_not_paused]
+    pub fn repay(
+        e: &Env,
+        caller: Address,
+        loan_id: u32,
+        repayment: RepaymentData,
+        value_date: u64,
+        ref_hash: BytesN<32>,
+        sale_id: u32,
+    ) -> u32 {
+        Self::ensure_can_call(e, &caller, "repay");
+        extend_instance(e);
+
+        let cash =
+            to_i128(e, repayment.offtaker_received) - to_i128(e, repayment.equity_distributed);
+        if cash < 0 {
+            panic_with_error!(e, MinterError::InvalidAmount);
+        }
+        let principal = to_i128(e, repayment.senior_principal_repaid);
+        let interest = to_i128(e, repayment.senior_interest);
+        let fees = to_i128(e, repayment.mgmt_fee)
+            + to_i128(e, repayment.perf_fee)
+            + to_i128(e, repayment.oet_alloc);
+
+        Self::consume_ref(e, &ref_hash);
+        if interest + fees > 0 {
+            Self::apply_budget(e, interest + fees);
+        }
+        Self::add_bank_cash(e, cash);
+        let repayment_id = ext::registry_record_payment(e, loan_id, &repayment);
+
+        let carved_out = ext::pocket_is_carved_out(e, loan_id);
+        if carved_out {
+            if interest > 0 {
+                ext::plusd_mint(e, &store::pocket(e), interest);
+            }
+            ext::pocket_release(e, loan_id, principal, interest);
+        } else if interest > 0 {
+            ext::plusd_mint(e, &store::staked_plusd(e), interest);
+        }
+
+        let fee_shares = if fees > 0 {
+            ext::plusd_mint(e, &e.current_contract_address(), fees);
+            Self::stake_for(e, &store::treasury(e), fees)
+        } else {
+            0
+        };
+        Self::sync_debt(e, loan_id);
+
+        store::set_repayment(
+            e,
+            loan_id,
+            repayment_id,
+            &Repayment {
+                cash,
+                principal,
+                interest_minted: interest,
+                fee_shares,
+                carved_out,
+                sale_id,
+                reversed: false,
+            },
+        );
+        event::CashRepaid {
+            loan_id,
+            repayment_id,
+            sale_id,
+            cash,
+            interest_minted: interest,
+            fee_shares,
+            value_date,
+            ref_hash,
+        }
+        .publish(e);
+        repayment_id
+    }
+
+    /// Undoes a `repay`: the cash, the registry record, the treasury's fee
+    /// shares, and the interest PLUSD.
+    #[only_owner]
+    pub fn reverse_repay(e: &Env, loan_id: u32, repayment_id: u32, ref_hash: BytesN<32>) {
+        extend_instance(e);
+        let mut rec = store::repayment(e, loan_id, repayment_id);
+        if rec.reversed {
+            panic_with_error!(e, MinterError::AlreadyReversed);
+        }
+        Self::consume_ref(e, &ref_hash);
+        Self::sub_bank_cash(e, rec.cash);
+        ext::registry_unrecord_payment(e, loan_id, repayment_id);
+
+        if rec.fee_shares > 0 {
+            let assets = ext::vault_burn_shares(e, &store::treasury(e), rec.fee_shares);
+            if assets > 0 {
+                ext::plusd_burn(e, assets);
+            }
+        }
+        if rec.carved_out {
+            ext::pocket_unrelease(e, loan_id, rec.principal, rec.interest_minted);
+        } else {
+            Self::absorb(e, rec.interest_minted);
+        }
+        Self::sync_debt(e, loan_id);
+
+        rec.reversed = true;
+        store::set_repayment(e, loan_id, repayment_id, &rec);
+        event::CashRepaymentReversed {
+            loan_id,
+            repayment_id,
+            cash: rec.cash,
+            ref_hash,
+        }
+        .publish(e);
+    }
+
+    // ################## WIRES OUT ##################
+
+    /// Escrows `amount` of `lp`'s PLUSD for a bank withdrawal. Returns the id.
+    #[when_not_paused]
+    pub fn request_wire_out(e: &Env, lp: Address, amount: i128) -> u32 {
+        lp.require_auth();
+        extend_instance(e);
+        require_positive(e, amount);
+        if !ext::plusd_authorized(e, &lp) {
+            panic_with_error!(e, MinterError::LpFrozen);
+        }
+        ext::plusd_transfer(e, &lp, &e.current_contract_address(), amount);
+
+        let id = store::new_wire_out(
+            e,
+            &WireOut {
+                lp: lp.clone(),
+                amount,
+                requested_at: e.ledger().timestamp(),
+                status: WireOutStatus::Pending,
+                ref_hash: zero_hash(e),
+            },
+        );
+        event::WireOutRequested { id, lp, amount }.publish(e);
+        id
+    }
+
+    /// The wire went out: burns the escrowed PLUSD and takes the cash out.
+    #[only_owner]
+    pub fn settle_wire_out(e: &Env, id: u32, amount: i128, value_date: u64, ref_hash: BytesN<32>) {
+        extend_instance(e);
+        let mut wire = store::wire_out(e, id);
+        if wire.status != WireOutStatus::Pending {
+            panic_with_error!(e, MinterError::WrongWireStatus);
+        }
+        if amount != wire.amount {
+            panic_with_error!(e, MinterError::AmountMismatch);
+        }
+        Self::consume_ref(e, &ref_hash);
+        ext::plusd_burn(e, amount);
+        Self::sub_bank_cash(e, amount);
+
+        wire.status = WireOutStatus::Settled;
+        wire.ref_hash = ref_hash.clone();
+        store::set_wire_out(e, id, &wire);
+        event::WireOutSettled {
+            id,
+            amount,
+            value_date,
+            ref_hash,
+        }
+        .publish(e);
+    }
+
+    /// Gives the escrowed PLUSD back to the LP (who must not be frozen).
+    #[only_owner]
+    pub fn cancel_wire_out(e: &Env, id: u32) {
+        extend_instance(e);
+        let mut wire = store::wire_out(e, id);
+        if wire.status != WireOutStatus::Pending {
+            panic_with_error!(e, MinterError::WrongWireStatus);
+        }
+        if !ext::plusd_authorized(e, &wire.lp) {
+            panic_with_error!(e, MinterError::LpFrozen);
+        }
+        ext::plusd_transfer(e, &e.current_contract_address(), &wire.lp, wire.amount);
+
+        wire.status = WireOutStatus::Cancelled;
+        store::set_wire_out(e, id, &wire);
+        event::WireOutCancelled { id }.publish(e);
+    }
+
+    // ################## RAMPS ##################
+
+    /// Opens a USDC <-> bank ramp. Returns the ramp id.
+    #[only_owner]
+    #[when_not_paused]
+    pub fn open_ramp(e: &Env, direction: RampDirection, amount: i128, ref_hash: BytesN<32>) -> u32 {
+        extend_instance(e);
+        require_positive(e, amount);
+        Self::consume_ref(e, &ref_hash);
+        match direction {
+            RampDirection::UsdcToBank => {
+                let (custody, _) = Self::custody(e);
+                let total: i128 = custody.iter().map(|(_, balance)| balance).sum();
+                if total < amount {
+                    panic_with_error!(e, MinterError::InsufficientCustody);
+                }
+            }
+            RampDirection::BankToUsdc => Self::sub_bank_cash(e, amount),
+        }
+        store::set_in_flight(e, store::in_flight(e) + amount);
+
+        let id = store::new_ramp(
+            e,
+            &Ramp {
+                direction: direction.clone(),
+                amount,
+                opened_at: e.ledger().timestamp(),
+                closed: false,
+                closed_at: 0,
+                received: 0,
+            },
+        );
+        event::RampOpened {
+            id,
+            direction,
+            amount,
+            ref_hash,
+        }
+        .publish(e);
+        id
+    }
+
+    /// Closes a ramp with what actually `received`; the shortfall is a loss
+    /// absorbed by the vault and booked as an `Expense` entry.
+    #[only_owner]
+    pub fn close_ramp(e: &Env, id: u32, received: i128, ref_hash: BytesN<32>) {
+        extend_instance(e);
+        let mut ramp = store::ramp(e, id);
+        if ramp.closed {
+            panic_with_error!(e, MinterError::RampClosed);
+        }
+        if received < 0 {
+            panic_with_error!(e, MinterError::InvalidAmount);
+        }
+        if received > ramp.amount {
+            panic_with_error!(e, MinterError::ReceivedExceedsAmount);
+        }
+        Self::consume_ref(e, &ref_hash);
+
+        store::set_in_flight(e, store::in_flight(e) - ramp.amount);
+        if ramp.direction == RampDirection::UsdcToBank {
+            Self::add_bank_cash(e, received);
+        }
+        let loss = ramp.amount - received;
+        if loss > 0 {
+            Self::absorb(e, loss);
+            store::new_cash_entry(
+                e,
+                &CashEntry {
+                    delta: -loss,
+                    reason: CashReason::Expense,
+                    value_date: e.ledger().timestamp(),
+                    ref_hash: ref_hash.clone(),
+                    loan_id: None,
+                    original: None,
+                    reversed: false,
+                },
+            );
+        }
+
+        ramp.closed = true;
+        ramp.closed_at = e.ledger().timestamp();
+        ramp.received = received;
+        store::set_ramp(e, id, &ramp);
+        event::RampClosed {
+            id,
+            received,
+            loss,
+            ref_hash,
+        }
+        .publish(e);
+    }
+
+    // ################## CASH ##################
+
+    /// Bank interest: books `delta` and mints it into the vault.
+    #[when_not_paused]
+    pub fn record_income(
+        e: &Env,
+        caller: Address,
+        delta: i128,
+        value_date: u64,
+        ref_hash: BytesN<32>,
+    ) {
+        Self::ensure_can_call(e, &caller, "record_income");
+        extend_instance(e);
+        require_positive(e, delta);
+        Self::consume_ref(e, &ref_hash);
+        Self::apply_budget(e, delta);
+        Self::add_bank_cash(e, delta);
+        ext::plusd_mint(e, &store::staked_plusd(e), delta);
+        Self::record_cash(e, CashReason::Income, delta, value_date, ref_hash);
+    }
+
+    /// Bank charges: takes `delta` out of `bank_cash` and burns it from the vault.
+    #[only_owner]
+    pub fn record_expense(e: &Env, delta: i128, value_date: u64, ref_hash: BytesN<32>) {
+        extend_instance(e);
+        require_positive(e, delta);
+        Self::consume_ref(e, &ref_hash);
+        Self::sub_bank_cash(e, delta);
+        Self::absorb(e, delta);
+        Self::record_cash(e, CashReason::Expense, -delta, value_date, ref_hash);
+    }
+
+    /// Signed `bank_cash`-only correction of a recorded entry.
+    #[only_owner]
+    pub fn record_correction(e: &Env, delta: i128, reason_hash: BytesN<32>, original_id: u32) {
+        extend_instance(e);
+        store::cash_entry(e, original_id);
+        let updated = store::bank_cash(e) + delta;
+        if updated < 0 {
+            panic_with_error!(e, MinterError::InsufficientBankCash);
+        }
+        store::set_bank_cash(e, updated);
+
+        let entry_id = store::new_cash_entry(
+            e,
+            &CashEntry {
+                delta,
+                reason: CashReason::Correction,
+                value_date: e.ledger().timestamp(),
+                ref_hash: reason_hash.clone(),
+                loan_id: None,
+                original: Some(original_id),
+                reversed: false,
+            },
+        );
+        event::CashRecorded {
+            kind: CashReason::Correction,
+            entry_id,
+            delta,
+            value_date: e.ledger().timestamp(),
+            ref_hash: reason_hash,
+        }
+        .publish(e);
+    }
+
+    /// Pulls `amount` from the vault and burns it, nothing else.
+    #[only_owner]
+    pub fn correct_vault_mint(e: &Env, amount: i128, ref_hash: BytesN<32>) {
+        extend_instance(e);
+        require_positive(e, amount);
+        Self::consume_ref(e, &ref_hash);
+        Self::absorb(e, amount);
+        event::MintCorrected { amount, ref_hash }.publish(e);
+    }
+
+    // ################## ADMIN ##################
+
+    #[only_owner]
+    pub fn set_treasury(e: &Env, new_treasury: Address) {
+        extend_instance(e);
+        if store::treasury(e) == new_treasury {
+            panic_with_error!(e, MinterError::SameValue);
+        }
+        store::set_treasury(e, &new_treasury);
+        event::TreasurySet {
+            treasury: new_treasury,
+        }
+        .publish(e);
+    }
+
+    #[only_owner]
+    pub fn set_factory(e: &Env, new_factory: Address) {
+        extend_instance(e);
+        store::set_factory(e, &new_factory);
+        event::FactorySet {
+            factory: new_factory,
+        }
+        .publish(e);
+    }
+
+    #[only_owner]
+    pub fn set_pocket(e: &Env, new_pocket: Address) {
+        extend_instance(e);
+        store::set_pocket(e, &new_pocket);
+        event::PocketSet { pocket: new_pocket }.publish(e);
+    }
+
+    /// Sets the USDC custody wallets; each must hold a USDC trustline.
+    #[only_owner]
+    pub fn set_custodians(e: &Env, new_custodians: Vec<Address>) {
+        extend_instance(e);
+        for custodian in new_custodians.iter() {
+            if !ext::usdc_has_trustline(e, &custodian) {
+                panic_with_error!(e, MinterError::NoTrustline);
+            }
+        }
+        store::set_custodians(e, &new_custodians);
+        event::CustodiansSet {
+            count: new_custodians.len(),
+        }
+        .publish(e);
+    }
+
+    #[only_owner]
+    pub fn increase_tx_limit(e: &Env, new_tx_limit: i128) {
+        extend_instance(e);
+        if new_tx_limit <= store::tx_limit(e) || new_tx_limit > store::window_limit(e) {
+            panic_with_error!(e, MinterError::WrongValue);
+        }
+        store::set_tx_limit(e, new_tx_limit);
+        event::TxLimitSet { new_tx_limit }.publish(e);
+    }
+
+    #[only_owner]
+    pub fn decrease_tx_limit(e: &Env, new_tx_limit: i128) {
+        extend_instance(e);
+        if new_tx_limit >= store::tx_limit(e) || new_tx_limit < 0 {
+            panic_with_error!(e, MinterError::WrongValue);
+        }
+        store::set_tx_limit(e, new_tx_limit);
+        event::TxLimitSet { new_tx_limit }.publish(e);
+    }
+
+    #[only_owner]
+    pub fn increase_window_limit(e: &Env, new_window_limit: i128) {
+        extend_instance(e);
+        if new_window_limit <= store::window_limit(e) {
+            panic_with_error!(e, MinterError::WrongValue);
+        }
+        store::set_window_limit(e, new_window_limit);
+        event::WindowLimitSet { new_window_limit }.publish(e);
+    }
+
+    #[only_owner]
+    pub fn decrease_window_limit(e: &Env, new_window_limit: i128) {
+        extend_instance(e);
+        if new_window_limit >= store::window_limit(e)
+            || new_window_limit <= 0
+            || new_window_limit < store::tx_limit(e)
+        {
+            panic_with_error!(e, MinterError::WrongValue);
+        }
+        store::set_window_limit(e, new_window_limit);
+        event::WindowLimitSet { new_window_limit }.publish(e);
+    }
+
+    // ################## VIEWS ##################
+
+    pub fn plusd(e: &Env) -> Address {
+        store::plusd(e)
+    }
+
+    pub fn staked_plusd(e: &Env) -> Address {
+        store::staked_plusd(e)
+    }
+
+    pub fn loan_registry(e: &Env) -> Address {
+        store::loan_registry(e)
+    }
+
+    pub fn treasury(e: &Env) -> Address {
+        store::treasury(e)
+    }
+
+    pub fn factory(e: &Env) -> Address {
+        store::factory(e)
+    }
+
+    pub fn pocket(e: &Env) -> Address {
+        store::pocket(e)
+    }
+
+    pub fn usdc(e: &Env) -> Address {
+        store::usdc(e)
+    }
+
+    pub fn custodians(e: &Env) -> Vec<Address> {
+        store::custodians(e)
+    }
+
+    pub fn bank_cash(e: &Env) -> i128 {
+        store::bank_cash(e)
+    }
+
+    pub fn in_flight(e: &Env) -> i128 {
+        store::in_flight(e)
+    }
+
+    pub fn unabsorbed_total(e: &Env) -> i128 {
+        store::unabsorbed_total(e)
+    }
+
+    pub fn rate_limit_config(e: &Env) -> RateLimitConfig {
+        RateLimitConfig {
+            tx_limit: store::tx_limit(e),
+            window_limit: store::window_limit(e),
+            window: store::window(e),
+            shift: store::shift(e),
+        }
+    }
+
+    pub fn wire_in(e: &Env, id: u32) -> WireIn {
+        store::wire_in(e, id)
+    }
+
+    pub fn wire_out(e: &Env, id: u32) -> WireOut {
+        store::wire_out(e, id)
+    }
+
+    pub fn ramp(e: &Env, id: u32) -> Ramp {
+        store::ramp(e, id)
+    }
+
+    pub fn cash_entry(e: &Env, id: u32) -> CashEntry {
+        store::cash_entry(e, id)
+    }
+
+    pub fn repayment(e: &Env, loan_id: u32, repayment_id: u32) -> Repayment {
+        store::repayment(e, loan_id, repayment_id)
+    }
+
+    pub fn ref_hash_seen(e: &Env, ref_hash: BytesN<32>) -> bool {
+        store::ref_seen(e, &ref_hash)
+    }
+
+    /// Custodian USDC (a failed read counts 0) + `bank_cash` + `in_flight` +
+    /// the registry's outstanding.
+    pub fn total_assets(e: &Env) -> i128 {
+        Self::pool_state(e).total_assets
+    }
+
+    pub fn pool_state(e: &Env) -> PoolState {
+        let (custody, read_failed) = Self::custody(e);
+        let custody_total: i128 = custody.iter().map(|(_, balance)| balance).sum();
+        let (bank_cash, in_flight) = (store::bank_cash(e), store::in_flight(e));
+        let outstanding_total = to_i128(e, ext::registry_outstanding_total(e));
+        PoolState {
+            custody,
+            read_failed,
+            bank_cash,
+            in_flight,
+            outstanding_total,
+            unabsorbed_total: store::unabsorbed_total(e)
+                + to_i128(e, ext::registry_unabsorbed_total(e)),
+            total_assets: custody_total + bank_cash + in_flight + outstanding_total,
+        }
+    }
+
+    /// Emits the current [`PoolState`]. Callable by anyone.
+    pub fn snapshot(e: &Env) {
+        event::Snapshot {
+            ledger: e.ledger().sequence(),
+            pool: Self::pool_state(e),
+        }
+        .publish(e);
+    }
+
+    // ################## INTERNAL ##################
+
+    /// Authorizes `caller` to invoke `function` on this contract by deferring
+    /// to the access-manager: `require_auth` plus the `can_call` check that
+    /// `AccessManager::execute` performs (immediate execution only).
+    fn ensure_can_call(e: &Env, caller: &Address, function: &str) {
+        caller.require_auth();
+        if !ext::am_can_call(e, caller, function).immediate {
+            panic_with_error!(e, MinterError::Unauthorized);
+        }
+    }
+
+    /// Rejects a `ref_hash` seen before and remembers it. The zero hash means
+    /// "none" and is never recorded.
+    fn consume_ref(e: &Env, ref_hash: &BytesN<32>) {
+        if *ref_hash == zero_hash(e) {
+            return;
+        }
+        if store::ref_seen(e, ref_hash) {
+            panic_with_error!(e, MinterError::RefHashSeen);
+        }
+        store::mark_ref(e, ref_hash);
+    }
+
+    fn add_bank_cash(e: &Env, amount: i128) {
+        store::set_bank_cash(e, store::bank_cash(e) + amount);
+    }
+
+    fn sub_bank_cash(e: &Env, amount: i128) {
+        let updated = store::bank_cash(e) - amount;
+        if updated < 0 {
+            panic_with_error!(e, MinterError::InsufficientBankCash);
+        }
+        store::set_bank_cash(e, updated);
+    }
+
+    /// Counts `amount` of newly minted PLUSD against the tx / window budget.
+    fn apply_budget(e: &Env, amount: i128) {
+        if store::tx_limit(e) < amount {
+            panic_with_error!(e, MinterError::ExceedsTxLimit);
+        }
+        let cumulative = store::current_window_cumulative_mint(e);
+        if cumulative + amount > store::window_limit(e) {
+            panic_with_error!(e, MinterError::ExceedsWindowLimit);
+        }
+        store::set_last_mint_timestamp(e, e.ledger().timestamp());
+        store::set_window_cumulative_mint(e, cumulative + amount);
+        event::RateLimitApplied {
+            timestamp: e.ledger().timestamp(),
+            updated_window_cumulative_mint: cumulative + amount,
+        }
+        .publish(e);
+    }
+
+    /// The receiver must hold an authorized PLUSD trustline; then stakes
+    /// `amount` of this contract's PLUSD for it. Returns the shares.
+    fn stake_for(e: &Env, receiver: &Address, amount: i128) -> i128 {
+        if !ext::plusd_authorized(e, receiver) {
+            panic_with_error!(e, MinterError::ReceiverNotAuthorized);
+        }
+        ext::vault_deposit(e, amount, receiver)
+    }
+
+    /// Pulls up to `amount` from the vault and burns it; what the vault
+    /// couldn't cover is counted in `unabsorbed_total`.
+    fn absorb(e: &Env, amount: i128) {
+        if amount <= 0 {
+            return;
+        }
+        let pulled = ext::vault_pull(e, amount);
+        if !(0..=amount).contains(&pulled) {
+            panic_with_error!(e, MinterError::PulledMoreThanRequested);
+        }
+        if pulled > 0 {
+            ext::plusd_burn(e, pulled);
+        }
+        store::set_unabsorbed_total(e, store::unabsorbed_total(e) + (amount - pulled));
+        event::LossAbsorbed {
+            requested: amount,
+            pulled,
+        }
+        .publish(e);
+    }
+
+    fn sync_debt(e: &Env, loan_id: u32) {
+        if !ext::factory_sync_debt(e, loan_id) {
+            event::SyncLagging { loan_id }.publish(e);
+        }
+    }
+
+    fn custody(e: &Env) -> (Vec<(Address, i128)>, bool) {
+        let mut custody = Vec::new(e);
+        let mut read_failed = false;
+        for custodian in store::custodians(e).iter() {
+            let balance = ext::usdc_balance(e, &custodian).unwrap_or_else(|| {
+                read_failed = true;
+                0
+            });
+            custody.push_back((custodian, balance));
+        }
+        (custody, read_failed)
+    }
+
+    fn record_cash(e: &Env, kind: CashReason, delta: i128, value_date: u64, ref_hash: BytesN<32>) {
+        let entry_id = store::new_cash_entry(
+            e,
+            &CashEntry {
+                delta,
+                reason: kind.clone(),
+                value_date,
+                ref_hash: ref_hash.clone(),
+                loan_id: None,
+                original: None,
+                reversed: false,
+            },
+        );
+        event::CashRecorded {
+            kind,
+            entry_id,
+            delta,
+            value_date,
+            ref_hash,
+        }
+        .publish(e);
+    }
+}
+
+#[contractimpl(contracttrait)]
+impl Ownable for Minter {}
+
+#[contractimpl(contracttrait)]
+impl Pausable for Minter {
+    #[only_owner]
+    fn pause(e: &Env, _caller: Address) {
+        extend_instance(e);
+        pausable::pause(e);
+    }
+
+    #[only_owner]
+    fn unpause(e: &Env, _caller: Address) {
+        extend_instance(e);
+        pausable::unpause(e);
+    }
+}
+
+#[contractimpl]
+impl Upgradeable for Minter {
+    #[only_owner]
+    fn upgrade(e: &Env, new_wasm_hash: BytesN<32>, _caller: Address) {
+        extend_instance(e);
+        upgradeable::upgrade(e, &new_wasm_hash);
+    }
+}

@@ -1,0 +1,144 @@
+use soroban_sdk::{contracttype, panic_with_error, Address, BytesN, Env, Vec};
+
+use crate::error::MinterError;
+
+/// Mint budget: per-transaction and per-window (UTC-day bucket when
+/// `window = 86_400`, `shift = 0`) caps. Same shape as deposit-manager's.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RateLimitConfig {
+    pub tx_limit: i128,
+    pub window_limit: i128,
+    pub window: u64,
+    pub shift: u64,
+}
+
+impl RateLimitConfig {
+    pub fn require_valid(&self, e: &Env) {
+        if self.window == 0
+            || self.tx_limit < 0
+            || self.window_limit <= 0
+            || self.tx_limit > self.window_limit
+        {
+            panic_with_error!(e, MinterError::WrongValue);
+        }
+    }
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WireInStatus {
+    /// Deposited straight into the vault for an LP.
+    Direct,
+    /// PLUSD held by the minter until `assign_wire_in` / `return_wire_in`.
+    Escrowed,
+    Assigned,
+    Returned,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WireIn {
+    pub receiver: Address,
+    pub amount: i128,
+    pub value_date: u64,
+    pub ref_hash: BytesN<32>,
+    /// Zero = none.
+    pub lp_ref: BytesN<32>,
+    pub status: WireInStatus,
+    /// Zero = not returned.
+    pub return_ref: BytesN<32>,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WireOutStatus {
+    Pending,
+    Settled,
+    Cancelled,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WireOut {
+    pub lp: Address,
+    pub amount: i128,
+    pub requested_at: u64,
+    pub status: WireOutStatus,
+    /// Zero until settled.
+    pub ref_hash: BytesN<32>,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RampDirection {
+    UsdcToBank,
+    BankToUsdc,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ramp {
+    pub direction: RampDirection,
+    pub amount: i128,
+    pub opened_at: u64,
+    pub closed: bool,
+    pub closed_at: u64,
+    pub received: i128,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CashReason {
+    Disbursed,
+    DisbursementReversed,
+    Income,
+    Expense,
+    Correction,
+}
+
+/// One bank-cash movement worth referring back to. `Expense` entries booked
+/// by `close_ramp` don't touch `bank_cash`.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CashEntry {
+    pub delta: i128,
+    pub reason: CashReason,
+    pub value_date: u64,
+    pub ref_hash: BytesN<32>,
+    pub loan_id: Option<u32>,
+    /// The entry this one reverses / corrects.
+    pub original: Option<u32>,
+    /// Set once a `Disbursed` entry has been reversed.
+    pub reversed: bool,
+}
+
+/// What a recorded repayment did here, kept so `reverse_repay` can undo it.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Repayment {
+    /// Added to `bank_cash`: `offtaker_received - equity_distributed`.
+    pub cash: i128,
+    pub principal: i128,
+    /// Senior interest minted (to the vault, or to the Pocket if carved out).
+    pub interest_minted: i128,
+    /// Vault shares minted to the treasury for the fees.
+    pub fee_shares: i128,
+    pub carved_out: bool,
+    /// Zero = not a sale.
+    pub sale_id: u32,
+    pub reversed: bool,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PoolState {
+    pub custody: Vec<(Address, i128)>,
+    pub read_failed: bool,
+    pub bank_cash: i128,
+    pub in_flight: i128,
+    pub outstanding_total: i128,
+    /// The loan registry's plus this contract's.
+    pub unabsorbed_total: i128,
+    pub total_assets: i128,
+}

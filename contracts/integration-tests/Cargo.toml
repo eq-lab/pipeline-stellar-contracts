@@ -16,4 +16,4 @@ withdrawal-queue = { path = "../withdrawal-queue" }
 staked-pipeline-usd = { path = "../staked-pipeline-usd" }
 request-queue = { path = "../request-queue" }
 loan-registry = { path = "../loan-registry" }
-yield-minter = { path = "../yield-minter" }
+minter = { path = "../minter" }

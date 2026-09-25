@@ -8,19 +8,19 @@
 //! - Relayed: privileged methods are owner-gated with the access-manager as
 //!   owner, so calls go through `AccessManager::execute` and support scheduling
 //!   (deposit-manager, withdrawal-queue, loan-registry, the staked-pipeline-usd
-//!   vault, and the yield-minter's `set_treasury`).
+//!   vault, and the minter's `set_treasury`).
 //! - Self-checking: the contract calls `can_call` itself and requires
-//!   `immediate`, so a delayed holder has no schedule path (the yield-minter's
-//!   `mint_yield`).
+//!   `immediate`, so a delayed holder has no schedule path (the minter's
+//!   `record_wire_in` / `record_income` / `repay`).
 
 use access_manager::{AccessManager, AccessManagerClient, AccessManagerError};
 use deposit_manager::{
     DepositManager, DepositManagerClient, DepositManagerConfig, RateLimitConfig,
 };
 use loan_registry::{LoanRegistry, LoanRegistryClient};
+use minter::{Minter, MinterClient, MinterError, RateLimitConfig as MinterRateLimitConfig};
 use staked_pipeline_usd::{StakedPipelineUSD, StakedPipelineUSDClient};
 use withdrawal_queue::{WithdrawalQueue, WithdrawalQueueClient};
-use yield_minter::{YieldMinter, YieldMinterClient, YieldMinterError};
 
 use soroban_sdk::{
     testutils::{Address as _, Ledger as _},
@@ -44,12 +44,12 @@ struct Setup<'a> {
     deposit_manager: DepositManagerClient<'a>,
     withdrawal_queue: WithdrawalQueueClient<'a>,
     loan_registry: LoanRegistryClient<'a>,
-    yield_minter: YieldMinterClient<'a>,
+    minter: MinterClient<'a>,
     vault: StakedPipelineUSDClient<'a>,
     deposit_manager_role_setup: RoleSetup,
     withdrawal_queue_role_setup: RoleSetup,
     loan_registry_role_setup: RoleSetup,
-    yield_minter_role_setup: RoleSetup,
+    minter_role_setup: RoleSetup,
     vault_role_setup: RoleSetup,
 }
 
@@ -155,7 +155,7 @@ fn setup<'a>() -> Setup<'a> {
     );
 
     // The vault is access-manager-owned (governed below) and also a construction
-    // dependency of the yield-minter.
+    // dependency of the minter.
     let vault = StakedPipelineUSDClient::new(
         &env,
         &env.register(
@@ -169,15 +169,24 @@ fn setup<'a>() -> Setup<'a> {
             ),
         ),
     );
-    let yield_minter = YieldMinterClient::new(
+    let minter = MinterClient::new(
         &env,
         &env.register(
-            YieldMinter,
+            Minter,
             (
                 access_manager.address.clone(),
                 vault.address.clone(),
                 loan_registry.address.clone(),
                 Address::generate(&env),
+                Address::generate(&env),
+                Address::generate(&env),
+                Address::generate(&env),
+                MinterRateLimitConfig {
+                    tx_limit: 1_000_000_000_000,
+                    window_limit: 10_000_000_000_000,
+                    window: 86_400,
+                    shift: 0,
+                },
             ),
         ),
     );
@@ -247,16 +256,40 @@ fn setup<'a>() -> Setup<'a> {
             into_symbol(&env, "upgrade"),
         ],
     );
-    let yield_minter_role_setup = setup_role(
+    let minter_role_setup = setup_role(
         &env,
         &access_manager,
         &admin,
-        &yield_minter.address,
-        "yield_minter_role",
+        &minter.address,
+        "minter_role",
         vec![
             &env,
-            into_symbol(&env, "mint_yield"),
+            into_symbol(&env, "record_wire_in"),
+            into_symbol(&env, "record_income"),
+            into_symbol(&env, "repay"),
+            into_symbol(&env, "assign_wire_in"),
+            into_symbol(&env, "return_wire_in"),
+            into_symbol(&env, "disburse"),
+            into_symbol(&env, "reverse_disburse"),
+            into_symbol(&env, "reverse_repay"),
+            into_symbol(&env, "settle_wire_out"),
+            into_symbol(&env, "cancel_wire_out"),
+            into_symbol(&env, "open_ramp"),
+            into_symbol(&env, "close_ramp"),
+            into_symbol(&env, "record_expense"),
+            into_symbol(&env, "record_correction"),
+            into_symbol(&env, "correct_vault_mint"),
             into_symbol(&env, "set_treasury"),
+            into_symbol(&env, "set_factory"),
+            into_symbol(&env, "set_pocket"),
+            into_symbol(&env, "set_custodians"),
+            into_symbol(&env, "increase_tx_limit"),
+            into_symbol(&env, "decrease_tx_limit"),
+            into_symbol(&env, "increase_window_limit"),
+            into_symbol(&env, "decrease_window_limit"),
+            into_symbol(&env, "pause"),
+            into_symbol(&env, "unpause"),
+            into_symbol(&env, "upgrade"),
         ],
     );
     let vault_role_setup = setup_role(
@@ -279,12 +312,12 @@ fn setup<'a>() -> Setup<'a> {
         deposit_manager,
         withdrawal_queue,
         loan_registry,
-        yield_minter,
+        minter,
         vault,
         deposit_manager_role_setup,
         withdrawal_queue_role_setup,
         loan_registry_role_setup,
-        yield_minter_role_setup,
+        minter_role_setup,
         vault_role_setup,
     }
 }
@@ -319,7 +352,7 @@ fn can_call_matrix_per_contract() {
         &s.deposit_manager_role_setup,
         &s.withdrawal_queue_role_setup,
         &s.loan_registry_role_setup,
-        &s.yield_minter_role_setup,
+        &s.minter_role_setup,
         &s.vault_role_setup,
     ];
 
@@ -460,15 +493,27 @@ fn vault_role_governs_pause() {
 }
 
 #[test]
-fn self_checking_mint_yield_blocks_delayed() {
+fn self_checking_direct_calls_block_delayed() {
     let s = setup();
+    let delayed = &s.minter_role_setup.delayed;
+    let hash = BytesN::from_array(&s.env, &[1u8; 32]);
 
-    // `mint_yield` is self-checked: the contract calls `can_call` and requires
-    // `immediate`, so the delayed holder is rejected outright (no schedule path)
-    // before any repayment work is attempted.
+    // `record_income` / `record_wire_in` / `repay` are self-checked: the
+    // contract calls `can_call` and requires `immediate`, so the delayed holder
+    // is rejected outright (no schedule path) before any work is attempted.
     assert_eq!(
-        s.yield_minter
-            .try_mint_yield(&s.yield_minter_role_setup.delayed, &0, &0),
-        Err(Ok(YieldMinterError::Unauthorized.into()))
+        s.minter.try_record_income(delayed, &1, &0, &hash),
+        Err(Ok(MinterError::Unauthorized.into()))
+    );
+    assert_eq!(
+        s.minter.try_record_wire_in(
+            delayed,
+            &s.minter.address,
+            &1,
+            &0,
+            &hash,
+            &BytesN::from_array(&s.env, &[0u8; 32])
+        ),
+        Err(Ok(MinterError::Unauthorized.into()))
     );
 }

@@ -6,18 +6,16 @@ use deposit_manager::{
     DepositManager, DepositManagerClient, DepositManagerConfig, RateLimitConfig,
 };
 use ed25519_dalek::{Signer, SigningKey};
-use loan_registry::{
-    ImmutableLoanData, LoanRegistry, LoanRegistryClient, RepaymentData, ONE, YEAR,
-};
+use loan_registry::LoanRegistry;
+use minter::{Minter, MinterClient, RateLimitConfig as MinterRateLimitConfig};
 use staked_pipeline_usd::{StakedPipelineUSD, StakedPipelineUSDClient};
 use withdrawal_queue::{WithdrawalQueue, WithdrawalQueueClient};
-use yield_minter::{YieldMinter, YieldMinterClient};
 
 use soroban_sdk::{
     symbol_short,
-    testutils::{Address as _, IssuerFlags, Ledger as _},
+    testutils::{Address as _, IssuerFlags},
     token::{StellarAssetClient, TokenClient},
-    vec, Address, BytesN, Env, IntoVal, String, Symbol, TryFromVal,
+    vec, Address, BytesN, Env, IntoVal, String, Symbol,
 };
 
 use crate::constants::{DEPOSIT, MAX_DEADLINE, MIN_DEPOSIT, SHIFT, TX_LIMIT, WINDOW, WINDOW_LIMIT};
@@ -38,8 +36,7 @@ struct Setup<'a> {
     deposit_manager: DepositManagerClient<'a>,
     withdrawal_queue: WithdrawalQueueClient<'a>,
     s_plusd: StakedPipelineUSDClient<'a>,
-    loan_registry: LoanRegistryClient<'a>,
-    yield_minter: YieldMinterClient<'a>,
+    minter: MinterClient<'a>,
 }
 
 fn sign(env: &Env, key: &SigningKey, digest: &BytesN<32>) -> BytesN<64> {
@@ -187,67 +184,45 @@ fn setup<'a>() -> Setup<'a> {
     );
 
     let treasury = Address::generate(&env);
-    let loan_registry = LoanRegistryClient::new(
-        &env,
-        &env.register(
-            LoanRegistry,
-            (
-                am_addr.clone(),
-                String::from_str(&env, "Pipeline Loan Registry"),
-                String::from_str(&env, "PLLR"),
-            ),
+    let loan_registry = env.register(
+        LoanRegistry,
+        (
+            am_addr.clone(),
+            String::from_str(&env, "Pipeline Loan Registry"),
+            String::from_str(&env, "PLLR"),
         ),
     );
-    let yield_minter = YieldMinterClient::new(
+    let minter = MinterClient::new(
         &env,
         &env.register(
-            YieldMinter,
+            Minter,
             (
                 am_addr.clone(),
                 s_plusd.address.clone(),
-                loan_registry.address.clone(),
+                loan_registry.clone(),
                 treasury,
+                Address::generate(&env),
+                Address::generate(&env),
+                usdc.clone(),
+                MinterRateLimitConfig {
+                    tx_limit: i128::MAX / 4,
+                    window_limit: i128::MAX / 2,
+                    window: 86_400,
+                    shift: 0,
+                },
             ),
         ),
-    );
-
-    access_manager.set_target_function_role(
-        &loan_registry.address,
-        &vec![&env, Symbol::new(&env, "draw_loan")],
-        &symbol_short!("servicer"),
-        &access_manager_admin,
-    );
-    access_manager.grant_role(
-        &symbol_short!("servicer"),
-        &executor,
-        &0,
-        &access_manager_admin,
     );
 
     access_manager.grant_role(
         &symbol_short!("executor"),
-        &yield_minter.address,
+        &minter.address,
         &0,
         &access_manager_admin,
     );
-    // The yield minter is the registry's `minter` (authorizes `disburse` /
-    // `record_payment` directly); loans are minted to the capital wallet.
-    access_manager.execute(
-        &loan_registry.address,
-        &Symbol::new(&env, "set_minter"),
-        &vec![&env, yield_minter.address.into_val(&env)],
-        &access_manager_admin,
-    );
-    access_manager.execute(
-        &loan_registry.address,
-        &Symbol::new(&env, "set_capital_wallet"),
-        &vec![&env, Address::generate(&env).into_val(&env)],
-        &access_manager_admin,
-    );
-
     access_manager.set_target_function_role(
-        &yield_minter.address,
-        &vec![&env, Symbol::new(&env, "mint_yield")],
+        &minter.address,
+        &vec![&env, Symbol::new(&env, "record_income")],
         &symbol_short!("minter"),
         &access_manager_admin,
     );
@@ -274,68 +249,25 @@ fn setup<'a>() -> Setup<'a> {
         deposit_manager,
         withdrawal_queue,
         s_plusd,
-        loan_registry,
-        yield_minter,
+        minter,
     }
 }
 
 impl Setup<'_> {
-    /// Accrues `amount` of PLUSD yield onto the vault via a full loan lifecycle:
-    /// draw a loan at 100% interest, fast-forward a year, record full repayment,
-    /// then mint the realized interest.
+    /// Accrues `amount` of PLUSD yield onto the vault: the minter books it as
+    /// bank income and mints it into the vault.
     fn add_yield(&self, amount: i128) {
-        let env = &self.env;
-        let now = env.ledger().timestamp();
-
-        let economics = ImmutableLoanData {
-            borrower_ref: BytesN::from_array(env, &[1u8; 32]),
-            original_facility_size: amount as u128,
-            original_senior_tranche: amount as u128,
-            original_equity_tranche: 0,
-            original_offtaker_price: amount as u128,
-            senior_interest_rate: ONE as u32, // 100%, ONE-scaled
-            origination_date: now,
-            original_maturity_date: now + YEAR as u64,
-        };
-        let loan_id: u32 = u32::try_from_val(
-            env,
-            &self.access_manager.execute(
-                &self.loan_registry.address,
-                &Symbol::new(env, "draw_loan"),
-                &vec![
-                    env,
-                    String::from_str(env, "ipfs://loan").into_val(env),
-                    economics.into_val(env),
-                ],
-                &self.executor,
-            ),
-        )
-        .unwrap();
-
-        // Minter-gated on the registry (auth is mocked), so called directly.
-        self.loan_registry.disburse(&loan_id, &(amount as u128));
-
-        // Shift a year forward so the full 100% interest has accrued.
-        env.ledger().set_timestamp(now + YEAR as u64);
-
-        let repayment = RepaymentData {
-            offtaker_received: amount as u128,
-            senior_principal_repaid: 0,
-            senior_interest: amount as u128,
-            equity_distributed: 0,
-            mgmt_fee: 0,
-            perf_fee: 0,
-            oet_alloc: 0,
-        };
-        let repayment_id = self.loan_registry.record_payment(&loan_id, &repayment);
-
-        self.yield_minter
-            .mint_yield(&self.executor, &loan_id, &repayment_id);
+        let hash = BytesN::from_array(&self.env, &[1u8; 32]);
+        self.minter.record_income(
+            &self.executor,
+            &amount,
+            &self.env.ledger().timestamp(),
+            &hash,
+        );
     }
 }
 
 #[test]
-#[ignore = "add_yield mints via yield-minter mint_yield, which still needs the loan-registry record+mint redesign"]
 fn full_user_flow() {
     let s = setup();
 
