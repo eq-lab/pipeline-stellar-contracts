@@ -1,6 +1,9 @@
+//! Redeclared shapes of other contracts' types, decoded by `invoke_contract`.
 use soroban_sdk::contracttype;
 
+/// Mirrors `loan_registry::RepaymentData`.
 #[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RepaymentData {
     pub offtaker_received: u128,
     pub senior_principal_repaid: u128,

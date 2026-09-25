@@ -1,0 +1,1551 @@
+#![cfg(test)]
+extern crate std;
+
+use access_manager::{AccessManager, AccessManagerClient};
+use loan_registry::{ImmutableLoanData, LoanRegistry, LoanRegistryClient};
+use soroban_sdk::{
+    contract, contractimpl, symbol_short,
+    testutils::{Address as _, IssuerFlags, Ledger as _},
+    token::{StellarAssetClient, TokenClient},
+    vec, Address, BytesN, Env, IntoVal, String, Symbol, TryFromVal, Val, Vec,
+};
+use stellar_contract_utils::pausable::PausableError;
+
+use super::*;
+
+const YEAR: u64 = 31_557_600;
+const DAY: u64 = 86_400;
+const TX_LIMIT: i128 = 1_000_000_000_000;
+const WINDOW_LIMIT: i128 = 10_000_000_000_000;
+const SENIOR_TRANCHE: u128 = 1_000_000_000;
+
+const EXECUTOR: Symbol = symbol_short!("executor");
+const OPS: Symbol = symbol_short!("ops");
+const MINT_CALLER: Symbol = symbol_short!("mintcall");
+
+// ################## MOCKS ##################
+// The vault's `pull` / `burn_shares`, the Pocket and the factory's
+// `sync_debt` don't exist as contracts yet; these follow the interfaces
+// assumed in `external.rs`.
+
+#[contract]
+struct MockVault;
+
+#[contractimpl]
+impl MockVault {
+    pub fn __constructor(e: &Env, plusd: Address) {
+        e.storage().instance().set(&symbol_short!("plusd"), &plusd);
+    }
+    pub fn set_minter(e: &Env, minter: Address) {
+        e.storage()
+            .instance()
+            .set(&symbol_short!("minter"), &minter);
+    }
+    pub fn query_asset(e: &Env) -> Address {
+        e.storage().instance().get(&symbol_short!("plusd")).unwrap()
+    }
+    pub fn deposit(
+        e: &Env,
+        assets: i128,
+        receiver: Address,
+        from: Address,
+        operator: Address,
+    ) -> i128 {
+        operator.require_auth();
+        let plusd = Self::query_asset(e);
+        TokenClient::new(e, &plusd).transfer(&from, e.current_contract_address(), &assets);
+        let shares = Self::shares(e, receiver.clone()) + assets;
+        e.storage()
+            .persistent()
+            .set(&(symbol_short!("sh"), receiver), &shares);
+        assets
+    }
+    pub fn shares(e: &Env, owner: Address) -> i128 {
+        e.storage()
+            .persistent()
+            .get(&(symbol_short!("sh"), owner))
+            .unwrap_or(0)
+    }
+    pub fn pull(e: &Env, amount: i128) -> i128 {
+        let plusd = Self::query_asset(e);
+        let minter: Address = e
+            .storage()
+            .instance()
+            .get(&symbol_short!("minter"))
+            .unwrap();
+        let token = TokenClient::new(e, &plusd);
+        let pulled = amount.min(token.balance(&e.current_contract_address()));
+        if pulled > 0 {
+            token.transfer(&e.current_contract_address(), &minter, &pulled);
+        }
+        pulled
+    }
+    pub fn burn_shares(e: &Env, owner: Address, shares: i128) -> i128 {
+        let plusd = Self::query_asset(e);
+        let minter: Address = e
+            .storage()
+            .instance()
+            .get(&symbol_short!("minter"))
+            .unwrap();
+        let left = Self::shares(e, owner.clone()) - shares;
+        e.storage()
+            .persistent()
+            .set(&(symbol_short!("sh"), owner), &left);
+        TokenClient::new(e, &plusd).transfer(&e.current_contract_address(), &minter, &shares);
+        shares
+    }
+}
+
+#[contract]
+struct MockPocket;
+
+#[contractimpl]
+impl MockPocket {
+    pub fn set_carved(e: &Env, loan_id: u32, carved: bool) {
+        e.storage()
+            .persistent()
+            .set(&(symbol_short!("c"), loan_id), &carved);
+    }
+    pub fn is_carved_out(e: &Env, loan_id: u32) -> bool {
+        e.storage()
+            .persistent()
+            .get(&(symbol_short!("c"), loan_id))
+            .unwrap_or(false)
+    }
+    pub fn release(e: &Env, loan_id: u32, principal: i128, interest: i128) {
+        e.storage()
+            .persistent()
+            .set(&(symbol_short!("r"), loan_id), &(principal, interest));
+    }
+    pub fn unrelease(e: &Env, loan_id: u32, principal: i128, interest: i128) {
+        e.storage()
+            .persistent()
+            .set(&(symbol_short!("u"), loan_id), &(principal, interest));
+    }
+    pub fn released(e: &Env, loan_id: u32) -> Option<(i128, i128)> {
+        e.storage().persistent().get(&(symbol_short!("r"), loan_id))
+    }
+    pub fn unreleased(e: &Env, loan_id: u32) -> Option<(i128, i128)> {
+        e.storage().persistent().get(&(symbol_short!("u"), loan_id))
+    }
+}
+
+#[contract]
+struct MockFactory;
+
+#[contractimpl]
+impl MockFactory {
+    pub fn set_fail(e: &Env, fail: bool) {
+        e.storage().instance().set(&symbol_short!("fail"), &fail);
+    }
+    pub fn sync_debt(e: &Env, _loan_id: u32) {
+        if e.storage()
+            .instance()
+            .get(&symbol_short!("fail"))
+            .unwrap_or(false)
+        {
+            panic!("sync failed");
+        }
+        let calls: u32 = e
+            .storage()
+            .instance()
+            .get(&symbol_short!("calls"))
+            .unwrap_or(0);
+        e.storage()
+            .instance()
+            .set(&symbol_short!("calls"), &(calls + 1));
+    }
+    pub fn calls(e: &Env) -> u32 {
+        e.storage()
+            .instance()
+            .get(&symbol_short!("calls"))
+            .unwrap_or(0)
+    }
+}
+
+// ################## SETUP ##################
+
+struct Setup<'a> {
+    env: Env,
+    admin: Address,
+    executor: Address,
+    ops: Address,
+    mint_caller: Address,
+    treasury: Address,
+    am: AccessManagerClient<'a>,
+    plusd_addr: Address,
+    plusd: TokenClient<'a>,
+    usdc_addr: Address,
+    vault_addr: Address,
+    vault: MockVaultClient<'a>,
+    pocket: MockPocketClient<'a>,
+    factory: MockFactoryClient<'a>,
+    registry: LoanRegistryClient<'a>,
+    minter: MinterClient<'a>,
+}
+
+fn setup<'a>() -> Setup<'a> {
+    setup_inner(false)
+}
+
+fn setup_inner<'a>(real_vault: bool) -> Setup<'a> {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let executor = Address::generate(&env);
+    let ops = Address::generate(&env);
+    let mint_caller = Address::generate(&env);
+    let treasury = Address::generate(&env);
+
+    let plusd_sac = env.register_stellar_asset_contract_v2(Address::generate(&env));
+    plusd_sac.issuer().set_flag(IssuerFlags::RequiredFlag);
+    plusd_sac.issuer().set_flag(IssuerFlags::RevocableFlag);
+    let plusd_addr = plusd_sac.address();
+    let usdc_addr = env
+        .register_stellar_asset_contract_v2(Address::generate(&env))
+        .address();
+
+    let am_addr = env.register(AccessManager, (admin.clone(),));
+    let am = AccessManagerClient::new(&env, &am_addr);
+    StellarAssetClient::new(&env, &plusd_addr).set_admin(&am_addr);
+    am.set_target_function_role(
+        &plusd_addr,
+        &vec![
+            &env,
+            Symbol::new(&env, "mint"),
+            Symbol::new(&env, "set_authorized"),
+        ],
+        &EXECUTOR,
+        &admin,
+    );
+    am.grant_role(&EXECUTOR, &executor, &0, &admin);
+
+    let vault_addr = if real_vault {
+        env.register(
+            staked_pipeline_usd::StakedPipelineUSD,
+            (
+                am_addr.clone(),
+                String::from_str(&env, "Staked Pipeline USD"),
+                String::from_str(&env, "sPLUSD"),
+                plusd_addr.clone(),
+                0u32,
+            ),
+        )
+    } else {
+        env.register(MockVault, (plusd_addr.clone(),))
+    };
+    let pocket_addr = env.register(MockPocket, ());
+    let factory_addr = env.register(MockFactory, ());
+
+    let registry_addr = env.register(
+        LoanRegistry,
+        (
+            am_addr.clone(),
+            String::from_str(&env, "Pipeline Loan Registry"),
+            String::from_str(&env, "PLLR"),
+        ),
+    );
+    let minter_addr = env.register(
+        Minter,
+        (
+            am_addr.clone(),
+            vault_addr.clone(),
+            registry_addr.clone(),
+            treasury.clone(),
+            factory_addr.clone(),
+            pocket_addr.clone(),
+            usdc_addr.clone(),
+            RateLimitConfig {
+                tx_limit: TX_LIMIT,
+                window_limit: WINDOW_LIMIT,
+                window: DAY,
+                shift: 0,
+            },
+        ),
+    );
+    am.grant_role(&EXECUTOR, &minter_addr, &0, &admin);
+    if !real_vault {
+        MockVaultClient::new(&env, &vault_addr).set_minter(&minter_addr);
+    }
+
+    // The minter is the loan registry's `minter`.
+    let capital_wallet = Address::generate(&env);
+    for (function, arg) in [
+        ("set_minter", minter_addr.clone().into_val(&env)),
+        ("set_capital_wallet", capital_wallet.into_val(&env)),
+        ("set_max_fee_bps", 2_000u32.into_val(&env)),
+    ] {
+        am.execute(
+            &registry_addr,
+            &Symbol::new(&env, function),
+            &vec![&env, arg],
+            &admin,
+        );
+    }
+
+    am.set_target_function_role(
+        &minter_addr,
+        &vec![
+            &env,
+            Symbol::new(&env, "assign_wire_in"),
+            Symbol::new(&env, "return_wire_in"),
+            Symbol::new(&env, "disburse"),
+            Symbol::new(&env, "reverse_disburse"),
+            Symbol::new(&env, "reverse_repay"),
+            Symbol::new(&env, "settle_wire_out"),
+            Symbol::new(&env, "cancel_wire_out"),
+            Symbol::new(&env, "open_ramp"),
+            Symbol::new(&env, "close_ramp"),
+            Symbol::new(&env, "record_expense"),
+            Symbol::new(&env, "record_correction"),
+            Symbol::new(&env, "correct_vault_mint"),
+            Symbol::new(&env, "pause"),
+            Symbol::new(&env, "unpause"),
+        ],
+        &OPS,
+        &admin,
+    );
+    am.grant_role(&OPS, &ops, &0, &admin);
+    am.set_target_function_role(
+        &minter_addr,
+        &vec![
+            &env,
+            Symbol::new(&env, "record_wire_in"),
+            Symbol::new(&env, "record_income"),
+            Symbol::new(&env, "repay"),
+        ],
+        &MINT_CALLER,
+        &admin,
+    );
+    am.grant_role(&MINT_CALLER, &mint_caller, &0, &admin);
+
+    let s = Setup {
+        plusd: TokenClient::new(&env, &plusd_addr),
+        vault: MockVaultClient::new(&env, &vault_addr),
+        pocket: MockPocketClient::new(&env, &pocket_addr),
+        factory: MockFactoryClient::new(&env, &factory_addr),
+        registry: LoanRegistryClient::new(&env, &registry_addr),
+        minter: MinterClient::new(&env, &minter_addr),
+        env: env.clone(),
+        admin,
+        executor,
+        ops,
+        mint_caller,
+        treasury,
+        am,
+        plusd_addr,
+        usdc_addr,
+        vault_addr,
+    };
+    for who in [
+        minter_addr,
+        s.vault_addr.clone(),
+        pocket_addr,
+        s.treasury.clone(),
+    ] {
+        whitelist(&s, &who, true);
+    }
+    s
+}
+
+fn whitelist(s: &Setup, who: &Address, authorized: bool) {
+    s.am.execute(
+        &s.plusd_addr,
+        &Symbol::new(&s.env, "set_authorized"),
+        &vec![&s.env, who.into_val(&s.env), authorized.into_val(&s.env)],
+        &s.executor,
+    );
+}
+
+fn new_lp(s: &Setup) -> Address {
+    let lp = Address::generate(&s.env);
+    whitelist(s, &lp, true);
+    lp
+}
+
+fn h(e: &Env, n: u8) -> BytesN<32> {
+    BytesN::from_array(e, &[n; 32])
+}
+
+fn zero(e: &Env) -> BytesN<32> {
+    BytesN::from_array(e, &[0u8; 32])
+}
+
+/// Runs an owner-gated method through the access-manager as the `ops` role.
+fn ops(s: &Setup, func: &str, args: Vec<Val>) -> Val {
+    s.am.execute(&s.minter.address, &Symbol::new(&s.env, func), &args, &s.ops)
+}
+
+fn ops_err(
+    s: &Setup,
+    func: &str,
+    args: Vec<Val>,
+) -> Option<Result<soroban_sdk::Error, soroban_sdk::InvokeError>> {
+    s.am.try_execute(&s.minter.address, &Symbol::new(&s.env, func), &args, &s.ops)
+        .err()
+}
+
+fn admin_exec(s: &Setup, func: &str, args: Vec<Val>) {
+    s.am.execute(
+        &s.minter.address,
+        &Symbol::new(&s.env, func),
+        &args,
+        &s.admin,
+    );
+}
+
+fn err(e: MinterError) -> Option<Result<soroban_sdk::Error, soroban_sdk::InvokeError>> {
+    Some(Ok(e.into()))
+}
+
+/// Escrows `amount` of PLUSD (booking `amount` of bank cash). Returns the wire id.
+fn escrow(s: &Setup, amount: i128, ref_n: u8) -> u32 {
+    s.minter.record_wire_in(
+        &s.mint_caller,
+        &s.minter.address,
+        &amount,
+        &0,
+        &h(&s.env, ref_n),
+        &zero(&s.env),
+    )
+}
+
+/// Stakes `amount` for a fresh LP straight into the vault.
+fn wire_in_lp(s: &Setup, amount: i128, ref_n: u8) -> (Address, u32) {
+    let lp = new_lp(s);
+    let id = s.minter.record_wire_in(
+        &s.mint_caller,
+        &lp,
+        &amount,
+        &0,
+        &h(&s.env, ref_n),
+        &h(&s.env, 200),
+    );
+    (lp, id)
+}
+
+fn draw_loan(s: &Setup) -> u32 {
+    let e = &s.env;
+    let economics = ImmutableLoanData {
+        borrower_ref: h(e, 9),
+        original_facility_size: SENIOR_TRANCHE + 200_000_000,
+        original_senior_tranche: SENIOR_TRANCHE,
+        original_equity_tranche: 200_000_000,
+        original_offtaker_price: SENIOR_TRANCHE + 200_000_000,
+        senior_interest_rate: 100_000,
+        origination_date: 0,
+        original_maturity_date: YEAR,
+    };
+    let ret = s.am.execute(
+        &s.registry.address,
+        &Symbol::new(e, "draw_loan"),
+        &vec![
+            e,
+            String::from_str(e, "uri").into_val(e),
+            economics.into_val(e),
+        ],
+        &s.admin,
+    );
+    u32::try_from_val(e, &ret).unwrap()
+}
+
+fn repayment() -> RepaymentData {
+    RepaymentData {
+        offtaker_received: 100_000_000,
+        senior_principal_repaid: 44_000_000,
+        senior_interest: 50_000_000,
+        equity_distributed: 0,
+        mgmt_fee: 1_000_000,
+        perf_fee: 2_000_000,
+        oet_alloc: 3_000_000,
+    }
+}
+
+/// A funded, disbursed loan a year old, ready to `repay`.
+fn loan_ready_to_repay(s: &Setup) -> u32 {
+    wire_in_lp(s, SENIOR_TRANCHE as i128, 1);
+    let loan_id = draw_loan(s);
+    ops(
+        s,
+        "disburse",
+        vec![
+            &s.env,
+            loan_id.into_val(&s.env),
+            (SENIOR_TRANCHE as i128).into_val(&s.env),
+            0u64.into_val(&s.env),
+            h(&s.env, 2).into_val(&s.env),
+        ],
+    );
+    s.env.ledger().set_timestamp(YEAR);
+    loan_id
+}
+
+fn do_repay(s: &Setup, loan_id: u32, ref_n: u8) -> u32 {
+    s.minter.repay(
+        &s.mint_caller,
+        &loan_id,
+        &repayment(),
+        &0,
+        &h(&s.env, ref_n),
+        &0,
+    )
+}
+
+// ################## CONFIG / ADMIN ##################
+
+#[test]
+fn constructor_sets_config() {
+    let s = setup();
+    assert_eq!(s.minter.plusd(), s.plusd_addr);
+    assert_eq!(s.minter.staked_plusd(), s.vault_addr);
+    assert_eq!(s.minter.loan_registry(), s.registry.address);
+    assert_eq!(s.minter.treasury(), s.treasury);
+    assert_eq!(s.minter.usdc(), s.usdc_addr);
+    assert_eq!(s.minter.rate_limit_config().tx_limit, TX_LIMIT);
+    assert_eq!(s.minter.bank_cash(), 0);
+}
+
+#[test]
+fn admin_setters() {
+    let s = setup();
+    let other = Address::generate(&s.env);
+    admin_exec(
+        &s,
+        "set_treasury",
+        vec![&s.env, other.clone().into_val(&s.env)],
+    );
+    assert_eq!(s.minter.treasury(), other);
+    admin_exec(
+        &s,
+        "set_factory",
+        vec![&s.env, other.clone().into_val(&s.env)],
+    );
+    assert_eq!(s.minter.factory(), other);
+    admin_exec(
+        &s,
+        "set_pocket",
+        vec![&s.env, other.clone().into_val(&s.env)],
+    );
+    assert_eq!(s.minter.pocket(), other);
+    assert_eq!(
+        s.minter.try_set_treasury(&other),
+        Err(Ok(MinterError::SameValue.into()))
+    );
+}
+
+#[test]
+fn set_custodians_stores_funded_wallets() {
+    let s = setup();
+    let custodian = fund_custody(&s, 1);
+    assert_eq!(s.minter.custodians(), vec![&s.env, custodian]);
+}
+
+// The test environment reports `authorized = true` / `balance = 0` for an
+// account with no trustline, so a missing USDC trustline can't be reproduced
+// here; the check (`external::usdc_has_trustline`) needs verifying on a real
+// network.
+#[test]
+#[ignore = "a missing USDC trustline is not distinguishable in the test environment"]
+fn set_custodians_requires_usdc_trustline() {
+    let s = setup();
+    let custodian = Address::generate(&s.env);
+    assert_eq!(
+        s.minter.try_set_custodians(&vec![&s.env, custodian]),
+        Err(Ok(MinterError::NoTrustline.into()))
+    );
+}
+
+#[test]
+fn rate_limit_setters() {
+    let s = setup();
+    admin_exec(
+        &s,
+        "decrease_tx_limit",
+        vec![&s.env, 5_000i128.into_val(&s.env)],
+    );
+    admin_exec(
+        &s,
+        "decrease_window_limit",
+        vec![&s.env, 8_000i128.into_val(&s.env)],
+    );
+    admin_exec(
+        &s,
+        "increase_tx_limit",
+        vec![&s.env, 6_000i128.into_val(&s.env)],
+    );
+    admin_exec(
+        &s,
+        "increase_window_limit",
+        vec![&s.env, 9_000i128.into_val(&s.env)],
+    );
+    let cfg = s.minter.rate_limit_config();
+    assert_eq!((cfg.tx_limit, cfg.window_limit), (6_000, 9_000));
+    assert_eq!(
+        s.minter.try_decrease_tx_limit(&7_000),
+        Err(Ok(MinterError::WrongValue.into()))
+    );
+}
+
+// ################## WIRES IN ##################
+
+#[test]
+fn record_wire_in_stakes_for_lp() {
+    let s = setup();
+    let (lp, id) = wire_in_lp(&s, 500, 1);
+
+    assert_eq!(s.minter.bank_cash(), 500);
+    assert_eq!(s.vault.shares(&lp), 500);
+    assert_eq!(s.plusd.balance(&s.vault_addr), 500);
+    assert_eq!(s.plusd.balance(&s.minter.address), 0);
+    assert_eq!(s.minter.wire_in(&id).status, WireInStatus::Direct);
+    assert!(s.minter.ref_hash_seen(&h(&s.env, 1)));
+}
+
+#[test]
+fn record_wire_in_stakes_into_the_real_vault() {
+    let s = setup_inner(true);
+    let lp = new_lp(&s);
+    s.minter
+        .record_wire_in(&s.mint_caller, &lp, &500, &0, &h(&s.env, 1), &zero(&s.env));
+    let vault = staked_pipeline_usd::StakedPipelineUSDClient::new(&s.env, &s.vault_addr);
+    assert!(vault.balance(&lp) > 0);
+    assert_eq!(s.plusd.balance(&s.vault_addr), 500);
+    assert_eq!(s.plusd.balance(&s.minter.address), 0);
+}
+
+#[test]
+fn record_wire_in_to_the_minter_escrows() {
+    let s = setup();
+    let id = escrow(&s, 500, 1);
+    assert_eq!(s.plusd.balance(&s.minter.address), 500);
+    assert_eq!(s.minter.bank_cash(), 500);
+    assert_eq!(s.minter.wire_in(&id).status, WireInStatus::Escrowed);
+}
+
+#[test]
+fn record_wire_in_rejects_frozen_receiver() {
+    let s = setup();
+    let lp = new_lp(&s);
+    whitelist(&s, &lp, false);
+    assert_eq!(
+        s.minter
+            .try_record_wire_in(&s.mint_caller, &lp, &500, &0, &h(&s.env, 1), &zero(&s.env)),
+        Err(Ok(MinterError::ReceiverNotAuthorized.into()))
+    );
+}
+
+#[test]
+fn record_wire_in_rejects_a_receiver_without_a_plusd_trustline() {
+    let s = setup();
+    let nobody = Address::generate(&s.env);
+    assert_eq!(
+        s.minter.try_record_wire_in(
+            &s.mint_caller,
+            &nobody,
+            &500,
+            &0,
+            &h(&s.env, 1),
+            &zero(&s.env)
+        ),
+        Err(Ok(MinterError::ReceiverNotAuthorized.into()))
+    );
+}
+
+#[test]
+fn record_wire_in_rejects_a_seen_ref_hash() {
+    let s = setup();
+    escrow(&s, 500, 1);
+    assert_eq!(
+        s.minter.try_record_wire_in(
+            &s.mint_caller,
+            &s.minter.address,
+            &500,
+            &0,
+            &h(&s.env, 1),
+            &zero(&s.env)
+        ),
+        Err(Ok(MinterError::RefHashSeen.into()))
+    );
+}
+
+#[test]
+fn zero_ref_hash_is_not_deduplicated() {
+    let s = setup();
+    for _ in 0..2 {
+        s.minter.record_wire_in(
+            &s.mint_caller,
+            &s.minter.address,
+            &10,
+            &0,
+            &zero(&s.env),
+            &zero(&s.env),
+        );
+    }
+    assert_eq!(s.minter.bank_cash(), 20);
+}
+
+#[test]
+fn record_wire_in_requires_the_mint_caller_role() {
+    let s = setup();
+    let stranger = Address::generate(&s.env);
+    assert_eq!(
+        s.minter.try_record_wire_in(
+            &stranger,
+            &s.minter.address,
+            &500,
+            &0,
+            &h(&s.env, 1),
+            &zero(&s.env)
+        ),
+        Err(Ok(MinterError::Unauthorized.into()))
+    );
+}
+
+#[test]
+fn mint_budget_applies_per_tx_and_per_window() {
+    let s = setup();
+    admin_exec(
+        &s,
+        "decrease_tx_limit",
+        vec![&s.env, 1_000i128.into_val(&s.env)],
+    );
+    admin_exec(
+        &s,
+        "decrease_window_limit",
+        vec![&s.env, 1_500i128.into_val(&s.env)],
+    );
+
+    assert_eq!(
+        s.minter.try_record_wire_in(
+            &s.mint_caller,
+            &s.minter.address,
+            &1_001,
+            &0,
+            &h(&s.env, 1),
+            &zero(&s.env)
+        ),
+        Err(Ok(MinterError::ExceedsTxLimit.into()))
+    );
+    escrow(&s, 1_000, 2);
+    assert_eq!(
+        s.minter.try_record_wire_in(
+            &s.mint_caller,
+            &s.minter.address,
+            &1_000,
+            &0,
+            &h(&s.env, 3),
+            &zero(&s.env)
+        ),
+        Err(Ok(MinterError::ExceedsWindowLimit.into()))
+    );
+    // The next UTC day starts a fresh window.
+    s.env.ledger().set_timestamp(DAY);
+    escrow(&s, 1_000, 4);
+}
+
+#[test]
+fn assign_wire_in_stakes_escrow_for_lp() {
+    let s = setup();
+    let id = escrow(&s, 500, 1);
+    let lp = new_lp(&s);
+    ops(
+        &s,
+        "assign_wire_in",
+        vec![
+            &s.env,
+            id.into_val(&s.env),
+            lp.clone().into_val(&s.env),
+            h(&s.env, 7).into_val(&s.env),
+        ],
+    );
+
+    assert_eq!(s.vault.shares(&lp), 500);
+    assert_eq!(s.plusd.balance(&s.minter.address), 0);
+    let wire = s.minter.wire_in(&id);
+    assert_eq!(
+        (wire.status, wire.receiver),
+        (WireInStatus::Assigned, lp.clone())
+    );
+
+    assert_eq!(
+        ops_err(
+            &s,
+            "assign_wire_in",
+            vec![
+                &s.env,
+                id.into_val(&s.env),
+                lp.into_val(&s.env),
+                h(&s.env, 7).into_val(&s.env)
+            ]
+        ),
+        err(MinterError::WrongWireStatus)
+    );
+}
+
+#[test]
+fn return_wire_in_burns_escrow_and_takes_cash_back() {
+    let s = setup();
+    let id = escrow(&s, 500, 1);
+    ops(
+        &s,
+        "return_wire_in",
+        vec![&s.env, id.into_val(&s.env), h(&s.env, 8).into_val(&s.env)],
+    );
+
+    assert_eq!(s.plusd.balance(&s.minter.address), 0);
+    assert_eq!(s.minter.bank_cash(), 0);
+    let wire = s.minter.wire_in(&id);
+    assert_eq!(
+        (wire.status, wire.return_ref),
+        (WireInStatus::Returned, h(&s.env, 8))
+    );
+    assert_eq!(
+        ops_err(
+            &s,
+            "return_wire_in",
+            vec![&s.env, id.into_val(&s.env), h(&s.env, 9).into_val(&s.env)]
+        ),
+        err(MinterError::WrongWireStatus)
+    );
+}
+
+#[test]
+fn only_escrowed_wires_can_be_returned() {
+    let s = setup();
+    let (_, id) = wire_in_lp(&s, 500, 1);
+    assert_eq!(
+        ops_err(
+            &s,
+            "return_wire_in",
+            vec![&s.env, id.into_val(&s.env), h(&s.env, 8).into_val(&s.env)]
+        ),
+        err(MinterError::WrongWireStatus)
+    );
+}
+
+#[test]
+fn bank_cash_never_goes_below_zero() {
+    let s = setup();
+    let id = escrow(&s, 500, 1);
+    let loan_id = draw_loan(&s);
+    ops(
+        &s,
+        "disburse",
+        vec![
+            &s.env,
+            loan_id.into_val(&s.env),
+            500i128.into_val(&s.env),
+            0u64.into_val(&s.env),
+            h(&s.env, 2).into_val(&s.env),
+        ],
+    );
+    assert_eq!(s.minter.bank_cash(), 0);
+    assert_eq!(
+        ops_err(
+            &s,
+            "return_wire_in",
+            vec![&s.env, id.into_val(&s.env), h(&s.env, 3).into_val(&s.env)]
+        ),
+        err(MinterError::InsufficientBankCash)
+    );
+}
+
+// ################## LOANS ##################
+
+#[test]
+fn disburse_moves_cash_and_records_on_the_registry() {
+    let s = setup();
+    escrow(&s, 500, 1);
+    let loan_id = draw_loan(&s);
+    let entry_id = u32::try_from_val(
+        &s.env,
+        &ops(
+            &s,
+            "disburse",
+            vec![
+                &s.env,
+                loan_id.into_val(&s.env),
+                300i128.into_val(&s.env),
+                5u64.into_val(&s.env),
+                h(&s.env, 2).into_val(&s.env),
+            ],
+        ),
+    )
+    .unwrap();
+
+    assert_eq!(s.minter.bank_cash(), 200);
+    assert_eq!(s.registry.outstanding(&loan_id), 300);
+    assert_eq!(s.factory.calls(), 1);
+    let entry = s.minter.cash_entry(&entry_id);
+    assert_eq!((entry.delta, entry.reason), (-300, CashReason::Disbursed));
+}
+
+#[test]
+fn disburse_rejects_more_than_bank_cash() {
+    let s = setup();
+    escrow(&s, 100, 1);
+    let loan_id = draw_loan(&s);
+    assert_eq!(
+        ops_err(
+            &s,
+            "disburse",
+            vec![
+                &s.env,
+                loan_id.into_val(&s.env),
+                101i128.into_val(&s.env),
+                0u64.into_val(&s.env),
+                h(&s.env, 2).into_val(&s.env)
+            ]
+        ),
+        err(MinterError::InsufficientBankCash)
+    );
+}
+
+#[test]
+fn disburse_survives_a_failing_sync_debt() {
+    let s = setup();
+    escrow(&s, 500, 1);
+    let loan_id = draw_loan(&s);
+    s.factory.set_fail(&true);
+    ops(
+        &s,
+        "disburse",
+        vec![
+            &s.env,
+            loan_id.into_val(&s.env),
+            300i128.into_val(&s.env),
+            0u64.into_val(&s.env),
+            h(&s.env, 2).into_val(&s.env),
+        ],
+    );
+    assert_eq!(s.registry.outstanding(&loan_id), 300);
+    assert_eq!(s.factory.calls(), 0);
+}
+
+#[test]
+fn reverse_disburse_undoes_the_entry_once() {
+    let s = setup();
+    escrow(&s, 500, 1);
+    let loan_id = draw_loan(&s);
+    let entry_id = u32::try_from_val(
+        &s.env,
+        &ops(
+            &s,
+            "disburse",
+            vec![
+                &s.env,
+                loan_id.into_val(&s.env),
+                300i128.into_val(&s.env),
+                0u64.into_val(&s.env),
+                h(&s.env, 2).into_val(&s.env),
+            ],
+        ),
+    )
+    .unwrap();
+
+    let reverse = |amount: i128, ref_n: u8| {
+        vec![
+            &s.env,
+            loan_id.into_val(&s.env),
+            amount.into_val(&s.env),
+            h(&s.env, ref_n).into_val(&s.env),
+            entry_id.into_val(&s.env),
+        ]
+    };
+    assert_eq!(
+        ops_err(&s, "reverse_disburse", reverse(299, 3)),
+        err(MinterError::WrongEntry)
+    );
+    ops(&s, "reverse_disburse", reverse(300, 3));
+    assert_eq!(s.minter.bank_cash(), 500);
+    assert_eq!(s.registry.outstanding(&loan_id), 0);
+    assert!(s.minter.cash_entry(&entry_id).reversed);
+    assert_eq!(
+        ops_err(&s, "reverse_disburse", reverse(300, 4)),
+        err(MinterError::AlreadyReversed)
+    );
+}
+
+#[test]
+fn repay_a_live_loan_mints_interest_to_the_vault_and_fee_shares_to_treasury() {
+    let s = setup();
+    let loan_id = loan_ready_to_repay(&s);
+    let vault_before = s.plusd.balance(&s.vault_addr);
+    let bank_before = s.minter.bank_cash();
+
+    let repayment_id = do_repay(&s, loan_id, 3);
+
+    assert_eq!(s.minter.bank_cash(), bank_before + 100_000_000);
+    // 50M interest donated to the vault, 6M fees staked for the treasury.
+    assert_eq!(s.plusd.balance(&s.vault_addr), vault_before + 56_000_000);
+    assert_eq!(s.vault.shares(&s.treasury), 6_000_000);
+    assert_eq!(s.plusd.balance(&s.minter.address), 0);
+    assert_eq!(
+        s.registry.outstanding(&loan_id),
+        SENIOR_TRANCHE - 44_000_000
+    );
+
+    let rec = s.minter.repayment(&loan_id, &repayment_id);
+    assert_eq!(
+        (
+            rec.cash,
+            rec.interest_minted,
+            rec.fee_shares,
+            rec.carved_out
+        ),
+        (100_000_000, 50_000_000, 6_000_000, false)
+    );
+}
+
+#[test]
+fn repay_a_carved_out_loan_mints_interest_to_the_pocket() {
+    let s = setup();
+    let loan_id = loan_ready_to_repay(&s);
+    s.pocket.set_carved(&loan_id, &true);
+    let vault_before = s.plusd.balance(&s.vault_addr);
+
+    do_repay(&s, loan_id, 3);
+
+    assert_eq!(s.plusd.balance(&s.pocket.address), 50_000_000);
+    assert_eq!(s.pocket.released(&loan_id), Some((44_000_000, 50_000_000)));
+    assert_eq!(s.plusd.balance(&s.vault_addr), vault_before + 6_000_000);
+}
+
+#[test]
+fn repay_counts_minted_plusd_against_the_budget() {
+    let s = setup();
+    let loan_id = loan_ready_to_repay(&s);
+    admin_exec(
+        &s,
+        "decrease_tx_limit",
+        vec![&s.env, 55_999_999i128.into_val(&s.env)],
+    );
+    assert_eq!(
+        s.minter.try_repay(
+            &s.mint_caller,
+            &loan_id,
+            &repayment(),
+            &0,
+            &h(&s.env, 3),
+            &0
+        ),
+        Err(Ok(MinterError::ExceedsTxLimit.into()))
+    );
+}
+
+#[test]
+fn repay_requires_the_mint_caller_role() {
+    let s = setup();
+    let loan_id = loan_ready_to_repay(&s);
+    let stranger = Address::generate(&s.env);
+    assert_eq!(
+        s.minter
+            .try_repay(&stranger, &loan_id, &repayment(), &0, &h(&s.env, 3), &0),
+        Err(Ok(MinterError::Unauthorized.into()))
+    );
+}
+
+#[test]
+fn reverse_repay_undoes_cash_interest_and_fees() {
+    let s = setup();
+    let loan_id = loan_ready_to_repay(&s);
+    let vault_before = s.plusd.balance(&s.vault_addr);
+    let bank_before = s.minter.bank_cash();
+    let repayment_id = do_repay(&s, loan_id, 3);
+
+    let args = || {
+        vec![
+            &s.env,
+            loan_id.into_val(&s.env),
+            repayment_id.into_val(&s.env),
+            h(&s.env, 4).into_val(&s.env),
+        ]
+    };
+    ops(&s, "reverse_repay", args());
+
+    assert_eq!(s.minter.bank_cash(), bank_before);
+    assert_eq!(s.plusd.balance(&s.vault_addr), vault_before);
+    assert_eq!(s.vault.shares(&s.treasury), 0);
+    assert_eq!(s.plusd.balance(&s.minter.address), 0);
+    assert_eq!(s.registry.outstanding(&loan_id), SENIOR_TRANCHE);
+    assert!(s.minter.repayment(&loan_id, &repayment_id).reversed);
+    assert_eq!(s.minter.unabsorbed_total(), 0);
+    assert_eq!(
+        ops_err(
+            &s,
+            "reverse_repay",
+            vec![
+                &s.env,
+                loan_id.into_val(&s.env),
+                repayment_id.into_val(&s.env),
+                h(&s.env, 5).into_val(&s.env)
+            ]
+        ),
+        err(MinterError::AlreadyReversed)
+    );
+}
+
+#[test]
+fn reverse_repay_of_a_carved_out_loan_unreleases_the_pocket() {
+    let s = setup();
+    let loan_id = loan_ready_to_repay(&s);
+    s.pocket.set_carved(&loan_id, &true);
+    let repayment_id = do_repay(&s, loan_id, 3);
+    ops(
+        &s,
+        "reverse_repay",
+        vec![
+            &s.env,
+            loan_id.into_val(&s.env),
+            repayment_id.into_val(&s.env),
+            h(&s.env, 4).into_val(&s.env),
+        ],
+    );
+    assert_eq!(
+        s.pocket.unreleased(&loan_id),
+        Some((44_000_000, 50_000_000))
+    );
+}
+
+#[test]
+fn reverse_repay_counts_what_the_vault_could_not_cover() {
+    let s = setup();
+    let loan_id = loan_ready_to_repay(&s);
+    let repayment_id = do_repay(&s, loan_id, 3);
+    // The vault pays out everything but 20M before the reversal.
+    let vault_balance = s.plusd.balance(&s.vault_addr);
+    s.minter
+        .correct_vault_mint(&(vault_balance - 20_000_000), &h(&s.env, 6));
+    let before = s.minter.unabsorbed_total();
+    ops(
+        &s,
+        "reverse_repay",
+        vec![
+            &s.env,
+            loan_id.into_val(&s.env),
+            repayment_id.into_val(&s.env),
+            h(&s.env, 4).into_val(&s.env),
+        ],
+    );
+    // 6M of fee shares are burned first (20M left), then 50M interest is
+    // pulled from 14M: 36M unabsorbed.
+    assert_eq!(s.minter.unabsorbed_total() - before, 36_000_000);
+}
+
+// ################## WIRES OUT ##################
+
+#[test]
+fn wire_out_settles_and_burns() {
+    let s = setup();
+    let (lp, _) = wire_in_lp(&s, 500, 1);
+    // The LP holds shares, not PLUSD: give it PLUSD to withdraw.
+    s.env.mock_all_auths();
+    StellarAssetClient::new(&s.env, &s.plusd_addr).mint(&lp, &300);
+    let id = s.minter.request_wire_out(&lp, &300);
+    assert_eq!(s.plusd.balance(&lp), 0);
+    assert_eq!(s.plusd.balance(&s.minter.address), 300);
+
+    assert_eq!(
+        ops_err(
+            &s,
+            "settle_wire_out",
+            vec![
+                &s.env,
+                id.into_val(&s.env),
+                299i128.into_val(&s.env),
+                0u64.into_val(&s.env),
+                h(&s.env, 2).into_val(&s.env)
+            ]
+        ),
+        err(MinterError::AmountMismatch)
+    );
+    ops(
+        &s,
+        "settle_wire_out",
+        vec![
+            &s.env,
+            id.into_val(&s.env),
+            300i128.into_val(&s.env),
+            0u64.into_val(&s.env),
+            h(&s.env, 2).into_val(&s.env),
+        ],
+    );
+    assert_eq!(s.plusd.balance(&s.minter.address), 0);
+    assert_eq!(s.minter.bank_cash(), 200);
+    assert_eq!(s.minter.wire_out(&id).status, WireOutStatus::Settled);
+}
+
+#[test]
+fn wire_out_cancel_returns_plusd_unless_the_lp_is_frozen() {
+    let s = setup();
+    let lp = new_lp(&s);
+    StellarAssetClient::new(&s.env, &s.plusd_addr).mint(&lp, &300);
+    let id = s.minter.request_wire_out(&lp, &300);
+
+    whitelist(&s, &lp, false);
+    assert_eq!(
+        ops_err(&s, "cancel_wire_out", vec![&s.env, id.into_val(&s.env)]),
+        err(MinterError::LpFrozen)
+    );
+    whitelist(&s, &lp, true);
+    ops(&s, "cancel_wire_out", vec![&s.env, id.into_val(&s.env)]);
+    assert_eq!(s.plusd.balance(&lp), 300);
+    assert_eq!(s.minter.wire_out(&id).status, WireOutStatus::Cancelled);
+}
+
+#[test]
+fn request_wire_out_fails_for_a_frozen_lp() {
+    let s = setup();
+    let lp = new_lp(&s);
+    StellarAssetClient::new(&s.env, &s.plusd_addr).mint(&lp, &300);
+    whitelist(&s, &lp, false);
+    assert_eq!(
+        s.minter.try_request_wire_out(&lp, &300),
+        Err(Ok(MinterError::LpFrozen.into()))
+    );
+}
+
+// ################## RAMPS ##################
+
+fn fund_custody(s: &Setup, amount: i128) -> Address {
+    let custodian = Address::generate(&s.env);
+    StellarAssetClient::new(&s.env, &s.usdc_addr).mint(&custodian, &amount);
+    s.minter.set_custodians(&vec![&s.env, custodian.clone()]);
+    custodian
+}
+
+#[test]
+fn usdc_to_bank_ramp_books_cash_and_absorbs_the_shortfall() {
+    let s = setup();
+    wire_in_lp(&s, 500, 1);
+    fund_custody(&s, 1_000);
+    let id = u32::try_from_val(
+        &s.env,
+        &ops(
+            &s,
+            "open_ramp",
+            vec![
+                &s.env,
+                RampDirection::UsdcToBank.into_val(&s.env),
+                400i128.into_val(&s.env),
+                h(&s.env, 2).into_val(&s.env),
+            ],
+        ),
+    )
+    .unwrap();
+    assert_eq!(s.minter.in_flight(), 400);
+
+    ops(
+        &s,
+        "close_ramp",
+        vec![
+            &s.env,
+            id.into_val(&s.env),
+            390i128.into_val(&s.env),
+            h(&s.env, 3).into_val(&s.env),
+        ],
+    );
+    assert_eq!(s.minter.in_flight(), 0);
+    assert_eq!(s.minter.bank_cash(), 500 + 390);
+    // 10 lost: pulled from the vault and burned.
+    assert_eq!(s.plusd.balance(&s.vault_addr), 490);
+    assert_eq!(s.minter.unabsorbed_total(), 0);
+    assert!(s.minter.ramp(&id).closed);
+}
+
+#[test]
+fn usdc_to_bank_ramp_needs_the_custody_usdc() {
+    let s = setup();
+    fund_custody(&s, 100);
+    assert_eq!(
+        ops_err(
+            &s,
+            "open_ramp",
+            vec![
+                &s.env,
+                RampDirection::UsdcToBank.into_val(&s.env),
+                101i128.into_val(&s.env),
+                h(&s.env, 2).into_val(&s.env)
+            ]
+        ),
+        err(MinterError::InsufficientCustody)
+    );
+}
+
+#[test]
+fn bank_to_usdc_ramp_moves_cash_into_flight_and_back_out() {
+    let s = setup();
+    wire_in_lp(&s, 500, 1);
+    let id = u32::try_from_val(
+        &s.env,
+        &ops(
+            &s,
+            "open_ramp",
+            vec![
+                &s.env,
+                RampDirection::BankToUsdc.into_val(&s.env),
+                400i128.into_val(&s.env),
+                h(&s.env, 2).into_val(&s.env),
+            ],
+        ),
+    )
+    .unwrap();
+    assert_eq!((s.minter.bank_cash(), s.minter.in_flight()), (100, 400));
+
+    ops(
+        &s,
+        "close_ramp",
+        vec![
+            &s.env,
+            id.into_val(&s.env),
+            400i128.into_val(&s.env),
+            h(&s.env, 3).into_val(&s.env),
+        ],
+    );
+    assert_eq!((s.minter.bank_cash(), s.minter.in_flight()), (100, 0));
+    assert_eq!(
+        ops_err(
+            &s,
+            "close_ramp",
+            vec![
+                &s.env,
+                id.into_val(&s.env),
+                400i128.into_val(&s.env),
+                h(&s.env, 4).into_val(&s.env)
+            ]
+        ),
+        err(MinterError::RampClosed)
+    );
+}
+
+#[test]
+fn close_ramp_rejects_more_than_the_ramp_amount() {
+    let s = setup();
+    wire_in_lp(&s, 500, 1);
+    let id = u32::try_from_val(
+        &s.env,
+        &ops(
+            &s,
+            "open_ramp",
+            vec![
+                &s.env,
+                RampDirection::BankToUsdc.into_val(&s.env),
+                400i128.into_val(&s.env),
+                h(&s.env, 2).into_val(&s.env),
+            ],
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        ops_err(
+            &s,
+            "close_ramp",
+            vec![
+                &s.env,
+                id.into_val(&s.env),
+                401i128.into_val(&s.env),
+                h(&s.env, 3).into_val(&s.env)
+            ]
+        ),
+        err(MinterError::ReceivedExceedsAmount)
+    );
+}
+
+// ################## CASH ##################
+
+#[test]
+fn record_income_mints_into_the_vault() {
+    let s = setup();
+    s.minter
+        .record_income(&s.mint_caller, &700, &0, &h(&s.env, 1));
+    assert_eq!(s.minter.bank_cash(), 700);
+    assert_eq!(s.plusd.balance(&s.vault_addr), 700);
+    assert_eq!(s.minter.cash_entry(&0).reason, CashReason::Income);
+}
+
+#[test]
+fn record_expense_takes_cash_and_burns_from_the_vault() {
+    let s = setup();
+    wire_in_lp(&s, 500, 1);
+    ops(
+        &s,
+        "record_expense",
+        vec![
+            &s.env,
+            40i128.into_val(&s.env),
+            0u64.into_val(&s.env),
+            h(&s.env, 2).into_val(&s.env),
+        ],
+    );
+    assert_eq!(s.minter.bank_cash(), 460);
+    assert_eq!(s.plusd.balance(&s.vault_addr), 460);
+}
+
+#[test]
+fn absorbing_more_than_the_vault_holds_is_tracked_as_unabsorbed() {
+    let s = setup();
+    wire_in_lp(&s, 100, 1);
+    s.minter
+        .record_income(&s.mint_caller, &100, &0, &h(&s.env, 2));
+    // 200 of bank cash, 200 in the vault; pretend the vault lost 150.
+    s.minter.correct_vault_mint(&150, &h(&s.env, 3));
+    ops(
+        &s,
+        "record_expense",
+        vec![
+            &s.env,
+            100i128.into_val(&s.env),
+            0u64.into_val(&s.env),
+            h(&s.env, 4).into_val(&s.env),
+        ],
+    );
+    assert_eq!(s.plusd.balance(&s.vault_addr), 0);
+    assert_eq!(s.minter.unabsorbed_total(), 50);
+}
+
+#[test]
+fn record_correction_is_signed_and_bounded_by_zero() {
+    let s = setup();
+    escrow(&s, 100, 1);
+    let loan_id = draw_loan(&s);
+    let entry_id = u32::try_from_val(
+        &s.env,
+        &ops(
+            &s,
+            "disburse",
+            vec![
+                &s.env,
+                loan_id.into_val(&s.env),
+                10i128.into_val(&s.env),
+                0u64.into_val(&s.env),
+                h(&s.env, 2).into_val(&s.env),
+            ],
+        ),
+    )
+    .unwrap();
+
+    ops(
+        &s,
+        "record_correction",
+        vec![
+            &s.env,
+            25i128.into_val(&s.env),
+            h(&s.env, 3).into_val(&s.env),
+            entry_id.into_val(&s.env),
+        ],
+    );
+    assert_eq!(s.minter.bank_cash(), 115);
+    assert_eq!(
+        ops_err(
+            &s,
+            "record_correction",
+            vec![
+                &s.env,
+                (-116i128).into_val(&s.env),
+                h(&s.env, 3).into_val(&s.env),
+                entry_id.into_val(&s.env)
+            ]
+        ),
+        err(MinterError::InsufficientBankCash)
+    );
+    assert_eq!(
+        ops_err(
+            &s,
+            "record_correction",
+            vec![
+                &s.env,
+                1i128.into_val(&s.env),
+                h(&s.env, 3).into_val(&s.env),
+                99u32.into_val(&s.env)
+            ]
+        ),
+        err(MinterError::NonExistentCashEntry)
+    );
+}
+
+#[test]
+fn correct_vault_mint_pulls_and_burns() {
+    let s = setup();
+    wire_in_lp(&s, 500, 1);
+    s.minter.correct_vault_mint(&120, &h(&s.env, 2));
+    assert_eq!(s.plusd.balance(&s.vault_addr), 380);
+    assert_eq!(s.minter.bank_cash(), 500);
+}
+
+// ################## VIEWS / PAUSE ##################
+
+#[test]
+fn total_assets_sums_custody_bank_flight_and_outstanding() {
+    let s = setup();
+    wire_in_lp(&s, 1_000, 1);
+    let custodian = fund_custody(&s, 300);
+    let loan_id = draw_loan(&s);
+    ops(
+        &s,
+        "disburse",
+        vec![
+            &s.env,
+            loan_id.into_val(&s.env),
+            200i128.into_val(&s.env),
+            0u64.into_val(&s.env),
+            h(&s.env, 2).into_val(&s.env),
+        ],
+    );
+    ops(
+        &s,
+        "open_ramp",
+        vec![
+            &s.env,
+            RampDirection::BankToUsdc.into_val(&s.env),
+            100i128.into_val(&s.env),
+            h(&s.env, 3).into_val(&s.env),
+        ],
+    );
+
+    let pool = s.minter.pool_state();
+    assert_eq!(pool.custody, vec![&s.env, (custodian, 300)]);
+    assert!(!pool.read_failed);
+    // bank 700, in flight 100, outstanding 200, custody 300.
+    assert_eq!(
+        (
+            pool.bank_cash,
+            pool.in_flight,
+            pool.outstanding_total,
+            pool.total_assets
+        ),
+        (700, 100, 200, 1_300)
+    );
+    assert_eq!(s.minter.total_assets(), 1_300);
+    s.minter.snapshot();
+}
+
+#[test]
+fn paused_minter_blocks_intake_but_not_reversals() {
+    let s = setup();
+    let id = escrow(&s, 500, 1);
+    ops(&s, "pause", vec![&s.env, s.ops.clone().into_val(&s.env)]);
+
+    assert_eq!(
+        s.minter.try_record_wire_in(
+            &s.mint_caller,
+            &s.minter.address,
+            &1,
+            &0,
+            &h(&s.env, 2),
+            &zero(&s.env)
+        ),
+        Err(Ok(PausableError::EnforcedPause.into()))
+    );
+    assert_eq!(
+        s.minter
+            .try_record_income(&s.mint_caller, &1, &0, &h(&s.env, 3)),
+        Err(Ok(PausableError::EnforcedPause.into()))
+    );
+    ops(
+        &s,
+        "return_wire_in",
+        vec![&s.env, id.into_val(&s.env), h(&s.env, 4).into_val(&s.env)],
+    );
+    assert_eq!(s.minter.bank_cash(), 0);
+}

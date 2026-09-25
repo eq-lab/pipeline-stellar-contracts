@@ -803,7 +803,7 @@ fn liquidate_reduces_quantity_and_records_sale() {
         ],
     );
     let sale_id = u32::try_from_val(e, &ret).unwrap();
-    assert_eq!(sale_id, 0);
+    assert_eq!(sale_id, 1);
 
     let lot = s.registry.lot(&loan_id, &lot_id);
     assert_eq!(lot.quantity, 0);

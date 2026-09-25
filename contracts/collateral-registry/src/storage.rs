@@ -47,11 +47,12 @@ fn set_next_lot_id(e: &Env, loan_id: u32, id: u32) {
         .set(&DataKey::NextLotId(loan_id), &id);
 }
 
+/// Sale ids start at 1: the minter uses `sale_id = 0` for "not a sale".
 pub fn next_sale_id(e: &Env, loan_id: u32) -> u32 {
     e.storage()
         .instance()
         .get(&DataKey::NextSaleId(loan_id))
-        .unwrap_or(0)
+        .unwrap_or(1)
 }
 
 fn set_next_sale_id(e: &Env, loan_id: u32, id: u32) {
