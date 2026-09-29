@@ -22,36 +22,69 @@ const DEFAULT_METADATA_URI: &str = "metadata uri";
 const DEFAULT_MAX_FEE_BPS: u32 = 2_000;
 const DEFAULT_MAX_RESIDUAL: u128 = 1_000;
 
-// ################## MOCK sPLUSD ##################
+// ################## MOCK sPLUSD / POCKET ##################
+
+// Both mocks cover all but a configured `shortfall` of each request, and
+// count their calls.
+
+fn covered(e: &Env, amount: i128) -> i128 {
+    let shortfall: i128 = e
+        .storage()
+        .instance()
+        .get(&symbol_short!("short"))
+        .unwrap_or(0);
+    let calls: u32 = e
+        .storage()
+        .instance()
+        .get(&symbol_short!("calls"))
+        .unwrap_or(0);
+    e.storage()
+        .instance()
+        .set(&symbol_short!("calls"), &(calls + 1));
+    amount - shortfall.min(amount)
+}
 
 #[contract]
 struct MockStakedPlusd;
 
 #[contractimpl]
 impl MockStakedPlusd {
-    pub fn __constructor(e: &Env, unabsorbed_amount: u128) {
-        e.storage()
-            .instance()
-            .set(&symbol_short!("unabs"), &unabsorbed_amount);
+    pub fn __constructor(e: &Env, shortfall: i128) {
+        e.storage().instance().set(&symbol_short!("short"), &shortfall);
     }
 
-    pub fn absorb(e: &Env, amount: u128) -> (u128, u128) {
-        let configured: u128 = e
-            .storage()
+    pub fn carve_out(e: &Env, _caller: Address, _loan_id: u32, amount: i128) -> i128 {
+        covered(e, amount)
+    }
+
+    pub fn calls(e: &Env) -> u32 {
+        e.storage()
             .instance()
-            .get(&symbol_short!("unabs"))
-            .unwrap_or(0);
-        let unabsorbed = if configured > amount {
-            amount
-        } else {
-            configured
-        };
-        (amount - unabsorbed, unabsorbed)
+            .get(&symbol_short!("calls"))
+            .unwrap_or(0)
     }
 }
 
-fn deploy_mock_staked_plusd(e: &Env, unabsorbed_amount: u128) -> Address {
-    e.register(MockStakedPlusd, (unabsorbed_amount,))
+#[contract]
+struct MockPocket;
+
+#[contractimpl]
+impl MockPocket {
+    pub fn __constructor(e: &Env, shortfall: i128) {
+        e.storage().instance().set(&symbol_short!("short"), &shortfall);
+    }
+
+    pub fn burn(e: &Env, _loan_id: u32, amount: i128) -> i128 {
+        covered(e, amount)
+    }
+}
+
+fn deploy_mock_staked_plusd(e: &Env, shortfall: i128) -> Address {
+    e.register(MockStakedPlusd, (shortfall,))
+}
+
+fn deploy_mock_pocket(e: &Env, shortfall: i128) -> Address {
+    e.register(MockPocket, (shortfall,))
 }
 
 struct Setup<'a> {
@@ -98,7 +131,6 @@ fn setup<'a>() -> Setup<'a> {
             Symbol::new(&env, "rollover"),
             Symbol::new(&env, "amend_economics"),
             Symbol::new(&env, "set_default"),
-            Symbol::new(&env, "provision"),
             Symbol::new(&env, "write_down"),
             Symbol::new(&env, "adjust_interest"),
             Symbol::new(&env, "cure"),
@@ -142,6 +174,13 @@ fn setup<'a>() -> Setup<'a> {
         &registry.address,
         &Symbol::new(e, "set_staked_plusd"),
         &vec![e, mock_staked_plusd.into_val(e)],
+        &admin,
+    );
+    let mock_pocket = deploy_mock_pocket(&env, 0);
+    access_manager.execute(
+        &registry.address,
+        &Symbol::new(e, "set_pocket"),
+        &vec![e, mock_pocket.into_val(e)],
         &admin,
     );
 
@@ -749,40 +788,6 @@ fn record_payment_on_default_allows_recovery_and_rejects_fees() {
 }
 
 #[test]
-fn record_payment_on_default_clamps_provision_to_outstanding() {
-    let s = setup();
-    let loan_id = draw_default_loan(&s);
-    disburse_full(&s, loan_id);
-    exec_via_access_manager(
-        &s,
-        &s.servicer,
-        "set_default",
-        vec![&s.env, loan_id.into_val(&s.env)],
-    );
-    exec_via_access_manager(
-        &s,
-        &s.servicer,
-        "provision",
-        vec![
-            &s.env,
-            loan_id.into_val(&s.env),
-            DEFAULT_SENIOR_TRANCHE.into_val(&s.env),
-        ],
-    );
-    assert_eq!(s.registry.provisions_total(), DEFAULT_SENIOR_TRANCHE);
-
-    let recovery_amount = DEFAULT_SENIOR_TRANCHE - 1;
-    let mut recovery = default_repayment();
-    recovery.senior_principal_repaid = recovery_amount;
-    recovery.offtaker_received = recovery_amount;
-    s.registry.record_payment(&loan_id, &recovery);
-
-    // Outstanding dropped to 1; provision (was full tranche) clamps down to it.
-    assert_eq!(s.registry.mutable_loan_data(&loan_id).provision, 1);
-    assert_eq!(s.registry.provisions_total(), 1);
-}
-
-#[test]
 fn unrecord_payment_reverses_state() {
     let s = setup();
     let loan_id = draw_default_loan(&s);
@@ -823,88 +828,78 @@ fn unrecord_payment_rejects_double_reversal() {
     );
 }
 
-// ################## default / provision / write_down / cure ##################
+// ################## default / write_down / cure ##################
 
 #[test]
-fn set_default_then_cure_requires_zero_provision() {
+fn set_default_carves_out_outstanding() {
     let s = setup();
     let loan_id = draw_default_loan(&s);
     disburse_full(&s, loan_id);
     let e = &s.env;
 
     exec_via_access_manager(&s, &s.servicer, "set_default", vec![e, loan_id.into_val(e)]);
+
+    let money = s.registry.loan_money(&loan_id);
+    assert_eq!(s.registry.status(&loan_id), LoanStatus::Default);
+    assert!(money.carved_out);
+    // Nothing leaves outstanding: the PLUSD moves, the claim stays.
+    assert_eq!(money.outstanding, DEFAULT_SENIOR_TRANCHE);
+    assert_eq!(s.registry.outstanding_total(), DEFAULT_SENIOR_TRANCHE);
+    assert_eq!(s.registry.unabsorbed_total(), 0);
     assert_eq!(
-        s.registry.mutable_loan_data(&loan_id).status,
-        LoanStatus::Default
+        MockStakedPlusdClient::new(e, &s.registry.staked_plusd()).calls(),
+        1
     );
+}
 
-    exec_via_access_manager(
-        &s,
-        &s.servicer,
-        "provision",
-        vec![e, loan_id.into_val(e), 1_000u128.into_val(e)],
-    );
-    let result = s.access_manager.try_execute(
-        &s.registry.address,
-        &Symbol::new(e, "cure"),
-        &vec![e, loan_id.into_val(e)],
-        &s.servicer,
-    );
-    assert!(result.is_err());
+#[test]
+fn set_default_tracks_what_the_vault_could_not_move() {
+    let s = setup();
+    let loan_id = draw_default_loan(&s);
+    disburse_full(&s, loan_id);
+    let e = &s.env;
 
-    exec_via_access_manager(
-        &s,
-        &s.servicer,
-        "provision",
-        vec![e, loan_id.into_val(e), 0u128.into_val(e)],
-    );
+    let short_vault = deploy_mock_staked_plusd(e, 1_000_000);
+    exec_via_access_manager(&s, &s.admin, "set_staked_plusd", vec![e, short_vault.into_val(e)]);
+    exec_via_access_manager(&s, &s.servicer, "set_default", vec![e, loan_id.into_val(e)]);
+
+    assert_eq!(s.registry.unabsorbed_total(), 1_000_000);
+}
+
+#[test]
+fn cure_keeps_pocket_and_redefault_does_not_carve_again() {
+    let s = setup();
+    let loan_id = draw_default_loan(&s);
+    s.registry.disburse(&loan_id, &(DEFAULT_SENIOR_TRANCHE / 2));
+    let e = &s.env;
+
+    exec_via_access_manager(&s, &s.servicer, "set_default", vec![e, loan_id.into_val(e)]);
     exec_via_access_manager(&s, &s.servicer, "cure", vec![e, loan_id.into_val(e)]);
+    assert_eq!(s.registry.status(&loan_id), LoanStatus::WatchList);
+    assert!(s.registry.loan_money(&loan_id).carved_out);
+
+    // No new money into a loan whose PLUSD sits in a pocket.
     assert_eq!(
-        s.registry.mutable_loan_data(&loan_id).status,
-        LoanStatus::WatchList
+        s.registry.try_disburse(&loan_id, &1),
+        Err(Ok(LoanRegistryError::CarvedOut.into()))
     );
-    // A cured loan can be defaulted again.
+
+    // A cured loan can be defaulted again; its pocket is reused.
     exec_via_access_manager(&s, &s.servicer, "set_default", vec![e, loan_id.into_val(e)]);
+    assert_eq!(s.registry.status(&loan_id), LoanStatus::Default);
     assert_eq!(
-        s.registry.mutable_loan_data(&loan_id).status,
-        LoanStatus::Default
+        MockStakedPlusdClient::new(e, &s.registry.staked_plusd()).calls(),
+        1
     );
 }
 
 #[test]
-fn provision_rejects_exceeding_outstanding() {
+fn write_down_reduces_outstanding_and_burns_from_pocket() {
     let s = setup();
     let loan_id = draw_default_loan(&s);
     disburse_full(&s, loan_id);
     let e = &s.env;
     exec_via_access_manager(&s, &s.servicer, "set_default", vec![e, loan_id.into_val(e)]);
-
-    let result = s.access_manager.try_execute(
-        &s.registry.address,
-        &Symbol::new(e, "provision"),
-        &vec![
-            e,
-            loan_id.into_val(e),
-            (DEFAULT_SENIOR_TRANCHE + 1).into_val(e),
-        ],
-        &s.servicer,
-    );
-    assert!(result.is_err());
-}
-
-#[test]
-fn write_down_reduces_outstanding_and_provision_and_absorbs() {
-    let s = setup();
-    let loan_id = draw_default_loan(&s);
-    disburse_full(&s, loan_id);
-    let e = &s.env;
-    exec_via_access_manager(&s, &s.servicer, "set_default", vec![e, loan_id.into_val(e)]);
-    exec_via_access_manager(
-        &s,
-        &s.servicer,
-        "provision",
-        vec![e, loan_id.into_val(e), 5_000_000u128.into_val(e)],
-    );
 
     exec_via_access_manager(
         &s,
@@ -913,15 +908,16 @@ fn write_down_reduces_outstanding_and_provision_and_absorbs() {
         vec![e, loan_id.into_val(e), 3_000_000u128.into_val(e)],
     );
 
-    let mutable = s.registry.mutable_loan_data(&loan_id);
-    assert_eq!(mutable.written_down, 3_000_000);
-    assert_eq!(mutable.provision, 2_000_000); // 5M - min(5M, 3M)
+    assert_eq!(s.registry.mutable_loan_data(&loan_id).written_down, 3_000_000);
     assert_eq!(
         s.registry.outstanding(&loan_id),
         DEFAULT_SENIOR_TRANCHE - 3_000_000
     );
-    assert_eq!(s.registry.provisions_total(), 2_000_000);
-    assert_eq!(s.registry.unabsorbed_total(), 0); // mock fully absorbs
+    assert_eq!(
+        s.registry.outstanding_total(),
+        DEFAULT_SENIOR_TRANCHE - 3_000_000
+    );
+    assert_eq!(s.registry.unabsorbed_total(), 0); // mock pocket burns it all
 }
 
 #[test]
@@ -931,9 +927,9 @@ fn write_down_tracks_unabsorbed_total() {
     disburse_full(&s, loan_id);
     let e = &s.env;
 
-    // Reconfigure sPLUSD to leave 1M unabsorbed per write-down.
-    let leaky = deploy_mock_staked_plusd(&s.env, 1_000_000);
-    exec_via_access_manager(&s, &s.admin, "set_staked_plusd", vec![e, leaky.into_val(e)]);
+    // The pocket holds 1M less than each write-down asks to burn.
+    let short_pocket = deploy_mock_pocket(&s.env, 1_000_000);
+    exec_via_access_manager(&s, &s.admin, "set_pocket", vec![e, short_pocket.into_val(e)]);
 
     exec_via_access_manager(&s, &s.servicer, "set_default", vec![e, loan_id.into_val(e)]);
     exec_via_access_manager(
@@ -1103,7 +1099,7 @@ fn close_loan_rejects_residual_above_max() {
 }
 
 #[test]
-fn close_defaulted_requires_zero_outstanding_and_provision() {
+fn close_defaulted_requires_zero_outstanding() {
     let s = setup();
     let loan_id = draw_default_loan(&s);
     disburse_full(&s, loan_id);
@@ -1125,7 +1121,6 @@ fn close_defaulted_requires_zero_outstanding_and_provision() {
         vec![e, loan_id.into_val(e), DEFAULT_SENIOR_TRANCHE.into_val(e)],
     );
     assert_eq!(s.registry.outstanding(&loan_id), 0);
-    assert_eq!(s.registry.mutable_loan_data(&loan_id).provision, 0);
 
     exec_via_access_manager(
         &s,

@@ -25,10 +25,16 @@ use storage as store;
 #[cfg(test)]
 mod test;
 
-/// Fixed-point scale for monetary amounts and rates (1 = 1e6).
+/// Fixed-point scale for interest rates only (1 = 1e6). Money and
+/// quantities are 7 decimals (the PLUSD / SAC scale), unrelated to this.
 pub const ONE: u128 = 1_000_000;
 /// Seconds in a (365.25-day) year, used to pro-rate interest.
 pub const YEAR: u128 = 31_557_600;
+
+/// PLUSD amounts are `i128`; loan money here is `u128`.
+fn to_i128(e: &Env, amount: u128) -> i128 {
+    i128::try_from(amount).unwrap_or_else(|_| panic_with_error!(e, LoanRegistryError::InvalidAmount))
+}
 
 #[contract]
 pub struct LoanRegistry;
@@ -87,7 +93,7 @@ impl LoanRegistry {
                 disbursed: 0,
                 repaid: 0,
                 written_down: 0,
-                provision: 0,
+                carved_out: false,
                 interest_adjustment: 0,
             },
         );
@@ -167,6 +173,9 @@ impl LoanRegistry {
             &LoanStatus::Approved,
             &LoanStatus::WatchList,
         );
+        if mutable.carved_out {
+            panic_with_error!(e, LoanRegistryError::CarvedOut);
+        }
 
         if mutable.disbursed + amount > store::get_immutable(e, loan_id).original_senior_tranche {
             panic_with_error!(e, LoanRegistryError::DisbursementExceedsTranche);
@@ -264,14 +273,6 @@ impl LoanRegistry {
 
         let mut mutable = store::get_mutable(e, loan_id);
         mutable.repaid += repayment.senior_principal_repaid;
-
-        if mutable.status == LoanStatus::Default {
-            let outstanding = mutable.disbursed - mutable.repaid - mutable.written_down;
-            if mutable.provision > outstanding {
-                store::adjust_provisions_total(e, mutable.provision, outstanding);
-                mutable.provision = outstanding;
-            }
-        }
 
         let repayment_id = mutable.next_repayment_id;
         mutable.next_repayment_id += 1;
@@ -403,7 +404,11 @@ impl LoanRegistry {
         .publish(e);
     }
 
-    /// Moves a `Performing`/`WatchList` loan into `Default`.
+    /// Moves a `Performing`/`WatchList` loan into `Default`. The first time
+    /// only, carves the loan's outstanding out of the vault into its pocket
+    /// (owned by the share holders of the ledger before this one); whatever
+    /// the vault cannot cover is added to `unabsorbed_total`. A cured loan
+    /// defaulted again keeps its original pocket.
     #[only_owner]
     #[when_not_paused]
     pub fn set_default(e: &Env, loan_id: u32) {
@@ -418,47 +423,35 @@ impl LoanRegistry {
             &LoanStatus::WatchList,
         );
 
+        let outstanding = store::outstanding(e, loan_id);
+        let first_default = !mutable.carved_out;
         mutable.status = LoanStatus::Default;
+        mutable.carved_out = true;
         store::set_mutable(e, loan_id, &mutable);
+
+        let moved = if first_default {
+            let moved = Self::carve_out(e, loan_id, outstanding);
+            store::increase_unabsorbed_total(e, outstanding - moved);
+            moved
+        } else {
+            0
+        };
 
         event::StatusUpdated {
             loan_id,
             new_status: LoanStatus::Default,
         }
         .publish(e);
-        event::LoanDefaulted { loan_id }.publish(e);
-    }
-
-    /// Sets a defaulted loan's expected-loss provision to `amount`.
-    #[only_owner]
-    #[when_not_paused]
-    pub fn provision(e: &Env, loan_id: u32, amount: u128) {
-        extend_instance(e);
-        store::ensure_loan_exists(e, loan_id);
-
-        let mut mutable = store::get_mutable(e, loan_id);
-        if mutable.status != LoanStatus::Default {
-            panic_with_error!(e, LoanRegistryError::WrongCurrentStatus);
-        }
-        if amount > store::outstanding(e, loan_id) {
-            panic_with_error!(e, LoanRegistryError::AmountExceedsOutstanding);
-        }
-
-        let old = mutable.provision;
-        mutable.provision = amount;
-        store::set_mutable(e, loan_id, &mutable);
-        store::adjust_provisions_total(e, old, amount);
-
-        event::Provisioned {
+        event::LoanDefaulted {
             loan_id,
-            old,
-            new: amount,
+            outstanding,
+            moved,
         }
         .publish(e);
     }
 
     /// Writes down `amount` of a defaulted loan's outstanding balance,
-    /// absorbing the loss through sPLUSD. No cash moves.
+    /// burning it from the loan's pocket. No cash moves.
     #[only_owner]
     #[when_not_paused]
     pub fn write_down(e: &Env, loan_id: u32, amount: u128) {
@@ -480,18 +473,11 @@ impl LoanRegistry {
 
         let mut mutable = store::get_mutable(e, loan_id);
         mutable.written_down += amount;
-        let old_provision = mutable.provision;
-        let reduction = if amount < old_provision {
-            amount
-        } else {
-            old_provision
-        };
-        mutable.provision -= reduction;
         store::set_mutable(e, loan_id, &mutable);
-        store::adjust_provisions_total(e, old_provision, mutable.provision);
         store::decrease_outstanding_total(e, amount);
 
-        let (burned, unabsorbed) = Self::absorb_loss(e, amount);
+        let burned = Self::pocket_burn(e, loan_id, amount);
+        let unabsorbed = amount - burned;
         store::increase_unabsorbed_total(e, unabsorbed);
 
         let outstanding = store::outstanding(e, loan_id);
@@ -532,8 +518,8 @@ impl LoanRegistry {
         .publish(e);
     }
 
-    /// Cures a defaulted loan back to `WatchList`. Requires a zero
-    /// provision.
+    /// Cures a defaulted loan back to `WatchList`. The pocket stays open:
+    /// every later repayment of this loan still goes to it.
     #[only_owner]
     #[when_not_paused]
     pub fn cure(e: &Env, loan_id: u32) {
@@ -543,9 +529,6 @@ impl LoanRegistry {
         let mut mutable = store::get_mutable(e, loan_id);
         if mutable.status != LoanStatus::Default {
             panic_with_error!(e, LoanRegistryError::WrongCurrentStatus);
-        }
-        if mutable.provision != 0 {
-            panic_with_error!(e, LoanRegistryError::ProvisionNotZero);
         }
 
         mutable.status = LoanStatus::WatchList;
@@ -617,8 +600,8 @@ impl LoanRegistry {
         event::LoanClosed { loan_id, reason }.publish(e);
     }
 
-    /// Closes a defaulted loan once its outstanding balance and provision
-    /// have both been brought to zero, waiving any residual interest.
+    /// Closes a defaulted loan once its outstanding balance has been brought
+    /// to zero, waiving any residual interest.
     #[only_owner]
     #[when_not_paused]
     pub fn close_defaulted(e: &Env, loan_id: u32, reason: ClosureReason) {
@@ -637,9 +620,6 @@ impl LoanRegistry {
         }
         if store::outstanding(e, loan_id) != 0 {
             panic_with_error!(e, LoanRegistryError::OutstandingNotZero);
-        }
-        if mutable.provision != 0 {
-            panic_with_error!(e, LoanRegistryError::ProvisionNotZero);
         }
 
         let waived = store::accrued_interest(e, loan_id);
@@ -691,6 +671,13 @@ impl LoanRegistry {
             staked_plusd: new_staked_plusd,
         }
         .publish(e);
+    }
+
+    #[only_owner]
+    pub fn set_pocket(e: &Env, new_pocket: Address) {
+        extend_instance(e);
+        store::set_pocket(e, &new_pocket);
+        event::PocketSet { pocket: new_pocket }.publish(e);
     }
 
     #[only_owner]
@@ -747,6 +734,10 @@ impl LoanRegistry {
         store::get_epoch(e, loan_id, epoch_id)
     }
 
+    pub fn status(e: &Env, loan_id: u32) -> LoanStatus {
+        store::get_mutable(e, loan_id).status
+    }
+
     pub fn outstanding(e: &Env, loan_id: u32) -> u128 {
         store::ensure_loan_exists(e, loan_id);
         store::outstanding(e, loan_id)
@@ -767,17 +758,13 @@ impl LoanRegistry {
             repaid: mutable.repaid,
             written_down: mutable.written_down,
             outstanding: store::outstanding(e, loan_id),
-            provision: mutable.provision,
             accrued_interest: store::accrued_interest(e, loan_id),
+            carved_out: mutable.carved_out,
         }
     }
 
     pub fn outstanding_total(e: &Env) -> u128 {
         store::outstanding_total(e)
-    }
-
-    pub fn provisions_total(e: &Env) -> u128 {
-        store::provisions_total(e)
     }
 
     pub fn unabsorbed_total(e: &Env) -> u128 {
@@ -796,6 +783,10 @@ impl LoanRegistry {
         store::staked_plusd(e)
     }
 
+    pub fn pocket(e: &Env) -> Address {
+        store::pocket(e)
+    }
+
     pub fn max_fee_bps(e: &Env) -> u32 {
         store::max_fee_bps(e)
     }
@@ -809,14 +800,39 @@ impl LoanRegistry {
     // Cross-contract calls live in their own methods so they are easy to stub
     // or rewire when the counterpart contract changes.
 
-    /// Asks sPLUSD to absorb `amount` of loss; returns `(burned, unabsorbed)`.
-    /// `sPLUSD.absorb` is not implemented in `staked-pipeline-usd` yet.
-    fn absorb_loss(e: &Env, amount: u128) -> (u128, u128) {
-        e.invoke_contract(
+    /// `sPLUSD.carve_out(caller, loan_id, amount) -> moved`: moves up to
+    /// `amount` of the vault's PLUSD into the loan's pocket and opens it.
+    fn carve_out(e: &Env, loan_id: u32, amount: u128) -> u128 {
+        let moved: i128 = e.invoke_contract(
             &store::staked_plusd(e),
-            &Symbol::new(e, "absorb"),
-            vec![e, amount.into_val(e)],
-        )
+            &Symbol::new(e, "carve_out"),
+            vec![
+                e,
+                e.current_contract_address().into_val(e),
+                loan_id.into_val(e),
+                to_i128(e, amount).into_val(e),
+            ],
+        );
+        Self::reported_within(e, moved, amount)
+    }
+
+    /// `Pocket.burn(loan_id, amount) -> burned`: burns up to `amount` of the
+    /// PLUSD the loan's pocket still holds.
+    fn pocket_burn(e: &Env, loan_id: u32, amount: u128) -> u128 {
+        let burned: i128 = e.invoke_contract(
+            &store::pocket(e),
+            &Symbol::new(e, "burn"),
+            vec![e, loan_id.into_val(e), to_i128(e, amount).into_val(e)],
+        );
+        Self::reported_within(e, burned, amount)
+    }
+
+    /// A counterpart's reported amount, checked to lie in `0..=requested`.
+    fn reported_within(e: &Env, reported: i128, requested: u128) -> u128 {
+        match u128::try_from(reported) {
+            Ok(v) if v <= requested => v,
+            _ => panic_with_error!(e, LoanRegistryError::CounterpartOverreported),
+        }
     }
 
     fn require_status_range(e: &Env, status: &LoanStatus, min: &LoanStatus, max: &LoanStatus) {

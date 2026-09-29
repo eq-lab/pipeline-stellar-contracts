@@ -1,7 +1,6 @@
-//! Every cross-contract call the minter makes, in one place. Counterparts
-//! that don't exist yet (`sPLUSD.pull` / `burn_shares`, the Pocket, the
-//! factory's `sync_debt`) are called here through assumed interfaces, so
-//! adjusting them later touches this file only.
+//! Every cross-contract call the minter makes, in one place. The one
+//! counterpart that doesn't exist yet (the factory's `sync_debt`) is called
+//! through an assumed interface, so adjusting it later touches this file only.
 use soroban_sdk::{
     auth::{ContractContext, InvokerContractAuthEntry, SubContractInvocation},
     panic_with_error,
@@ -109,23 +108,32 @@ pub fn vault_deposit(e: &Env, amount: i128, receiver: &Address) -> i128 {
     )
 }
 
-/// Assumed: `sPLUSD.pull(amount) -> pulled`. Moves up to `amount` of the
+/// `sPLUSD.pull(caller, amount) -> pulled`. Moves up to `amount` of the
 /// vault's PLUSD to this contract and returns what it could.
 pub fn vault_pull(e: &Env, amount: i128) -> i128 {
     e.invoke_contract(
         &store::staked_plusd(e),
         &Symbol::new(e, "pull"),
-        vec![e, amount.into_val(e)],
+        vec![
+            e,
+            e.current_contract_address().into_val(e),
+            amount.into_val(e),
+        ],
     )
 }
 
-/// Assumed: `sPLUSD.burn_shares(owner, shares) -> assets`. Burns `owner`'s
+/// `sPLUSD.burn_shares(caller, owner, shares) -> assets`. Burns `owner`'s
 /// shares and moves the PLUSD they were worth to this contract.
 pub fn vault_burn_shares(e: &Env, owner: &Address, shares: i128) -> i128 {
     e.invoke_contract(
         &store::staked_plusd(e),
         &Symbol::new(e, "burn_shares"),
-        vec![e, owner.into_val(e), shares.into_val(e)],
+        vec![
+            e,
+            e.current_contract_address().into_val(e),
+            owner.into_val(e),
+            shares.into_val(e),
+        ],
     )
 }
 
@@ -155,12 +163,27 @@ pub fn registry_record_payment(e: &Env, loan_id: u32, repayment: &interface::Rep
     )
 }
 
-pub fn registry_unrecord_payment(e: &Env, loan_id: u32, repayment_id: u32) {
-    e.invoke_contract::<interface::RepaymentData>(
+pub fn registry_unrecord_payment(
+    e: &Env,
+    loan_id: u32,
+    repayment_id: u32,
+) -> interface::RepaymentData {
+    e.invoke_contract(
         &store::loan_registry(e),
         &Symbol::new(e, "unrecord_payment"),
         vec![e, loan_id.into_val(e), repayment_id.into_val(e)],
+    )
+}
+
+/// Whether the loan's PLUSD was carved out to its pocket (set by its first
+/// `set_default`, never cleared).
+pub fn registry_carved_out(e: &Env, loan_id: u32) -> bool {
+    let money: interface::LoanMoney = e.invoke_contract(
+        &store::loan_registry(e),
+        &Symbol::new(e, "loan_money"),
+        vec![e, loan_id.into_val(e)],
     );
+    money.carved_out
 }
 
 pub fn registry_outstanding_total(e: &Env) -> u128 {
@@ -195,18 +218,10 @@ pub fn factory_sync_debt(e: &Env, loan_id: u32) -> bool {
 
 // ################## POCKET ##################
 
-/// Assumed: `pocket.is_carved_out(loan_id) -> bool`.
-pub fn pocket_is_carved_out(e: &Env, loan_id: u32) -> bool {
+/// `pocket.release(loan_id, principal, interest) -> released`: the principal
+/// actually released (capped at what the pocket holds).
+pub fn pocket_release(e: &Env, loan_id: u32, principal: i128, interest: i128) -> i128 {
     e.invoke_contract(
-        &store::pocket(e),
-        &Symbol::new(e, "is_carved_out"),
-        vec![e, loan_id.into_val(e)],
-    )
-}
-
-/// Assumed: `pocket.release(loan_id, principal, interest)`.
-pub fn pocket_release(e: &Env, loan_id: u32, principal: i128, interest: i128) {
-    e.invoke_contract::<()>(
         &store::pocket(e),
         &Symbol::new(e, "release"),
         vec![
@@ -215,10 +230,11 @@ pub fn pocket_release(e: &Env, loan_id: u32, principal: i128, interest: i128) {
             principal.into_val(e),
             interest.into_val(e),
         ],
-    );
+    )
 }
 
-/// Assumed: `pocket.unrelease(loan_id, principal, interest)`.
+/// `pocket.unrelease(loan_id, principal, interest)`, with the principal
+/// `release` returned.
 pub fn pocket_unrelease(e: &Env, loan_id: u32, principal: i128, interest: i128) {
     e.invoke_contract::<()>(
         &store::pocket(e),

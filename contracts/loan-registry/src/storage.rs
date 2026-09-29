@@ -15,12 +15,13 @@ pub enum DataKey {
     Minter,
     /// Address every loan NFT is minted to.
     CapitalWallet,
-    /// The sPLUSD contract, called by `write_down` to absorb losses.
+    /// The sPLUSD contract, called by `set_default` to carve out a loan's PLUSD.
     StakedPlusd,
+    /// The Pocket contract, called by `write_down` to burn from a loan's pocket.
+    Pocket,
     MaxFeeBps,
     MaxResidual,
     OutstandingTotal,
-    ProvisionsTotal,
     UnabsorbedTotal,
     Immutable(u32),
     Mutable(u32),
@@ -93,6 +94,19 @@ pub fn set_staked_plusd(e: &Env, addr: &Address) {
     e.storage().instance().set(&DataKey::StakedPlusd, addr);
 }
 
+/// Panics with [`LoanRegistryError::NotConfigured`] unless `set_pocket` has
+/// been called.
+pub fn pocket(e: &Env) -> Address {
+    e.storage()
+        .instance()
+        .get(&DataKey::Pocket)
+        .unwrap_or_else(|| panic_with_error!(e, LoanRegistryError::NotConfigured))
+}
+
+pub fn set_pocket(e: &Env, addr: &Address) {
+    e.storage().instance().set(&DataKey::Pocket, addr);
+}
+
 pub fn max_fee_bps(e: &Env) -> u32 {
     e.storage().instance().get(&DataKey::MaxFeeBps).unwrap_or(0)
 }
@@ -131,28 +145,6 @@ pub fn increase_outstanding_total(e: &Env, amount: u128) {
 
 pub fn decrease_outstanding_total(e: &Env, amount: u128) {
     set_outstanding_total(e, outstanding_total(e) - amount);
-}
-
-pub fn provisions_total(e: &Env) -> u128 {
-    e.storage()
-        .instance()
-        .get(&DataKey::ProvisionsTotal)
-        .unwrap_or(0)
-}
-
-fn set_provisions_total(e: &Env, v: u128) {
-    e.storage().instance().set(&DataKey::ProvisionsTotal, &v);
-}
-
-/// Folds a per-loan provision change (`old` -> `new`) into the running total.
-pub fn adjust_provisions_total(e: &Env, old: u128, new: u128) {
-    let total = provisions_total(e);
-    let updated = if new >= old {
-        total + (new - old)
-    } else {
-        total - (old - new)
-    };
-    set_provisions_total(e, updated);
 }
 
 pub fn unabsorbed_total(e: &Env) -> u128 {

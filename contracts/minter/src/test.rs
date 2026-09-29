@@ -24,9 +24,9 @@ const OPS: Symbol = symbol_short!("ops");
 const MINT_CALLER: Symbol = symbol_short!("mintcall");
 
 // ################## MOCKS ##################
-// The vault's `pull` / `burn_shares`, the Pocket and the factory's
-// `sync_debt` don't exist as contracts yet; these follow the interfaces
-// assumed in `external.rs`.
+// The factory's `sync_debt` doesn't exist as a contract yet; `MockFactory`
+// follows the interface assumed in `external.rs`. `MockVault` and `MockPocket`
+// stand in for sPLUSD and the Pocket with the same signatures.
 
 #[contract]
 struct MockVault;
@@ -66,7 +66,7 @@ impl MockVault {
             .get(&(symbol_short!("sh"), owner))
             .unwrap_or(0)
     }
-    pub fn pull(e: &Env, amount: i128) -> i128 {
+    pub fn pull(e: &Env, _caller: Address, amount: i128) -> i128 {
         let plusd = Self::query_asset(e);
         let minter: Address = e
             .storage()
@@ -80,7 +80,11 @@ impl MockVault {
         }
         pulled
     }
-    pub fn burn_shares(e: &Env, owner: Address, shares: i128) -> i128 {
+    /// Called by the loan registry's `set_default`; reports everything moved.
+    pub fn carve_out(_e: &Env, _caller: Address, _loan_id: u32, amount: i128) -> i128 {
+        amount
+    }
+    pub fn burn_shares(e: &Env, _caller: Address, owner: Address, shares: i128) -> i128 {
         let plusd = Self::query_asset(e);
         let minter: Address = e
             .storage()
@@ -101,21 +105,11 @@ struct MockPocket;
 
 #[contractimpl]
 impl MockPocket {
-    pub fn set_carved(e: &Env, loan_id: u32, carved: bool) {
-        e.storage()
-            .persistent()
-            .set(&(symbol_short!("c"), loan_id), &carved);
-    }
-    pub fn is_carved_out(e: &Env, loan_id: u32) -> bool {
-        e.storage()
-            .persistent()
-            .get(&(symbol_short!("c"), loan_id))
-            .unwrap_or(false)
-    }
-    pub fn release(e: &Env, loan_id: u32, principal: i128, interest: i128) {
+    pub fn release(e: &Env, loan_id: u32, principal: i128, interest: i128) -> i128 {
         e.storage()
             .persistent()
             .set(&(symbol_short!("r"), loan_id), &(principal, interest));
+        principal
     }
     pub fn unrelease(e: &Env, loan_id: u32, principal: i128, interest: i128) {
         e.storage()
@@ -275,6 +269,8 @@ fn setup_inner<'a>(real_vault: bool) -> Setup<'a> {
         ("set_minter", minter_addr.clone().into_val(&env)),
         ("set_capital_wallet", capital_wallet.into_val(&env)),
         ("set_max_fee_bps", 2_000u32.into_val(&env)),
+        ("set_staked_plusd", vault_addr.clone().into_val(&env)),
+        ("set_pocket", pocket_addr.clone().into_val(&env)),
     ] {
         am.execute(
             &registry_addr,
@@ -481,6 +477,21 @@ fn loan_ready_to_repay(s: &Setup) -> u32 {
     loan_id
 }
 
+/// Defaults the loan (carving its PLUSD out to the pocket) and cures it back
+/// to `WatchList`, where fees are allowed again but repayments still go to
+/// the pocket.
+fn carve_out(s: &Setup, loan_id: u32) {
+    for function in ["set_default", "cure"] {
+        s.am.execute(
+            &s.registry.address,
+            &Symbol::new(&s.env, function),
+            &vec![&s.env, loan_id.into_val(&s.env)],
+            &s.admin,
+        );
+    }
+    assert!(s.registry.loan_money(&loan_id).carved_out);
+}
+
 fn do_repay(s: &Setup, loan_id: u32, ref_n: u8) -> u32 {
     s.minter.repay(
         &s.mint_caller,
@@ -539,21 +550,6 @@ fn set_custodians_stores_funded_wallets() {
     let s = setup();
     let custodian = fund_custody(&s, 1);
     assert_eq!(s.minter.custodians(), vec![&s.env, custodian]);
-}
-
-// The test environment reports `authorized = true` / `balance = 0` for an
-// account with no trustline, so a missing USDC trustline can't be reproduced
-// here; the check (`external::usdc_has_trustline`) needs verifying on a real
-// network.
-#[test]
-#[ignore = "a missing USDC trustline is not distinguishable in the test environment"]
-fn set_custodians_requires_usdc_trustline() {
-    let s = setup();
-    let custodian = Address::generate(&s.env);
-    assert_eq!(
-        s.minter.try_set_custodians(&vec![&s.env, custodian]),
-        Err(Ok(MinterError::NoTrustline.into()))
-    );
 }
 
 #[test]
@@ -1002,7 +998,7 @@ fn repay_a_live_loan_mints_interest_to_the_vault_and_fee_shares_to_treasury() {
 fn repay_a_carved_out_loan_mints_interest_to_the_pocket() {
     let s = setup();
     let loan_id = loan_ready_to_repay(&s);
-    s.pocket.set_carved(&loan_id, &true);
+    carve_out(&s, loan_id);
     let vault_before = s.plusd.balance(&s.vault_addr);
 
     do_repay(&s, loan_id, 3);
@@ -1087,10 +1083,49 @@ fn reverse_repay_undoes_cash_interest_and_fees() {
 }
 
 #[test]
+fn reverse_repay_against_the_real_vault() {
+    let s = setup_inner(true);
+    s.am.execute(
+        &s.vault_addr,
+        &Symbol::new(&s.env, "set_reporters"),
+        &vec![
+            &s.env,
+            s.registry.address.into_val(&s.env),
+            s.minter.address.into_val(&s.env),
+            s.pocket.address.into_val(&s.env),
+        ],
+        &s.admin,
+    );
+    let vault = staked_pipeline_usd::StakedPipelineUSDClient::new(&s.env, &s.vault_addr);
+    let loan_id = loan_ready_to_repay(&s);
+    let vault_before = s.plusd.balance(&s.vault_addr);
+    let supply_before = vault.total_supply();
+    let repayment_id = do_repay(&s, loan_id, 3);
+    assert!(vault.balance(&s.treasury) > 0);
+
+    ops(
+        &s,
+        "reverse_repay",
+        vec![
+            &s.env,
+            loan_id.into_val(&s.env),
+            repayment_id.into_val(&s.env),
+            h(&s.env, 4).into_val(&s.env),
+        ],
+    );
+
+    assert_eq!(vault.balance(&s.treasury), 0);
+    assert_eq!(vault.total_supply(), supply_before);
+    assert_eq!(s.plusd.balance(&s.vault_addr), vault_before);
+    assert_eq!(s.plusd.balance(&s.minter.address), 0);
+    assert_eq!(s.minter.unabsorbed_total(), 0);
+}
+
+#[test]
 fn reverse_repay_of_a_carved_out_loan_unreleases_the_pocket() {
     let s = setup();
     let loan_id = loan_ready_to_repay(&s);
-    s.pocket.set_carved(&loan_id, &true);
+    carve_out(&s, loan_id);
     let repayment_id = do_repay(&s, loan_id, 3);
     ops(
         &s,

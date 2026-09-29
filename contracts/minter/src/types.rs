@@ -119,6 +119,7 @@ pub struct CashEntry {
 pub struct Repayment {
     /// Added to `bank_cash`: `offtaker_received - equity_distributed`.
     pub cash: i128,
+    /// Principal repaid; for a carved-out loan, what the Pocket released.
     pub principal: i128,
     /// Senior interest minted (to the vault, or to the Pocket if carved out).
     pub interest_minted: i128,

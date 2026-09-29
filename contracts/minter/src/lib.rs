@@ -323,15 +323,18 @@ impl Minter {
         Self::add_bank_cash(e, cash);
         let repayment_id = ext::registry_record_payment(e, loan_id, &repayment);
 
-        let carved_out = ext::pocket_is_carved_out(e, loan_id);
-        if carved_out {
+        let carved_out = ext::registry_carved_out(e, loan_id);
+        let principal = if carved_out {
             if interest > 0 {
                 ext::plusd_mint(e, &store::pocket(e), interest);
             }
-            ext::pocket_release(e, loan_id, principal, interest);
-        } else if interest > 0 {
-            ext::plusd_mint(e, &store::staked_plusd(e), interest);
-        }
+            ext::pocket_release(e, loan_id, principal, interest)
+        } else {
+            if interest > 0 {
+                ext::plusd_mint(e, &store::staked_plusd(e), interest);
+            }
+            principal
+        };
 
         let fee_shares = if fees > 0 {
             ext::plusd_mint(e, &e.current_contract_address(), fees);
@@ -380,12 +383,20 @@ impl Minter {
         }
         Self::consume_ref(e, &ref_hash);
         Self::sub_bank_cash(e, rec.cash);
-        ext::registry_unrecord_payment(e, loan_id, repayment_id);
+        let repayment = ext::registry_unrecord_payment(e, loan_id, repayment_id);
 
         if rec.fee_shares > 0 {
             let assets = ext::vault_burn_shares(e, &store::treasury(e), rec.fee_shares);
             if assets > 0 {
                 ext::plusd_burn(e, assets);
+            }
+            // The shares' value rounds down (or fell since): burn the rest of
+            // the fee PLUSD from the vault so supply matches cash again.
+            let fees = to_i128(e, repayment.mgmt_fee)
+                + to_i128(e, repayment.perf_fee)
+                + to_i128(e, repayment.oet_alloc);
+            if assets < fees {
+                Self::absorb(e, fees - assets);
             }
         }
         if rec.carved_out {

@@ -44,8 +44,8 @@ pub enum LoanRegistryError {
     NonZeroOnDefault = 19,
     /// This repayment was already reversed via `unrecord_payment`.
     RepaymentAlreadyReversed = 20,
-    /// `cure` requires the loan's provision to be zero.
-    ProvisionNotZero = 21,
+    /// The loan's PLUSD was carved out to its pocket; no new disbursements.
+    CarvedOut = 21,
     /// The loan's outstanding balance must be zero for this call.
     OutstandingNotZero = 22,
     /// Unpaid interest at closure exceeds `max_residual`.
@@ -55,6 +55,8 @@ pub enum LoanRegistryError {
     /// Amount must be greater than zero.
     InvalidAmount = 25,
     /// A required instance config value (minter / capital_wallet /
-    /// staked_plusd) has not been set yet.
+    /// staked_plusd / pocket) has not been set yet.
     NotConfigured = 26,
+    /// A counterpart returned more than it was asked to move or burn.
+    CounterpartOverreported = 27,
 }

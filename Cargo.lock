@@ -464,8 +464,10 @@ name = "deal-token-factory"
 version = "0.0.0"
 dependencies = [
  "access-manager",
+ "loan-registry",
  "soroban-sdk",
  "stellar-access",
+ "stellar-contract-utils",
  "stellar-macros",
  "ttl",
 ]
@@ -866,13 +868,17 @@ name = "integration-tests"
 version = "0.0.0"
 dependencies = [
  "access-manager",
+ "collateral-registry",
+ "deal-token-factory",
  "deposit-manager",
  "ed25519-dalek",
  "loan-registry",
  "minter",
+ "pocket",
  "request-queue",
  "soroban-sdk",
  "staked-pipeline-usd",
+ "stellar-contract-utils",
  "withdrawal-queue",
 ]
 
@@ -1069,6 +1075,19 @@ checksum = "f950b2377845cebe5cf8b5165cb3cc1a5e0fa5cfa3e1f7f55707d8fd82e0a7b7"
 dependencies = [
  "der",
  "spki",
+]
+
+[[package]]
+name = "pocket"
+version = "0.0.0"
+dependencies = [
+ "access-manager",
+ "soroban-sdk",
+ "staked-pipeline-usd",
+ "stellar-access",
+ "stellar-contract-utils",
+ "stellar-macros",
+ "ttl",
 ]
 
 [[package]]

@@ -640,12 +640,11 @@ impl CollateralRegistry {
 
     fn loan_status(e: &Env, loan_id: u32) -> interface::LoanStatus {
         let loan_registry = store::loan_registry(e);
-        let data: interface::MutableLoanData = e.invoke_contract(
+        e.invoke_contract(
             &loan_registry,
-            &Symbol::new(e, "mutable_loan_data"),
+            &Symbol::new(e, "status"),
             vec![e, loan_id.into_val(e)],
-        );
-        data.status
+        )
     }
 
     fn loan_debt(e: &Env, loan_id: u32) -> u128 {

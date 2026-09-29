@@ -84,7 +84,9 @@ pub struct MutableLoanData {
     /// `unrecord_payment`.
     pub repaid: u128,
     pub written_down: u128,
-    pub provision: u128,
+    /// Set by the first `set_default`, when the loan's PLUSD moves to its
+    /// pocket; never cleared (after `cure`, repayments still go to the pocket).
+    pub carved_out: bool,
     /// Risk-council adjustment (waivers are negative) layered onto the
     /// epoch-derived accrued interest; see [`crate::LoanRegistry::adjust_interest`].
     pub interest_adjustment: i128,
@@ -122,6 +124,6 @@ pub struct LoanMoney {
     pub repaid: u128,
     pub written_down: u128,
     pub outstanding: u128,
-    pub provision: u128,
     pub accrued_interest: u128,
+    pub carved_out: bool,
 }

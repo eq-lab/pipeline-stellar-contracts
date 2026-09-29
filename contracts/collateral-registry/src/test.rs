@@ -2,7 +2,7 @@
 use access_manager::{AccessManager, AccessManagerClient};
 use loan_registry::{ImmutableLoanData, LoanRegistry, LoanRegistryClient};
 use soroban_sdk::{
-    symbol_short,
+    contract, contractimpl, symbol_short,
     testutils::{Address as _, Ledger as _},
     vec, Address, BytesN, Env, IntoVal, String, Symbol, TryFromVal, Val, Vec,
 };
@@ -16,6 +16,18 @@ const VALUER_ROLE: Symbol = symbol_short!("valuer");
 
 const YEAR: u64 = 31_557_600;
 const DEFAULT_SENIOR_TRANCHE: u128 = 1_000_000_000_000;
+
+/// Stands in for sPLUSD's `carve_out`, which the loan registry calls on
+/// `set_default`: moves everything asked.
+#[contract]
+struct MockStakedPlusd;
+
+#[contractimpl]
+impl MockStakedPlusd {
+    pub fn carve_out(_e: &Env, _caller: Address, _loan_id: u32, amount: i128) -> i128 {
+        amount
+    }
+}
 
 struct Setup<'a> {
     env: Env,
@@ -67,6 +79,13 @@ fn setup<'a>() -> Setup<'a> {
         &loan_registry_addr,
         &Symbol::new(e, "set_capital_wallet"),
         &vec![e, capital_wallet.into_val(e)],
+        &admin,
+    );
+    let staked_plusd = env.register(MockStakedPlusd, ());
+    access_manager.execute(
+        &loan_registry_addr,
+        &Symbol::new(e, "set_staked_plusd"),
+        &vec![e, staked_plusd.into_val(e)],
         &admin,
     );
 

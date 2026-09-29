@@ -82,27 +82,19 @@ pub struct PaymentUnrecorded {
     pub outstanding: u128,
 }
 
-/// Emitted when a loan is moved into default.
+/// Emitted when a loan is moved into default. `moved` is the PLUSD carved
+/// out of the vault into the loan's pocket (zero on a repeat default); the
+/// rest of `outstanding` could not be covered by the vault.
 ///
 /// * topics - `["loan_defaulted", loan_id: u32]`
+/// * data - `[outstanding: u128, moved: u128]`
 #[contractevent]
 #[derive(Clone)]
 pub struct LoanDefaulted {
     #[topic]
     pub loan_id: u32,
-}
-
-/// Emitted when a loan's provision is set.
-///
-/// * topics - `["provisioned", loan_id: u32]`
-/// * data - `[old: u128, new: u128]`
-#[contractevent]
-#[derive(Clone)]
-pub struct Provisioned {
-    #[topic]
-    pub loan_id: u32,
-    pub old: u128,
-    pub new: u128,
+    pub outstanding: u128,
+    pub moved: u128,
 }
 
 /// Emitted when a loan's outstanding balance is written down.
@@ -118,6 +110,16 @@ pub struct LoanWrittenDown {
     pub outstanding: u128,
     pub burned: u128,
     pub unabsorbed: u128,
+}
+
+/// Emitted when the pocket address is set.
+///
+/// * topics - `["pocket_set"]`
+/// * data - `[pocket: Address]`
+#[contractevent]
+#[derive(Clone)]
+pub struct PocketSet {
+    pub pocket: Address,
 }
 
 /// Emitted when the risk council manually adjusts accrued interest.

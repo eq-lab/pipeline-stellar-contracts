@@ -11,9 +11,11 @@ doctest = false
 [dependencies]
 soroban-sdk = { workspace = true, features = ["hazmat-address"] }
 stellar-access = { workspace = true }
+stellar-contract-utils = { workspace = true }
 stellar-macros = { workspace = true }
 ttl = { path = "../ttl" }
 
 [dev-dependencies]
 soroban-sdk = { workspace = true, features = ["hazmat-address", "testutils"] }
 access-manager = { path = "../access-manager" }
+loan-registry = { path = "../loan-registry" }
