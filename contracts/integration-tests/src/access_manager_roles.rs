@@ -440,7 +440,7 @@ fn withdrawal_queue_role_governs_execution() {
         &s,
         &s.withdrawal_queue_role_setup,
         &set_custodian,
-        &into_args(&s.env, &[new_custodian.clone()]),
+        &into_args(&s.env, core::slice::from_ref(&new_custodian)),
     );
     assert_eq!(s.withdrawal_queue.custodian(), new_custodian);
 }
