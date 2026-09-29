@@ -571,13 +571,13 @@ fn second_disburse_capitalizes_prior_interest() {
 }
 
 #[test]
-fn undisburse_reverses_last_disbursement() {
+fn undisburse_reverses_a_disbursement() {
     let s = setup();
     let loan_id = draw_default_loan(&s);
     let half = DEFAULT_SENIOR_TRANCHE / 2;
-    s.registry.disburse(&loan_id, &half);
+    let index = s.registry.disburse(&loan_id, &half);
 
-    s.registry.undisburse(&loan_id, &half);
+    s.registry.undisburse(&loan_id, &index, &half);
     assert_eq!(s.registry.mutable_loan_data(&loan_id).disbursed, 0);
     assert_eq!(s.registry.outstanding(&loan_id), 0);
     assert_eq!(s.registry.outstanding_total(), 0);
@@ -592,14 +592,60 @@ fn undisburse_reverses_last_disbursement() {
 fn undisburse_rejects_exceeding_remaining() {
     let s = setup();
     let loan_id = draw_default_loan(&s);
-    // Two draws: undisbursing more than the *last* one's remaining, but
+    // Two draws: undisbursing more than the named one's remaining, but
     // still within total outstanding, must hit AmountExceedsRemaining
     // rather than AmountExceedsOutstanding.
     s.registry.disburse(&loan_id, &300_000_000);
-    s.registry.disburse(&loan_id, &200_000_000);
+    let second = s.registry.disburse(&loan_id, &200_000_000);
     assert_eq!(
-        s.registry.try_undisburse(&loan_id, &250_000_000),
+        s.registry.try_undisburse(&loan_id, &second, &250_000_000),
         Err(Ok(LoanRegistryError::AmountExceedsRemaining.into()))
+    );
+    assert_eq!(
+        s.registry.try_undisburse(&loan_id, &2, &1),
+        Err(Ok(LoanRegistryError::NoDisbursements.into()))
+    );
+}
+
+#[test]
+fn undisburse_reverses_the_named_disbursement_not_the_latest() {
+    let s = setup();
+    let loan_id = draw_default_loan(&s);
+    let first = s.registry.disburse(&loan_id, &50);
+    let second = s.registry.disburse(&loan_id, &100);
+    assert_eq!((first, second), (0, 1));
+
+    s.registry.undisburse(&loan_id, &first, &50);
+    let list = s.registry.disbursements(&loan_id);
+    assert_eq!(list.len(), 2);
+    assert_eq!(
+        (
+            list.get(0).unwrap().remaining,
+            list.get(1).unwrap().remaining
+        ),
+        (0, 100)
+    );
+    // Reversed in full, but the index still names it.
+    assert_eq!(
+        s.registry.try_undisburse(&loan_id, &first, &1),
+        Err(Ok(LoanRegistryError::AmountExceedsRemaining.into()))
+    );
+    assert_eq!(s.registry.mutable_loan_data(&loan_id).disbursed, 100);
+}
+
+#[test]
+fn undisburse_rejects_carved_out_loans() {
+    let s = setup();
+    let loan_id = draw_default_loan(&s);
+    disburse_full(&s, loan_id);
+    let e = &s.env;
+    exec_via_access_manager(&s, &s.servicer, "set_default", vec![e, loan_id.into_val(e)]);
+
+    // The pocket holds PLUSD for the full outstanding: shrinking it would
+    // leave that PLUSD with nothing to release or burn it against.
+    assert_eq!(
+        s.registry.try_undisburse(&loan_id, &0, &1),
+        Err(Ok(LoanRegistryError::CarvedOut.into()))
     );
 }
 
@@ -608,7 +654,7 @@ fn undisburse_rejects_while_approved() {
     let s = setup();
     let loan_id = draw_default_loan(&s);
     assert_eq!(
-        s.registry.try_undisburse(&loan_id, &1),
+        s.registry.try_undisburse(&loan_id, &0, &1),
         Err(Ok(LoanRegistryError::WrongCurrentStatus.into()))
     );
 }
@@ -857,7 +903,7 @@ fn set_default_carves_out_outstanding() {
 }
 
 #[test]
-fn set_default_tracks_what_the_vault_could_not_move() {
+fn set_default_does_not_count_what_the_vault_could_not_move() {
     let s = setup();
     let loan_id = draw_default_loan(&s);
     disburse_full(&s, loan_id);
@@ -872,7 +918,9 @@ fn set_default_tracks_what_the_vault_could_not_move() {
     );
     exec_via_access_manager(&s, &s.servicer, "set_default", vec![e, loan_id.into_val(e)]);
 
-    assert_eq!(s.registry.unabsorbed_total(), 1_000_000);
+    // Not a loss yet: it may be recovered. `write_down` counts it (once) if
+    // it is not.
+    assert_eq!(s.registry.unabsorbed_total(), 0);
 }
 
 #[test]
@@ -1039,7 +1087,7 @@ fn close_loan_cancelled_requires_zero_net_disbursed() {
     assert!(result.is_err());
 
     // Fully undisbursed back to zero: Cancelled now succeeds.
-    s.registry.undisburse(&other_id, &1_000);
+    s.registry.undisburse(&other_id, &0, &1_000);
     exec_via_access_manager(
         &s,
         &s.servicer,

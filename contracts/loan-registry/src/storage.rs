@@ -254,31 +254,32 @@ fn set_disbursements(e: &Env, loan_id: u32, list: &Vec<Disbursement>) {
     extend_persistent(e, &key);
 }
 
-pub fn push_disbursement(e: &Env, loan_id: u32, amount: u128) {
+/// Appends a disbursement and returns its index. Entries are never removed,
+/// so the index keeps naming it.
+pub fn push_disbursement(e: &Env, loan_id: u32, amount: u128) -> u32 {
     let mut list = get_disbursements(e, loan_id);
     list.push_back(Disbursement {
         amount,
         remaining: amount,
     });
     set_disbursements(e, loan_id, &list);
+    list.len() - 1
 }
 
-/// Reduces (or, if fully spent, pops) the most recent disbursement by
-/// `amount`. Panics with [`LoanRegistryError::NoDisbursements`] if none
-/// remain, or [`LoanRegistryError::AmountExceedsRemaining`] if `amount`
-/// exceeds the last disbursement's remaining balance.
-pub fn pop_disbursement(e: &Env, loan_id: u32, amount: u128) {
+/// Reduces disbursement `index` by `amount`. Panics with
+/// [`LoanRegistryError::NoDisbursements`] if there is no such disbursement,
+/// or [`LoanRegistryError::AmountExceedsRemaining`] if `amount` exceeds its
+/// remaining balance.
+pub fn reduce_disbursement(e: &Env, loan_id: u32, index: u32, amount: u128) {
     let mut list = get_disbursements(e, loan_id);
-    let mut last = list
-        .pop_back()
+    let mut entry = list
+        .get(index)
         .unwrap_or_else(|| panic_with_error!(e, LoanRegistryError::NoDisbursements));
-    if amount > last.remaining {
+    if amount > entry.remaining {
         panic_with_error!(e, LoanRegistryError::AmountExceedsRemaining);
     }
-    last.remaining -= amount;
-    if last.remaining > 0 {
-        list.push_back(last);
-    }
+    entry.remaining -= amount;
+    list.set(index, entry);
     set_disbursements(e, loan_id, &list);
 }
 

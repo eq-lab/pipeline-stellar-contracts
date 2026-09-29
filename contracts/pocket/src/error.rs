@@ -10,7 +10,7 @@ pub enum PocketError {
     NoPocket = 2,
     /// Amount must not be negative.
     InvalidAmount = 3,
-    /// Holders already claimed PLUSD that `unrelease` would take back.
+    /// `unrelease` after a holder has claimed from the pocket.
     AlreadyClaimed = 4,
     /// `PLUSD.authorized(holder)` is false.
     HolderNotAuthorized = 5,

@@ -10,4 +10,7 @@ pub enum StakedPlusdError {
     Unauthorized = 2,
     /// Amount must not be negative.
     InvalidAmount = 3,
+    /// Share balances are frozen for the rest of a ledger with a carve-out,
+    /// so the pocket's snapshot at that ledger stays exact.
+    CarveOutLedger = 4,
 }

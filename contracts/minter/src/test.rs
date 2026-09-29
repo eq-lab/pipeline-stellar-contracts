@@ -666,19 +666,29 @@ fn record_wire_in_rejects_a_seen_ref_hash() {
 }
 
 #[test]
-fn zero_ref_hash_is_not_deduplicated() {
+fn minting_calls_refuse_the_zero_ref_hash() {
     let s = setup();
-    for _ in 0..2 {
-        s.minter.record_wire_in(
-            &s.mint_caller,
-            &s.minter.address,
-            &10,
-            &0,
-            &zero(&s.env),
-            &zero(&s.env),
-        );
-    }
-    assert_eq!(s.minter.bank_cash(), 20);
+    let loan_id = loan_ready_to_repay(&s);
+    let z = zero(&s.env);
+    // The zero hash skips the replay check: a mint must name its bank record.
+    assert_eq!(
+        s.minter
+            .try_record_wire_in(&s.mint_caller, &s.minter.address, &10, &0, &z, &z)
+            .err(),
+        err(MinterError::MissingRef)
+    );
+    assert_eq!(
+        s.minter
+            .try_repay(&s.mint_caller, &loan_id, &repayment(), &0, &z, &0)
+            .err(),
+        err(MinterError::MissingRef)
+    );
+    assert_eq!(
+        s.minter
+            .try_record_income(&s.mint_caller, &10, &0, &z)
+            .err(),
+        err(MinterError::MissingRef)
+    );
 }
 
 #[test]
@@ -961,6 +971,54 @@ fn reverse_disburse_undoes_the_entry_once() {
         ops_err(&s, "reverse_disburse", reverse(300, 4)),
         err(MinterError::AlreadyReversed)
     );
+}
+
+#[test]
+fn reverse_disburse_reverses_that_entry_on_the_registry_not_the_latest() {
+    let s = setup();
+    escrow(&s, 500, 1);
+    let loan_id = draw_loan(&s);
+    let disburse = |amount: i128, ref_n: u8| {
+        u32::try_from_val(
+            &s.env,
+            &ops(
+                &s,
+                "disburse",
+                vec![
+                    &s.env,
+                    loan_id.into_val(&s.env),
+                    amount.into_val(&s.env),
+                    0u64.into_val(&s.env),
+                    h(&s.env, ref_n).into_val(&s.env),
+                ],
+            ),
+        )
+        .unwrap()
+    };
+    let first = disburse(100, 2);
+    disburse(50, 3);
+
+    // The older, larger entry: LIFO would have hit the 50 and reverted.
+    ops(
+        &s,
+        "reverse_disburse",
+        vec![
+            &s.env,
+            loan_id.into_val(&s.env),
+            100i128.into_val(&s.env),
+            h(&s.env, 4).into_val(&s.env),
+            first.into_val(&s.env),
+        ],
+    );
+    let list = s.registry.disbursements(&loan_id);
+    assert_eq!(
+        (
+            list.get(0).unwrap().remaining,
+            list.get(1).unwrap().remaining
+        ),
+        (0, 50)
+    );
+    assert_eq!(s.registry.outstanding(&loan_id), 50);
 }
 
 #[test]

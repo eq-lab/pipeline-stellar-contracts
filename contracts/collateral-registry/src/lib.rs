@@ -182,7 +182,8 @@ impl CollateralRegistry {
         Self::maybe_margin_call(e, loan_id);
     }
 
-    /// Sets a loan's minimum required coverage, in bps.
+    /// Sets a loan's minimum required coverage, in bps. Reverts for a loan the
+    /// registry does not know (the coverage check reads it).
     #[only_owner]
     #[when_not_paused]
     pub fn set_floor(e: &Env, loan_id: u32, bps: u32) {
@@ -193,7 +194,8 @@ impl CollateralRegistry {
         Self::maybe_margin_call(e, loan_id);
     }
 
-    /// Sets a lot's valuation mark at the current ledger time.
+    /// Sets a lot's valuation mark at the current ledger time. A zero mark
+    /// (worthless collateral) is allowed; a negative one is not.
     #[only_owner]
     #[when_not_paused]
     pub fn revalue(
@@ -206,6 +208,9 @@ impl CollateralRegistry {
     ) {
         extend_instance(e);
         store::ensure_lot_exists(e, loan_id, lot_id);
+        if value_per_unit < 0 {
+            panic_with_error!(e, CollateralRegistryError::InvalidValue);
+        }
 
         let mut lot = store::get_lot(e, loan_id, lot_id);
         lot.mark = some_mark(
@@ -422,7 +427,7 @@ impl CollateralRegistry {
 
     /// Forces a sale of `qty` of a lot on a `Default` loan. At zero
     /// remaining, the lot reaches its terminal stage. The cash is booked
-    /// separately, by the loan registry's `repay(sale_id)` flow. Returns the
+    /// separately, by the minter's `repay(sale_id)` flow. Returns the
     /// assigned `sale_id`.
     #[only_owner]
     #[when_not_paused]

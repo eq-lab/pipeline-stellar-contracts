@@ -126,8 +126,10 @@ impl Pocket {
     }
 
     /// Reverses a `release`: `principal` (as `release` returned it) goes back
-    /// to held and the `interest` PLUSD is burned. Refused once holders have
-    /// claimed PLUSD this would take back.
+    /// to held and the `interest` PLUSD is burned. Refused once any holder
+    /// has claimed: entitlements are pro-rata of `released_total`, so
+    /// shrinking it after a claim lets earlier claimers keep the excess and
+    /// later claims take it from `held`.
     pub fn unrelease(e: &Env, loan_id: u32, principal: i128, interest: i128) {
         store::reporters(e).minter.require_auth();
         extend_instance(e);
@@ -139,7 +141,7 @@ impl Pocket {
         if amount > pocket.released_total {
             panic_with_error!(e, PocketError::ExceedsReleased);
         }
-        if amount > pocket.released_total - pocket.claimed_total {
+        if pocket.claimed_total > 0 {
             panic_with_error!(e, PocketError::AlreadyClaimed);
         }
         pocket.held += principal;

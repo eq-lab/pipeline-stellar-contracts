@@ -155,9 +155,10 @@ impl LoanRegistry {
 
     /// Draws `amount` against the senior tranche. The first call on a loan
     /// opens interest epoch 0 and moves it `Approved` -> `Performing`;
-    /// subsequent calls close and reopen the current epoch.
+    /// subsequent calls close and reopen the current epoch. Returns the
+    /// disbursement's index, which `undisburse` takes.
     #[when_not_paused]
-    pub fn disburse(e: &Env, loan_id: u32, amount: u128) {
+    pub fn disburse(e: &Env, loan_id: u32, amount: u128) -> u32 {
         let minter = store::minter(e);
         minter.require_auth();
         extend_instance(e);
@@ -190,7 +191,7 @@ impl LoanRegistry {
             mutable.status = LoanStatus::Performing;
         }
         store::set_mutable(e, loan_id, &mutable);
-        store::push_disbursement(e, loan_id, amount);
+        let index = store::push_disbursement(e, loan_id, amount);
         store::increase_outstanding_total(e, amount);
 
         let outstanding = store::outstanding(e, loan_id);
@@ -207,12 +208,16 @@ impl LoanRegistry {
             }
             .publish(e);
         }
+        index
     }
 
-    /// Reverses `amount` of the most recent disbursement. Status is
-    /// unchanged.
+    /// Reverses `amount` of disbursement `index` (as `disburse` returned
+    /// it). Status is
+    /// unchanged. Refused once the loan is carved out: the pocket holds PLUSD
+    /// for the outstanding at default, which could then never be released or
+    /// burned.
     #[when_not_paused]
-    pub fn undisburse(e: &Env, loan_id: u32, amount: u128) {
+    pub fn undisburse(e: &Env, loan_id: u32, index: u32, amount: u128) {
         let minter = store::minter(e);
         minter.require_auth();
         extend_instance(e);
@@ -229,13 +234,16 @@ impl LoanRegistry {
             &LoanStatus::Performing,
             &LoanStatus::Default,
         );
+        if mutable.carved_out {
+            panic_with_error!(e, LoanRegistryError::CarvedOut);
+        }
 
         if amount > store::outstanding(e, loan_id) {
             panic_with_error!(e, LoanRegistryError::AmountExceedsOutstanding);
         }
 
         store::advance_epoch(e, loan_id);
-        store::pop_disbursement(e, loan_id, amount);
+        store::reduce_disbursement(e, loan_id, index, amount);
 
         let mut mutable = store::get_mutable(e, loan_id);
         mutable.disbursed -= amount;
@@ -407,9 +415,10 @@ impl LoanRegistry {
 
     /// Moves a `Performing`/`WatchList` loan into `Default`. The first time
     /// only, carves the loan's outstanding out of the vault into its pocket
-    /// (owned by the share holders of the ledger before this one); whatever
-    /// the vault cannot cover is added to `unabsorbed_total`. A cured loan
-    /// defaulted again keeps its original pocket.
+    /// (owned by the share holders at the end of this ledger). What the vault
+    /// cannot cover is not a loss yet (it may still be recovered): it reaches
+    /// `unabsorbed_total` only if written down. A cured loan defaulted again
+    /// keeps its original pocket.
     #[only_owner]
     #[when_not_paused]
     pub fn set_default(e: &Env, loan_id: u32) {
@@ -431,9 +440,7 @@ impl LoanRegistry {
         store::set_mutable(e, loan_id, &mutable);
 
         let moved = if first_default {
-            let moved = Self::carve_out(e, loan_id, outstanding);
-            store::increase_unabsorbed_total(e, outstanding - moved);
-            moved
+            Self::carve_out(e, loan_id, outstanding)
         } else {
             0
         };
@@ -452,7 +459,9 @@ impl LoanRegistry {
     }
 
     /// Writes down `amount` of a defaulted loan's outstanding balance,
-    /// burning it from the loan's pocket. No cash moves.
+    /// burning it from the loan's pocket. What the pocket does not hold (the
+    /// vault could not cover it at default) is added to `unabsorbed_total`.
+    /// No cash moves.
     #[only_owner]
     #[when_not_paused]
     pub fn write_down(e: &Env, loan_id: u32, amount: u128) {

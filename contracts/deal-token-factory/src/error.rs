@@ -7,7 +7,8 @@ pub enum DealTokenFactoryError {
     /// An issuer is a contract address; a classic asset needs a classic
     /// (`G...`) issuer account.
     IssuerMustBeAccount = 1,
-    /// Deal codes are four digits: `loan_id` must be at most 9999.
+    /// `loan_id` exceeds [`crate::MAX_LOAN_ID`], the most a 12-character
+    /// deal code can carry.
     LoanIdTooLarge = 2,
     /// The loan already has a registered deal.
     AlreadyRegistered = 3,

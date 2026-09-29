@@ -39,9 +39,9 @@ pub struct Membership {
     /// A grant subject to a grant delay is recorded with a future `since`.
     pub since: u64,
     /// Execution delay (seconds) imposed on this account when acting under the
-    /// role. A non-zero delay means the account must schedule its calls; since
-    /// this manager does not implement scheduling, such calls are rejected by
-    /// [`crate::AccessManager::execute`].
+    /// role. A non-zero delay means the account must schedule its calls via
+    /// [`crate::AccessManager::schedule`], and may not use the manager's own
+    /// admin functions under the role (those cannot be scheduled).
     pub execution_delay: u64,
 }
 
@@ -240,8 +240,8 @@ pub fn set_target_closed(e: &Env, target: &Address, closed: bool) {
     extend_persistent(e, &key);
 }
 
-/// The admin delay of `target` in seconds, defaulting to `0`. Reserved for a
-/// future scheduling implementation.
+/// The admin delay of `target` in seconds, defaulting to `0`. Stored only;
+/// nothing enforces it.
 pub fn get_target_admin_delay(e: &Env, target: &Address) -> u32 {
     let key = DataKey::TargetAdminDelay(target.clone());
     e.storage()
@@ -320,8 +320,10 @@ pub fn get_schedule_entry(e: &Env, id: &BytesN<32>) -> Option<Schedule> {
 /// be reclaimed while still executable. A consumed/canceled slot (`timepoint
 /// == 0`) only lingers to keep its nonce readable for an imminent re-schedule;
 /// once that lapses the nonce resets, which is harmless as the operation is long
-/// dead. The host caps the result at the network max entry TTL, so a schedule
-/// horizon beyond that (~6 months) is rejected there rather than silently lost.
+/// dead. Schedule entries are temporary, and the host refuses to extend a
+/// temporary entry past the network max entry TTL (it only clamps persistent
+/// ones), so a schedule horizon beyond that (~6 months) is rejected rather
+/// than silently lost.
 fn schedule_ttl(e: &Env, timepoint: u64) -> u32 {
     let seconds = if timepoint == 0 {
         EXPIRATION

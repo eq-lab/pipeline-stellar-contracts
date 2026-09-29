@@ -745,6 +745,57 @@ fn custom_role_admin_can_grant_and_global_admin_cannot() {
 }
 
 #[test]
+fn delayed_admins_cannot_use_manager_functions() {
+    let s = setup();
+    configure_minter(&s);
+    let admin_role = s.access_manager.admin_role();
+
+    // A time-locked admin cannot schedule the manager's own functions, so it
+    // must not be able to call them directly either.
+    let slow_admin = Address::generate(&s.env);
+    s.access_manager.mock_all_auths().grant_role(
+        &admin_role,
+        &slow_admin,
+        &EXECUTION_DELAY,
+        &s.admin,
+    );
+    let attacker = Address::generate(&s.env);
+    assert_eq!(
+        s.access_manager
+            .mock_all_auths()
+            .try_grant_role(&admin_role, &attacker, &0, &slow_admin),
+        Err(Ok(AccessManagerError::ExecutionDelayRequired.into()))
+    );
+    assert_eq!(
+        s.access_manager
+            .mock_all_auths()
+            .try_set_target_function_role(
+                &s.asset.address,
+                &vec![&s.env, mint_fn(&s.env)],
+                &admin_role,
+                &slow_admin,
+            ),
+        Err(Ok(AccessManagerError::ExecutionDelayRequired.into()))
+    );
+
+    // Same for a time-locked member of a custom role admin.
+    let role_mgr = symbol_short!("rolemgr");
+    s.access_manager
+        .mock_all_auths()
+        .set_role_admin(&minter(&s.env), &role_mgr, &s.admin);
+    let slow_mgr = Address::generate(&s.env);
+    s.access_manager
+        .mock_all_auths()
+        .grant_role(&role_mgr, &slow_mgr, &EXECUTION_DELAY, &s.admin);
+    assert_eq!(
+        s.access_manager
+            .mock_all_auths()
+            .try_grant_role(&minter(&s.env), &attacker, &0, &slow_mgr),
+        Err(Ok(AccessManagerError::ExecutionDelayRequired.into()))
+    );
+}
+
+#[test]
 fn public_role_cannot_be_granted() {
     let s = setup();
     let account = Address::generate(&s.env);

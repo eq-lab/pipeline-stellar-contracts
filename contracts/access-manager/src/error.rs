@@ -9,13 +9,12 @@ pub enum AccessManagerError {
     /// The target contract is closed and rejects all calls routed through the
     /// manager.
     TargetClosed = 2,
-    /// `ADMIN_ROLE` / `PUBLIC_ROLE` cannot be granted, revoked or used as a
-    /// regular role in this context.
+    /// `PUBLIC_ROLE` cannot be granted, revoked or renounced: every account
+    /// holds it implicitly.
     RoleIsBuiltin = 3,
-    /// The caller holds the role but only with a non-zero execution delay, and
-    /// invoked [`crate::AccessManager::execute`] without a ready scheduled
-    /// operation. Such calls must first be scheduled via
-    /// [`crate::AccessManager::schedule`].
+    /// The caller holds the admin role of the action only with a non-zero
+    /// execution delay. The manager's own functions cannot be scheduled, so
+    /// only members with no delay may call them.
     ExecutionDelayRequired = 4,
     /// An account tried to renounce a role on behalf of a different account.
     BadRenounceConfirmation = 5,

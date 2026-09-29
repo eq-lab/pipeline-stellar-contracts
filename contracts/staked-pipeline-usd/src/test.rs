@@ -301,7 +301,7 @@ fn balances_from_before_the_upgrade_read_back() {
 }
 
 #[test]
-fn carve_out_moves_plusd_to_the_pocket_and_snapshots_the_ledger_before() {
+fn carve_out_moves_plusd_to_the_pocket_and_snapshots_this_ledger() {
     let r = setup_reported();
     let lp = staker(&r, 100 * UNIT);
     r.e.ledger().set_sequence_number(150);
@@ -314,9 +314,9 @@ fn carve_out_moves_plusd_to_the_pocket_and_snapshots_the_ledger_before() {
     assert_eq!(r.vault.total_assets(), 70 * UNIT);
     assert_eq!(
         r.pocket.opened(),
-        Some((7, 30 * UNIT, 149, r.vault.total_supply()))
+        Some((7, 30 * UNIT, 150, r.vault.total_supply()))
     );
-    assert_eq!(r.vault.balance_at(&lp, &149), r.vault.balance(&lp));
+    assert_eq!(r.vault.balance_at(&lp, &150), r.vault.balance(&lp));
 }
 
 #[test]
@@ -325,8 +325,49 @@ fn carve_out_moves_at_most_what_the_vault_holds() {
     staker(&r, 10 * UNIT);
     let moved = r.vault.carve_out(&r.loan_registry, &1, &(25 * UNIT));
     assert_eq!(moved, 10 * UNIT);
-    // Staked at ledger 100: nothing was staked at the snapshot (99).
-    assert_eq!(r.pocket.opened(), Some((1, 10 * UNIT, 99, 0)));
+    // Staked earlier in the carve-out ledger: in the snapshot.
+    assert_eq!(
+        r.pocket.opened(),
+        Some((1, 10 * UNIT, 100, r.vault.total_supply()))
+    );
+}
+
+#[test]
+fn share_balances_are_frozen_for_the_rest_of_the_carve_out_ledger() {
+    let r = setup_reported();
+    let lp = staker(&r, 100 * UNIT);
+    let other = Address::generate(&r.e);
+    r.e.ledger().set_sequence_number(150);
+
+    // Exiting before the carve-out in the same ledger is fine: pre-carve NAV,
+    // and out of the snapshot.
+    r.vault.redeem(&(r.vault.balance(&lp) / 10), &lp, &lp, &lp);
+    let at_snapshot = r.vault.balance(&lp);
+    r.vault.carve_out(&r.loan_registry, &7, &(30 * UNIT));
+    assert_eq!(r.vault.balance_at(&lp, &150), at_snapshot);
+
+    let frozen = Some(Ok(StakedPlusdError::CarveOutLedger.into()));
+    assert_eq!(r.vault.try_redeem(&UNIT, &lp, &lp, &lp).err(), frozen);
+    assert_eq!(r.vault.try_withdraw(&UNIT, &lp, &lp, &lp).err(), frozen);
+    assert_eq!(
+        r.vault
+            .try_transfer(&lp, MuxedAddress::from(other.clone()), &UNIT)
+            .err(),
+        frozen
+    );
+    assert_eq!(r.vault.try_burn_shares(&r.minter, &lp, &UNIT).err(), frozen);
+    r.pl_usd.transfer(&r.funder, &other, &UNIT);
+    assert_eq!(
+        r.vault.try_deposit(&UNIT, &other, &other, &other).err(),
+        frozen
+    );
+    // Another loan can still default in the same ledger.
+    r.vault.carve_out(&r.loan_registry, &8, &UNIT);
+
+    r.e.ledger().set_sequence_number(151);
+    r.vault.redeem(&UNIT, &lp, &lp, &lp);
+    assert_eq!(r.vault.balance_at(&lp, &150), at_snapshot);
+    assert_eq!(r.vault.balance(&lp), at_snapshot - UNIT);
 }
 
 #[test]

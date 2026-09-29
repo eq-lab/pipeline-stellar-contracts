@@ -272,8 +272,9 @@ impl AccessManager {
     }
 
     /// Sets the admin delay (seconds) of `target`. Stored for parity with the
-    /// EVM contract; reserved for a future scheduling implementation. `caller`
-    /// must be an effective `ADMIN_ROLE` member.
+    /// EVM contract but not enforced: the manager's own functions cannot be
+    /// scheduled, so there is nothing to delay. `caller` must be an effective
+    /// `ADMIN_ROLE` member.
     pub fn set_target_admin_delay(e: &Env, target: Address, delay: u32, caller: Address) {
         caller.require_auth();
         extend_instance(e);
@@ -485,18 +486,29 @@ impl AccessManager {
         }
     }
 
-    /// Panics unless `caller` is an effective member of `ADMIN_ROLE`.
+    /// Panics unless `caller` is an effective member of `ADMIN_ROLE` with no
+    /// execution delay.
     fn ensure_admin(e: &Env, caller: &Address) {
-        if !store::role_status(e, caller, &store::admin_role(e)).is_member {
-            panic_with_error!(e, AccessManagerError::Unauthorized);
-        }
+        Self::ensure_immediate_member(e, caller, &store::admin_role(e));
     }
 
-    /// Panics unless `caller` is an effective member of `role`'s admin role.
+    /// Panics unless `caller` is an effective member of `role`'s admin role
+    /// with no execution delay.
     fn ensure_can_administer_role(e: &Env, role: &Symbol, caller: &Address) {
-        let admin = store::get_role_admin(e, role);
-        if !store::role_status(e, caller, &admin).is_member {
+        Self::ensure_immediate_member(e, caller, &store::get_role_admin(e, role));
+    }
+
+    /// The manager's own functions cannot be scheduled (routing them through
+    /// `execute` would re-enter the manager, which Soroban forbids), so a
+    /// member with an execution delay is refused rather than let through
+    /// without one.
+    fn ensure_immediate_member(e: &Env, caller: &Address, role: &Symbol) {
+        let status = store::role_status(e, caller, role);
+        if !status.is_member {
             panic_with_error!(e, AccessManagerError::Unauthorized);
+        }
+        if status.execution_delay > 0 {
+            panic_with_error!(e, AccessManagerError::ExecutionDelayRequired);
         }
     }
 

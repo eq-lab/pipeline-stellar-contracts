@@ -12,7 +12,8 @@ pub enum LoanRegistryError {
     WrongCurrentStatus = 3,
     /// Loan tokens are soulbound and cannot be transferred or approved.
     NonTransferable = 4,
-    /// A repayment's allocations sum to more than the off-taker received.
+    /// A repayment's allocations do not sum exactly to what the off-taker
+    /// received.
     WrongRepaymentData = 5,
     /// `repayment_id` does not exist for the loan.
     NonExistentRepayment = 6,
@@ -30,9 +31,9 @@ pub enum LoanRegistryError {
     OfftakerExceedsPrice = 12,
     /// Cumulative net disbursed would exceed the original senior tranche.
     DisbursementExceedsTranche = 13,
-    /// `undisburse` was called with no outstanding disbursement to reverse.
+    /// `undisburse` named a disbursement the loan does not have.
     NoDisbursements = 14,
-    /// `undisburse` amount exceeds the last disbursement's remaining balance.
+    /// `undisburse` amount exceeds the disbursement's remaining balance.
     AmountExceedsRemaining = 15,
     /// Amount exceeds the loan's current outstanding balance.
     AmountExceedsOutstanding = 16,

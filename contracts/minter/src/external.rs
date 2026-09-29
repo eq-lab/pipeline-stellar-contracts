@@ -139,19 +139,25 @@ pub fn vault_burn_shares(e: &Env, owner: &Address, shares: i128) -> i128 {
 
 // ################## LOAN REGISTRY ##################
 
-pub fn registry_disburse(e: &Env, loan_id: u32, amount: u128) {
-    e.invoke_contract::<()>(
+/// Returns the registry's index for the new disbursement.
+pub fn registry_disburse(e: &Env, loan_id: u32, amount: u128) -> u32 {
+    e.invoke_contract(
         &store::loan_registry(e),
         &Symbol::new(e, "disburse"),
         vec![e, loan_id.into_val(e), amount.into_val(e)],
-    );
+    )
 }
 
-pub fn registry_undisburse(e: &Env, loan_id: u32, amount: u128) {
+pub fn registry_undisburse(e: &Env, loan_id: u32, index: u32, amount: u128) {
     e.invoke_contract::<()>(
         &store::loan_registry(e),
         &Symbol::new(e, "undisburse"),
-        vec![e, loan_id.into_val(e), amount.into_val(e)],
+        vec![
+            e,
+            loan_id.into_val(e),
+            index.into_val(e),
+            amount.into_val(e),
+        ],
     );
 }
 

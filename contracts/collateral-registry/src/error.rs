@@ -8,7 +8,8 @@ pub enum CollateralRegistryError {
     NonExistentLot = 1,
     /// A loan already carries 32 lots.
     TooManyLots = 2,
-    /// `quantity` must be greater than zero.
+    /// A quantity must be greater than zero (not negative, for
+    /// `adjust_quantity`).
     InvalidQuantity = 3,
     /// `haircut_bps` exceeds 10,000 (100%).
     InvalidHaircut = 4,
@@ -35,4 +36,6 @@ pub enum CollateralRegistryError {
     NotConfigured = 14,
     /// A checked arithmetic operation overflowed.
     Overflow = 15,
+    /// A mark's `value_per_unit` must not be negative.
+    InvalidValue = 16,
 }

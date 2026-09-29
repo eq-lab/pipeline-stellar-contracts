@@ -134,7 +134,7 @@ fn constructor_sets_config() {
 }
 
 #[test]
-fn default_opens_the_pocket_at_the_ledger_before() {
+fn default_opens_the_pocket_at_the_carve_out_ledger() {
     let s = setup();
     staker(&s, 600);
     staker(&s, 400);
@@ -142,7 +142,7 @@ fn default_opens_the_pocket_at_the_ledger_before() {
     assert_eq!(default_loan(&s, 500), 500);
 
     let p = s.pocket.pocket(&LOAN);
-    assert_eq!(p.snapshot_ledger, 199);
+    assert_eq!(p.snapshot_ledger, 200);
     assert_eq!(p.supply_at_snapshot, 1_000);
     assert_eq!(p.held, 500);
     assert_eq!(s.vault.total_assets(), 500);
@@ -247,6 +247,28 @@ fn unrelease_is_refused_once_claimed() {
         s.pocket.try_unrelease(&LOAN, &500, &0),
         Err(Ok(PocketError::ExceedsReleased.into()))
     );
+}
+
+#[test]
+fn unrelease_is_refused_after_a_partial_claim_of_an_earlier_release() {
+    let s = setup();
+    let a = staker(&s, 500);
+    let b = staker(&s, 500);
+    default_loan(&s, 500);
+    recover(&s, 50, 0);
+    recover(&s, 50, 0);
+    s.pocket.claim(&a, &LOAN);
+
+    // Reversing the second release fits in the unclaimed total, but would
+    // shrink b's entitlement to 25 while the pool b claims from is gone: b
+    // would be paid out of `held`, and the write-down would then fail.
+    assert_eq!(
+        s.pocket.try_unrelease(&LOAN, &50, &0),
+        Err(Ok(PocketError::AlreadyClaimed.into()))
+    );
+    assert_eq!(s.pocket.claim(&b, &LOAN), 50);
+    assert_eq!(s.pocket.burn(&LOAN, &400), 400);
+    assert_backed(&s);
 }
 
 #[test]
