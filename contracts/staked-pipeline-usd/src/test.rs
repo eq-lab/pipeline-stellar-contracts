@@ -243,7 +243,8 @@ fn balance_history_follows_deposits_transfers_and_withdrawals() {
     let other = Address::generate(&r.e);
 
     r.e.ledger().set_sequence_number(110);
-    r.vault.transfer(&lp, MuxedAddress::from(other.clone()), &(shares / 4));
+    r.vault
+        .transfer(&lp, MuxedAddress::from(other.clone()), &(shares / 4));
     r.e.ledger().set_sequence_number(120);
     r.vault.redeem(&(shares / 4), &lp, &lp, &lp);
 
@@ -284,7 +285,8 @@ fn balances_from_before_the_upgrade_read_back() {
     });
 
     r.e.ledger().set_sequence_number(200);
-    r.vault.transfer(&legacy, MuxedAddress::from(untouched.clone()), &400);
+    r.vault
+        .transfer(&legacy, MuxedAddress::from(untouched.clone()), &400);
 
     assert_eq!(r.vault.balance_at(&legacy, &150), 1_000);
     assert_eq!(r.vault.balance_at(&legacy, &200), 600);

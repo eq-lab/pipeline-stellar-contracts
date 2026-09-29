@@ -21,7 +21,9 @@ struct MockCollateral;
 #[contractimpl]
 impl MockCollateral {
     pub fn set_quantity(e: &Env, loan_id: u32, qty: i128) {
-        e.storage().persistent().set(&(symbol_short!("q"), loan_id), &qty);
+        e.storage()
+            .persistent()
+            .set(&(symbol_short!("q"), loan_id), &qty);
     }
     pub fn cargo_quantity(e: &Env, loan_id: u32) -> i128 {
         e.storage()
@@ -130,7 +132,11 @@ fn draw_loan(s: &Setup) -> u32 {
     let ret = s.am.execute(
         &s.registry.address,
         &Symbol::new(e, "draw_loan"),
-        &vec![e, String::from_str(e, "uri").into_val(e), economics.into_val(e)],
+        &vec![
+            e,
+            String::from_str(e, "uri").into_val(e),
+            economics.into_val(e),
+        ],
         &s.admin,
     );
     u32::try_from_val(e, &ret).unwrap()
@@ -140,7 +146,10 @@ fn draw_loan(s: &Setup) -> u32 {
 /// hand its admin to the factory.
 fn deploy_deal_assets(s: &Setup, loan_id: u32) {
     let e = &s.env;
-    for (prefix, issuer) in [(&b"DEBT"[..], &s.debt_issuer), (&b"CARGO"[..], &s.cargo_issuer)] {
+    for (prefix, issuer) in [
+        (&b"DEBT"[..], &s.debt_issuer),
+        (&b"CARGO"[..], &s.cargo_issuer),
+    ] {
         let sac = e
             .deployer()
             .with_stellar_asset(asset_xdr(e, prefix, issuer, loan_id))
@@ -341,7 +350,11 @@ fn set_issuers_changes_future_deal_addresses() {
     exec(
         &s,
         "set_issuers",
-        vec![&s.env, debt_issuer.into_val(&s.env), cargo_issuer.into_val(&s.env)],
+        vec![
+            &s.env,
+            debt_issuer.into_val(&s.env),
+            cargo_issuer.into_val(&s.env),
+        ],
     );
     assert_ne!(s.factory.debt_address(&7), before);
     assert_eq!(s.factory.debt_issuer(), debt_issuer);

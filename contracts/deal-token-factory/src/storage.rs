@@ -50,8 +50,12 @@ pub fn set_registries(e: &Env, loan_registry: &Address, collateral_registry: &Ad
 }
 
 pub fn set_issuers(e: &Env, debt_issuer: &Address, cargo_issuer: &Address) {
-    e.storage().instance().set(&DataKey::DebtIssuer, debt_issuer);
-    e.storage().instance().set(&DataKey::CargoIssuer, cargo_issuer);
+    e.storage()
+        .instance()
+        .set(&DataKey::DebtIssuer, debt_issuer);
+    e.storage()
+        .instance()
+        .set(&DataKey::CargoIssuer, cargo_issuer);
 }
 
 pub fn has_deal(e: &Env, loan_id: u32) -> bool {

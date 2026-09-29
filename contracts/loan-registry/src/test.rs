@@ -50,7 +50,9 @@ struct MockStakedPlusd;
 #[contractimpl]
 impl MockStakedPlusd {
     pub fn __constructor(e: &Env, shortfall: i128) {
-        e.storage().instance().set(&symbol_short!("short"), &shortfall);
+        e.storage()
+            .instance()
+            .set(&symbol_short!("short"), &shortfall);
     }
 
     pub fn carve_out(e: &Env, _caller: Address, _loan_id: u32, amount: i128) -> i128 {
@@ -71,7 +73,9 @@ struct MockPocket;
 #[contractimpl]
 impl MockPocket {
     pub fn __constructor(e: &Env, shortfall: i128) {
-        e.storage().instance().set(&symbol_short!("short"), &shortfall);
+        e.storage()
+            .instance()
+            .set(&symbol_short!("short"), &shortfall);
     }
 
     pub fn burn(e: &Env, _loan_id: u32, amount: i128) -> i128 {
@@ -860,7 +864,12 @@ fn set_default_tracks_what_the_vault_could_not_move() {
     let e = &s.env;
 
     let short_vault = deploy_mock_staked_plusd(e, 1_000_000);
-    exec_via_access_manager(&s, &s.admin, "set_staked_plusd", vec![e, short_vault.into_val(e)]);
+    exec_via_access_manager(
+        &s,
+        &s.admin,
+        "set_staked_plusd",
+        vec![e, short_vault.into_val(e)],
+    );
     exec_via_access_manager(&s, &s.servicer, "set_default", vec![e, loan_id.into_val(e)]);
 
     assert_eq!(s.registry.unabsorbed_total(), 1_000_000);
@@ -908,7 +917,10 @@ fn write_down_reduces_outstanding_and_burns_from_pocket() {
         vec![e, loan_id.into_val(e), 3_000_000u128.into_val(e)],
     );
 
-    assert_eq!(s.registry.mutable_loan_data(&loan_id).written_down, 3_000_000);
+    assert_eq!(
+        s.registry.mutable_loan_data(&loan_id).written_down,
+        3_000_000
+    );
     assert_eq!(
         s.registry.outstanding(&loan_id),
         DEFAULT_SENIOR_TRANCHE - 3_000_000
@@ -929,7 +941,12 @@ fn write_down_tracks_unabsorbed_total() {
 
     // The pocket holds 1M less than each write-down asks to burn.
     let short_pocket = deploy_mock_pocket(&s.env, 1_000_000);
-    exec_via_access_manager(&s, &s.admin, "set_pocket", vec![e, short_pocket.into_val(e)]);
+    exec_via_access_manager(
+        &s,
+        &s.admin,
+        "set_pocket",
+        vec![e, short_pocket.into_val(e)],
+    );
 
     exec_via_access_manager(&s, &s.servicer, "set_default", vec![e, loan_id.into_val(e)]);
     exec_via_access_manager(

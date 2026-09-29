@@ -12,7 +12,9 @@ use collateral_registry::{
     ControlKind, LotKind, LotStage, PledgeLot, Unit,
 };
 use deal_token_factory::{asset_xdr, DealTokenFactory, DealTokenFactoryClient};
-use loan_registry::{ClosureReason, ImmutableLoanData, LoanRegistry, LoanRegistryClient, LoanStatus};
+use loan_registry::{
+    ClosureReason, ImmutableLoanData, LoanRegistry, LoanRegistryClient, LoanStatus,
+};
 use minter::{Minter, MinterClient, RateLimitConfig, RepaymentData};
 use pocket::{Pocket, PocketClient};
 use staked_pipeline_usd::{StakedPipelineUSD, StakedPipelineUSDClient};
@@ -155,10 +157,8 @@ fn setup<'a>() -> Setup<'a> {
             String::from_str(e, "PLLR"),
         ),
     );
-    let collateral_addr = env.register(
-        CollateralRegistry,
-        (am_addr.clone(), registry_addr.clone()),
-    );
+    let collateral_addr =
+        env.register(CollateralRegistry, (am_addr.clone(), registry_addr.clone()));
     let (debt_issuer, cargo_issuer) = (issuer(e), issuer(e));
     let factory_addr = env.register(
         DealTokenFactory,
@@ -275,19 +275,30 @@ fn draw_and_disburse(s: &Setup, amount: i128) -> u32 {
         &s.exec(
             &s.registry.address,
             "draw_loan",
-            vec![e, String::from_str(e, "uri").into_val(e), economics.into_val(e)],
+            vec![
+                e,
+                String::from_str(e, "uri").into_val(e),
+                economics.into_val(e),
+            ],
         ),
     )
     .unwrap();
     // `new-deal`: deploy the pair, hand the admins to the factory, register.
-    for (prefix, issuer) in [(&b"DEBT"[..], &s.debt_issuer), (&b"CARGO"[..], &s.cargo_issuer)] {
+    for (prefix, issuer) in [
+        (&b"DEBT"[..], &s.debt_issuer),
+        (&b"CARGO"[..], &s.cargo_issuer),
+    ] {
         let sac = e
             .deployer()
             .with_stellar_asset(asset_xdr(e, prefix, issuer, loan_id))
             .deploy();
         StellarAssetClient::new(e, &sac).set_admin(&s.factory.address);
     }
-    s.exec(&s.factory.address, "register_deal", vec![e, loan_id.into_val(e)]);
+    s.exec(
+        &s.factory.address,
+        "register_deal",
+        vec![e, loan_id.into_val(e)],
+    );
     s.exec(
         &s.minter.address,
         "disburse",
@@ -369,7 +380,12 @@ fn default_recovery_write_down_and_claims() {
     s.assert_debt_mirrors(loan_id);
 
     // Write down 100: burned from what the pocket still holds.
-    loan_call(&s, "write_down", loan_id, Some((100 * UNIT as u128).into_val(&e)));
+    loan_call(
+        &s,
+        "write_down",
+        loan_id,
+        Some((100 * UNIT as u128).into_val(&e)),
+    );
     let p = s.pocket.pocket(&loan_id);
     assert_eq!((p.held, p.burned_total), (200 * UNIT, 100 * UNIT));
     assert_eq!(s.registry.outstanding(&loan_id), 200 * UNIT as u128);
@@ -382,7 +398,12 @@ fn default_recovery_write_down_and_claims() {
     s.assert_invariant();
 
     // Write off the rest and close.
-    loan_call(&s, "write_down", loan_id, Some((200 * UNIT as u128).into_val(&e)));
+    loan_call(
+        &s,
+        "write_down",
+        loan_id,
+        Some((200 * UNIT as u128).into_val(&e)),
+    );
     loan_call(
         &s,
         "close_defaulted",
@@ -528,7 +549,11 @@ fn liquidated_cargo_is_a_recovery_and_default_works_with_the_vault_paused() {
     // The spec's sequence: pause the vault, default, unpause.
     e.ledger().set_sequence_number(200);
     e.ledger().set_timestamp(YEAR);
-    s.exec(&s.vault.address, "pause", vec![&e, s.admin.clone().into_val(&e)]);
+    s.exec(
+        &s.vault.address,
+        "pause",
+        vec![&e, s.admin.clone().into_val(&e)],
+    );
     loan_call(&s, "set_default", loan_id, None);
     assert_eq!(s.pocket.pocket(&loan_id).held, 500 * UNIT);
     assert!(s.vault.paused());
@@ -536,7 +561,11 @@ fn liquidated_cargo_is_a_recovery_and_default_works_with_the_vault_paused() {
         s.vault.try_deposit(&1, &a, &a, &a),
         Err(Ok(PausableError::EnforcedPause.into()))
     );
-    s.exec(&s.vault.address, "unpause", vec![&e, s.admin.clone().into_val(&e)]);
+    s.exec(
+        &s.vault.address,
+        "unpause",
+        vec![&e, s.admin.clone().into_val(&e)],
+    );
     s.assert_invariant();
 
     // Sell 60 MT; the sale proceeds come in as a recovery tagged with the sale.

@@ -72,23 +72,31 @@ fn put(e: &Env, key: &DataKey, checkpoint: &Checkpoint) {
 
 /// Appends `{now, after}` to a series (or overwrites the last checkpoint if it
 /// is from this ledger), seeding an empty series with `{0, before}`.
-fn write(
-    e: &Env,
-    count_key: DataKey,
-    item: impl Fn(u32) -> DataKey,
-    before: i128,
-    after: i128,
-) {
+fn write(e: &Env, count_key: DataKey, item: impl Fn(u32) -> DataKey, before: i128, after: i128) {
     let ledger = e.ledger().sequence();
     let mut n = count(e, &count_key);
     if n == 0 && before != 0 {
-        put(e, &item(0), &Checkpoint { ledger: 0, balance: before });
+        put(
+            e,
+            &item(0),
+            &Checkpoint {
+                ledger: 0,
+                balance: before,
+            },
+        );
         n = 1;
     }
     if n > 0 && get(e, &item(n - 1)).ledger == ledger {
         n -= 1;
     }
-    put(e, &item(n), &Checkpoint { ledger, balance: after });
+    put(
+        e,
+        &item(n),
+        &Checkpoint {
+            ledger,
+            balance: after,
+        },
+    );
     e.storage().persistent().set(&count_key, &(n + 1));
     extend_persistent(e, &count_key);
 }
@@ -135,7 +143,13 @@ pub fn write_holder(e: &Env, holder: &Address, before: i128, after: i128) {
 }
 
 pub fn write_supply(e: &Env, before: i128, after: i128) {
-    write(e, DataKey::SupplyCount, DataKey::SupplyCheckpoint, before, after);
+    write(
+        e,
+        DataKey::SupplyCount,
+        DataKey::SupplyCheckpoint,
+        before,
+        after,
+    );
 }
 
 pub fn holder_at(e: &Env, holder: &Address, ledger: u32, current: i128) -> i128 {
@@ -149,5 +163,11 @@ pub fn holder_at(e: &Env, holder: &Address, ledger: u32, current: i128) -> i128 
 }
 
 pub fn supply_at(e: &Env, ledger: u32, current: i128) -> i128 {
-    read(e, DataKey::SupplyCount, DataKey::SupplyCheckpoint, ledger, current)
+    read(
+        e,
+        DataKey::SupplyCount,
+        DataKey::SupplyCheckpoint,
+        ledger,
+        current,
+    )
 }

@@ -33,7 +33,8 @@ pub const YEAR: u128 = 31_557_600;
 
 /// PLUSD amounts are `i128`; loan money here is `u128`.
 fn to_i128(e: &Env, amount: u128) -> i128 {
-    i128::try_from(amount).unwrap_or_else(|_| panic_with_error!(e, LoanRegistryError::InvalidAmount))
+    i128::try_from(amount)
+        .unwrap_or_else(|_| panic_with_error!(e, LoanRegistryError::InvalidAmount))
 }
 
 #[contract]

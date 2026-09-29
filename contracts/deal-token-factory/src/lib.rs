@@ -8,7 +8,8 @@
 //! The SACs are deployed off-chain (`new-deal`), and each issuer signs
 //! `set_admin(factory)` before `register_deal`.
 use soroban_sdk::{
-    address_payload::AddressPayload, contract, contractimpl, panic_with_error,
+    address_payload::AddressPayload,
+    contract, contractimpl, panic_with_error,
     token::{StellarAssetClient, TokenClient},
     vec, Address, Bytes, BytesN, Env, IntoVal, Symbol,
 };
