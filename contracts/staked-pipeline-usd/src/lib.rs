@@ -1,5 +1,8 @@
 #![no_std]
-use soroban_sdk::{contract, contractimpl, Address, BytesN, Env, MuxedAddress, String};
+use soroban_sdk::{
+    contract, contractimpl, panic_with_error, token::TokenClient, vec, Address, BytesN, Env,
+    IntoVal, MuxedAddress, String, Symbol,
+};
 use stellar_access::ownable::{self as ownable, Ownable};
 use stellar_contract_utils::{
     pausable::{self as pausable, Pausable},
@@ -9,9 +12,18 @@ use ttl::extend_instance;
 
 use stellar_macros::{only_owner, when_not_paused};
 use stellar_tokens::{
-    fungible::{Base, FungibleToken},
+    fungible::{Base, ContractOverrides, FungibleToken},
     vault::{FungibleVault, Vault},
 };
+
+mod error;
+mod event;
+mod storage;
+
+pub use error::StakedPlusdError;
+pub use storage::{Checkpoint, Reporters};
+
+use storage as store;
 
 #[contract]
 pub struct StakedPipelineUSD;
@@ -32,6 +44,170 @@ impl StakedPipelineUSD {
         Base::set_metadata(e, Self::decimals(e), name, symbol);
         ownable::set_owner(e, &access_manager);
     }
+
+    // ################## REPORTERS ##################
+
+    /// Moves up to `amount` of the vault's PLUSD to the pocket for a
+    /// defaulted loan and opens it, owned by the share holders as of the
+    /// ledger before this one. The snapshot supply is passed to the pocket
+    /// rather than read back by it (Soroban forbids re-entry). Works while
+    /// paused. Returns what was moved.
+    pub fn carve_out(e: &Env, caller: Address, loan_id: u32, amount: i128) -> i128 {
+        let reporters = store::reporters(e);
+        Self::require_reporter(e, &caller, &reporters.loan_registry);
+        extend_instance(e);
+
+        let moved = Self::send_assets(e, &reporters.pocket, amount);
+        let snapshot_ledger = e.ledger().sequence().saturating_sub(1);
+        let supply_at_snapshot = Self::total_supply_at(e, snapshot_ledger);
+        e.invoke_contract::<()>(
+            &reporters.pocket,
+            &Symbol::new(e, "open"),
+            vec![
+                e,
+                loan_id.into_val(e),
+                moved.into_val(e),
+                snapshot_ledger.into_val(e),
+                supply_at_snapshot.into_val(e),
+            ],
+        );
+
+        event::CarvedOut {
+            loan_id,
+            amount,
+            moved,
+            snapshot_ledger,
+        }
+        .publish(e);
+        moved
+    }
+
+    /// Moves up to `amount` of the vault's PLUSD to the minter, which burns
+    /// it (a loss absorbed by every share holder). Works while paused.
+    /// Returns what was moved.
+    pub fn pull(e: &Env, caller: Address, amount: i128) -> i128 {
+        let reporters = store::reporters(e);
+        Self::require_reporter(e, &caller, &reporters.minter);
+        extend_instance(e);
+
+        let pulled = Self::send_assets(e, &reporters.minter, amount);
+        event::Pulled { amount, pulled }.publish(e);
+        pulled
+    }
+
+    /// Burns `owner`'s `shares` without their signature and moves the PLUSD
+    /// they were worth to the minter, which burns it (reversing fee shares
+    /// minted for a repayment that is being undone). Works while paused.
+    /// Returns the PLUSD moved.
+    pub fn burn_shares(e: &Env, caller: Address, owner: Address, shares: i128) -> i128 {
+        let reporters = store::reporters(e);
+        Self::require_reporter(e, &caller, &reporters.minter);
+        extend_instance(e);
+        if shares < 0 {
+            panic_with_error!(e, StakedPlusdError::InvalidAmount);
+        }
+
+        let assets = Vault::preview_redeem(e, shares);
+        Self::tracked(e, &owner, None, || {
+            Vault::withdraw_internal(e, &reporters.minter, &owner, assets, shares, &owner)
+        });
+
+        event::SharesBurned {
+            owner,
+            shares,
+            assets,
+        }
+        .publish(e);
+        assets
+    }
+
+    #[only_owner]
+    pub fn set_reporters(e: &Env, loan_registry: Address, minter: Address, pocket: Address) {
+        extend_instance(e);
+        store::set_reporters(
+            e,
+            &Reporters {
+                loan_registry: loan_registry.clone(),
+                minter: minter.clone(),
+                pocket: pocket.clone(),
+            },
+        );
+        event::ReportersSet {
+            loan_registry,
+            minter,
+            pocket,
+        }
+        .publish(e);
+    }
+
+    // ################## VIEWS ##################
+
+    /// `holder`'s share balance at the end of `ledger`: the last checkpoint at
+    /// or before it; 0 if none.
+    pub fn balance_at(e: &Env, holder: Address, ledger: u32) -> i128 {
+        let current = Base::balance(e, &holder);
+        store::holder_at(e, &holder, ledger, current)
+    }
+
+    /// Total share supply at the end of `ledger`.
+    pub fn total_supply_at(e: &Env, ledger: u32) -> i128 {
+        store::supply_at(e, ledger, Base::total_supply(e))
+    }
+
+    pub fn reporters(e: &Env) -> Reporters {
+        store::reporters(e)
+    }
+
+    // ################## INTERNAL ##################
+
+    fn require_reporter(e: &Env, caller: &Address, expected: &Address) {
+        if caller != expected {
+            panic_with_error!(e, StakedPlusdError::Unauthorized);
+        }
+        caller.require_auth();
+    }
+
+    /// Transfers `min(amount, total_assets)` of the vault's PLUSD to `to`.
+    fn send_assets(e: &Env, to: &Address, amount: i128) -> i128 {
+        if amount < 0 {
+            panic_with_error!(e, StakedPlusdError::InvalidAmount);
+        }
+        let sent = amount.min(Vault::total_assets(e));
+        if sent > 0 {
+            TokenClient::new(e, &Vault::query_asset(e)).transfer(
+                &e.current_contract_address(),
+                to,
+                &sent,
+            );
+        }
+        sent
+    }
+
+    /// Runs `op`, then checkpoints the share balances of `a` and `b` and the
+    /// total supply wherever they changed.
+    fn tracked<R>(e: &Env, a: &Address, b: Option<&Address>, op: impl FnOnce() -> R) -> R {
+        let a_before = Base::balance(e, a);
+        let b_before = b.map(|b| Base::balance(e, b));
+        let supply_before = Base::total_supply(e);
+
+        let result = op();
+
+        let a_after = Base::balance(e, a);
+        if a_after != a_before {
+            store::write_holder(e, a, a_before, a_after);
+        }
+        if let (Some(b), Some(b_before)) = (b, b_before) {
+            let b_after = Base::balance(e, b);
+            if b_after != b_before {
+                store::write_holder(e, b, b_before, b_after);
+            }
+        }
+        let supply_after = Base::total_supply(e);
+        if supply_after != supply_before {
+            store::write_supply(e, supply_before, supply_after);
+        }
+        result
+    }
 }
 
 #[contractimpl(contracttrait)]
@@ -41,6 +217,19 @@ impl FungibleToken for StakedPipelineUSD {
     fn decimals(e: &Env) -> u32 {
         Vault::decimals(e)
     }
+
+    fn transfer(e: &Env, from: Address, to: MuxedAddress, amount: i128) {
+        let to_address = to.address();
+        Self::tracked(e, &from, Some(&to_address), || {
+            Vault::transfer(e, &from, &to, amount)
+        });
+    }
+
+    fn transfer_from(e: &Env, spender: Address, from: Address, to: Address, amount: i128) {
+        Self::tracked(e, &from, Some(&to), || {
+            Vault::transfer_from(e, &spender, &from, &to, amount)
+        });
+    }
 }
 
 #[contractimpl(contracttrait)]
@@ -48,13 +237,17 @@ impl FungibleVault for StakedPipelineUSD {
     #[when_not_paused]
     fn deposit(e: &Env, assets: i128, receiver: Address, from: Address, operator: Address) -> i128 {
         extend_instance(e);
-        Vault::deposit(e, assets, receiver, from, operator)
+        Self::tracked(e, &receiver, None, || {
+            Vault::deposit(e, assets, receiver.clone(), from, operator)
+        })
     }
 
     #[when_not_paused]
     fn mint(e: &Env, shares: i128, receiver: Address, from: Address, operator: Address) -> i128 {
         extend_instance(e);
-        Vault::mint(e, shares, receiver, from, operator)
+        Self::tracked(e, &receiver, None, || {
+            Vault::mint(e, shares, receiver.clone(), from, operator)
+        })
     }
 
     #[when_not_paused]
@@ -66,13 +259,17 @@ impl FungibleVault for StakedPipelineUSD {
         operator: Address,
     ) -> i128 {
         extend_instance(e);
-        Vault::withdraw(e, assets, receiver, owner, operator)
+        Self::tracked(e, &owner, None, || {
+            Vault::withdraw(e, assets, receiver, owner.clone(), operator)
+        })
     }
 
     #[when_not_paused]
     fn redeem(e: &Env, shares: i128, receiver: Address, owner: Address, operator: Address) -> i128 {
         extend_instance(e);
-        Vault::redeem(e, shares, receiver, owner, operator)
+        Self::tracked(e, &owner, None, || {
+            Vault::redeem(e, shares, receiver, owner.clone(), operator)
+        })
     }
 }
 

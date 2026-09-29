@@ -1,0 +1,13 @@
+use soroban_sdk::contracterror;
+
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum StakedPlusdError {
+    /// `set_reporters` has not been called yet.
+    NotConfigured = 1,
+    /// The caller is not the reporter this function is reserved for.
+    Unauthorized = 2,
+    /// Amount must not be negative.
+    InvalidAmount = 3,
+}
