@@ -1,5 +1,6 @@
 //! End-to-end happy path: deposit USDC, claim PLUSD, stake, accrue yield,
-//! redeem, then withdraw back to USDC.
+//! redeem, then withdraw back to USDC. Once each step settles, PLUSD supply
+//! equals the minter's `total_assets` (custody USDC + bank cash).
 
 use access_manager::{AccessManager, AccessManagerClient};
 use deposit_manager::{
@@ -232,6 +233,13 @@ fn setup<'a>() -> Setup<'a> {
         &0,
         &access_manager_admin,
     );
+    // The custodian's USDC counts toward the minter's `total_assets`.
+    access_manager.execute(
+        &minter.address,
+        &Symbol::new(&env, "set_custodians"),
+        &vec![&env, vec![&env, custodian.clone()].into_val(&env)],
+        &access_manager_admin,
+    );
 
     Setup {
         env: env.clone(),
@@ -254,6 +262,19 @@ fn setup<'a>() -> Setup<'a> {
 }
 
 impl Setup<'_> {
+    /// Rule 1. Every PLUSD holder in this flow: the user, the vault, the queue.
+    fn assert_invariant(&self) {
+        let supply: i128 = [
+            &self.user,
+            &self.s_plusd.address,
+            &self.withdrawal_queue.address,
+        ]
+        .iter()
+        .map(|who| self.plusd_token.balance(who))
+        .sum();
+        assert_eq!(supply, self.minter.total_assets());
+    }
+
     /// Accrues `amount` of PLUSD yield onto the vault: the minter books it as
     /// bank income and mints it into the vault.
     fn add_yield(&self, amount: i128) {
@@ -292,6 +313,7 @@ fn full_user_flow() {
         DEPOSIT
     );
     assert_eq!(s.plusd_token.balance(&s.user), DEPOSIT);
+    s.assert_invariant();
 
     let shares = s.s_plusd.deposit(&DEPOSIT, &s.user, &s.user, &s.user);
     assert_eq!(shares, DEPOSIT);
@@ -303,6 +325,7 @@ fn full_user_flow() {
     let bumped_assets = DEPOSIT + yield_amount;
     assert_eq!(s.s_plusd.total_assets(), bumped_assets);
     assert_eq!(s.s_plusd.total_supply(), shares);
+    s.assert_invariant();
 
     // The vault's virtual offset rounds the payout down a touch, so it lands
     // just under the naive half of the bumped assets.
@@ -326,6 +349,7 @@ fn full_user_flow() {
         s.plusd_token.balance(&s.withdrawal_queue.address),
         withdraw_amount
     );
+    s.assert_invariant();
 
     let w_digest =
         s.withdrawal_queue
@@ -349,4 +373,5 @@ fn full_user_flow() {
             .claimed
     );
     assert_eq!(s.s_plusd.balance(&s.user), shares - redeem_shares);
+    s.assert_invariant();
 }

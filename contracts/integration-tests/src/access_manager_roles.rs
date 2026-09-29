@@ -246,7 +246,7 @@ fn setup<'a>() -> Setup<'a> {
             into_symbol(&env, "set_staked_plusd"),
             into_symbol(&env, "set_max_fee_bps"),
             into_symbol(&env, "set_max_residual"),
-            into_symbol(&env, "provision"),
+            into_symbol(&env, "set_pocket"),
             into_symbol(&env, "write_down"),
             into_symbol(&env, "adjust_interest"),
             into_symbol(&env, "cure"),
