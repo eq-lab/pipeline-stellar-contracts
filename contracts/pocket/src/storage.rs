@@ -7,8 +7,8 @@ use crate::error::PocketError;
 #[contracttype]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PocketData {
-    /// The ledger before `set_default` executed; claims pay by the sPLUSD
-    /// balances at its end.
+    /// The ledger `set_default` executed in; claims pay by the sPLUSD
+    /// balances at its end (sPLUSD freezes them after the carve-out).
     pub snapshot_ledger: u32,
     pub supply_at_snapshot: i128,
     /// PLUSD still backing the loan's outstanding.

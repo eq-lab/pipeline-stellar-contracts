@@ -453,7 +453,38 @@ fn set_floor_updates_value_and_can_exceed_10000() {
     assert_eq!(s.registry.floor_bps(&loan_id), 12_000);
 }
 
+#[test]
+fn set_floor_rejects_unknown_loans() {
+    let s = setup();
+    assert_eq!(
+        s.registry.try_set_floor(&77, &12_000).err(),
+        Some(Ok(
+            loan_registry::LoanRegistryError::NonExistentLoanId.into()
+        ))
+    );
+}
+
 // ################## revalue ##################
+
+#[test]
+fn revalue_rejects_negative_marks_but_allows_zero() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = draw_loan(&s, 0);
+    let lot_id = pledge(&s, loan_id, default_cargo_lot(e, Unit::Dmt, 100, 0));
+    let report = BytesN::<32>::from_array(e, &[2u8; 32]);
+    let lme = Symbol::new(e, "LME");
+
+    assert_eq!(
+        s.registry
+            .try_revalue(&loan_id, &lot_id, &-1, &lme, &report)
+            .err(),
+        Some(Ok(CollateralRegistryError::InvalidValue.into()))
+    );
+    s.registry.revalue(&loan_id, &lot_id, &0, &lme, &report);
+    let mark = first_mark(&s.registry.lot(&loan_id, &lot_id).mark).unwrap();
+    assert_eq!(mark.value_per_unit, 0);
+}
 
 #[test]
 fn revalue_sets_mark() {
@@ -827,6 +858,52 @@ fn liquidate_reduces_quantity_and_records_sale() {
     let lot = s.registry.lot(&loan_id, &lot_id);
     assert_eq!(lot.quantity, 0);
     assert_eq!(lot.stage, LotStage::Sold);
+}
+
+#[test]
+fn per_loan_counters_and_floors_stay_out_of_instance_storage() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = draw_loan(&s, DEFAULT_SENIOR_TRANCHE);
+    let lot_id = pledge(&s, loan_id, default_cargo_lot(e, Unit::Dmt, 100, 0));
+    exec_registry(
+        &s,
+        &s.trustee,
+        "set_floor",
+        vec![e, loan_id.into_val(e), 12_000u32.into_val(e)],
+    );
+    exec(
+        &s,
+        &s.loan_registry.address,
+        &s.admin,
+        "set_default",
+        vec![e, loan_id.into_val(e)],
+    );
+    exec_registry(
+        &s,
+        &s.trustee,
+        "liquidate",
+        vec![
+            e,
+            loan_id.into_val(e),
+            lot_id.into_val(e),
+            100i128.into_val(e),
+        ],
+    );
+
+    // The instance is loaded on every call: per-loan keys would grow it
+    // without bound.
+    e.as_contract(&s.registry.address, || {
+        for key in [
+            storage::DataKey::NextLotId(loan_id),
+            storage::DataKey::NextSaleId(loan_id),
+            storage::DataKey::FloorBps(loan_id),
+        ] {
+            assert!(!e.storage().instance().has(&key));
+            assert!(e.storage().persistent().has(&key));
+        }
+    });
+    assert_eq!(s.registry.floor_bps(&loan_id), 12_000);
 }
 
 // ################## views ##################

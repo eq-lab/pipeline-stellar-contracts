@@ -106,8 +106,9 @@ pub struct RepaymentData {
     pub oet_alloc: u128,
 }
 
-/// One draw against the senior tranche. `remaining` tracks how much of
-/// `amount` has not yet been reversed via `undisburse`.
+/// One draw against the senior tranche, addressed by its index in the
+/// loan's list. `remaining` tracks how much of `amount` has not yet been
+/// reversed via `undisburse` (fully reversed draws stay, at 0).
 #[contracttype]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Disbursement {

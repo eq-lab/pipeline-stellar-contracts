@@ -1,5 +1,6 @@
 #![no_std]
-//! Admin of every deal's `DEBT<nnnn>` / `CARGO<nnnn>` classic asset: mirrors
+//! Admin of every deal's `DEBT<nnnn>` / `CARGO<nnnn>` classic asset (the loan
+//! id, zero-padded to at least four digits): mirrors
 //! of the loan record, never money. DEBT (1 token = 1 USD of principal
 //! outstanding) is held by the loan's NFT owner, the capital wallet, frozen
 //! between syncs; CARGO (1 token = 1 unit of pledged cargo) is held by this
@@ -27,18 +28,30 @@ pub use storage::Deal;
 
 use storage as store;
 
-/// Highest loan id a four-digit code can carry.
-pub const MAX_LOAN_ID: u32 = 9_999;
+/// Highest loan id a deal code can carry: `CARGO` plus seven digits fills the
+/// 12-character classic asset code.
+pub const MAX_LOAN_ID: u32 = 9_999_999;
+/// Loan ids are zero-padded to at least this many digits (`DEBT0042`).
+const MIN_DIGITS: usize = 4;
 
 /// Classic `AssetType::CreditAlphanum12` discriminant (XDR union tag).
 const ASSET_TYPE_CREDIT_ALPHANUM12: u32 = 2;
 /// Classic `PublicKeyType::PublicKeyTypeEd25519` discriminant (XDR union tag).
 const PUBLIC_KEY_TYPE_ED25519: u32 = 0;
 
-/// XDR of the classic asset `<prefix><loan_id, 4 digits>` issued by `issuer`,
-/// as `deployer().with_stellar_asset` takes it.
+/// XDR of the classic asset `<prefix><loan_id>` issued by `issuer`, the id
+/// zero-padded to at least four digits (as `printf %04d` does), as
+/// `deployer().with_stellar_asset` takes it.
 pub fn asset_xdr(e: &Env, prefix: &[u8], issuer: &Address, loan_id: u32) -> Bytes {
     if loan_id > MAX_LOAN_ID {
+        panic_with_error!(e, DealTokenFactoryError::LoanIdTooLarge);
+    }
+    let mut digits = 1;
+    while loan_id / 10u32.pow(digits as u32) > 0 {
+        digits += 1;
+    }
+    let digits = digits.max(MIN_DIGITS);
+    if prefix.len() + digits > 12 {
         panic_with_error!(e, DealTokenFactoryError::LoanIdTooLarge);
     }
     let issuer_key = match issuer.to_payload() {
@@ -49,7 +62,7 @@ pub fn asset_xdr(e: &Env, prefix: &[u8], issuer: &Address, loan_id: u32) -> Byte
     let mut code = [0u8; 12];
     code[..prefix.len()].copy_from_slice(prefix);
     let mut n = loan_id;
-    for i in (0..4).rev() {
+    for i in (0..digits).rev() {
         code[prefix.len() + i] = b'0' + (n % 10) as u8;
         n /= 10;
     }
@@ -93,11 +106,13 @@ impl DealTokenFactory {
 
     /// Registers the deal for `loan_id`: its `DEBT<nnnn>` / `CARGO<nnnn>`
     /// SACs must already be deployed with this contract as admin. Lets this
-    /// contract hold its own CARGO. The capital wallet's DEBT trustline is not
-    /// needed yet (`sync_debt` fails until it exists).
+    /// contract hold its own CARGO. The loan must exist. The capital wallet's
+    /// DEBT trustline is not needed yet (`sync_debt` fails until it exists).
     #[only_owner]
     pub fn register_deal(e: &Env, loan_id: u32) -> Deal {
         extend_instance(e);
+        // The registry rejects a loan id it never drew.
+        Self::outstanding(e, loan_id);
         if store::has_deal(e, loan_id) {
             panic_with_error!(e, DealTokenFactoryError::AlreadyRegistered);
         }
@@ -129,17 +144,9 @@ impl DealTokenFactory {
     pub fn sync_debt(e: &Env, loan_id: u32) {
         extend_instance(e);
         let debt = store::deal(e, loan_id).debt;
-        let registry = store::loan_registry(e);
-        let target = to_i128(
-            e,
-            e.invoke_contract(
-                &registry,
-                &Symbol::new(e, "outstanding"),
-                vec![e, loan_id.into_val(e)],
-            ),
-        );
+        let target = Self::outstanding(e, loan_id);
         let holder: Address = e.invoke_contract(
-            &registry,
+            &store::loan_registry(e),
             &Symbol::new(e, "owner_of"),
             vec![e, loan_id.into_val(e)],
         );
@@ -266,6 +273,18 @@ impl DealTokenFactory {
     }
 
     // ################## INTERNAL ##################
+
+    /// The loan's outstanding, per the registry (which rejects unknown loans).
+    fn outstanding(e: &Env, loan_id: u32) -> i128 {
+        to_i128(
+            e,
+            e.invoke_contract(
+                &store::loan_registry(e),
+                &Symbol::new(e, "outstanding"),
+                vec![e, loan_id.into_val(e)],
+            ),
+        )
+    }
 
     fn sac_address(e: &Env, prefix: &[u8], issuer: &Address, loan_id: u32) -> Address {
         e.deployer()

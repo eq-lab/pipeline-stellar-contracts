@@ -48,18 +48,22 @@ impl StakedPipelineUSD {
     // ################## REPORTERS ##################
 
     /// Moves up to `amount` of the vault's PLUSD to the pocket for a
-    /// defaulted loan and opens it, owned by the share holders as of the
-    /// ledger before this one. The snapshot supply is passed to the pocket
-    /// rather than read back by it (Soroban forbids re-entry). Works while
-    /// paused. Returns what was moved.
+    /// defaulted loan and opens it, owned by the share holders at the end of
+    /// this ledger. Share balances are frozen for the rest of the ledger, so
+    /// they are exactly the holders at the moment of the carve-out: whoever
+    /// exited earlier in the ledger took pre-carve NAV and is out of the
+    /// snapshot. The snapshot supply is passed to the pocket rather than read
+    /// back by it (Soroban forbids re-entry). Works while paused. Returns
+    /// what was moved.
     pub fn carve_out(e: &Env, caller: Address, loan_id: u32, amount: i128) -> i128 {
         let reporters = store::reporters(e);
         Self::require_reporter(e, &caller, &reporters.loan_registry);
         extend_instance(e);
 
         let moved = Self::send_assets(e, &reporters.pocket, amount);
-        let snapshot_ledger = e.ledger().sequence().saturating_sub(1);
-        let supply_at_snapshot = Self::total_supply_at(e, snapshot_ledger);
+        let snapshot_ledger = e.ledger().sequence();
+        store::set_carve_ledger(e, snapshot_ledger);
+        let supply_at_snapshot = Base::total_supply(e);
         e.invoke_contract::<()>(
             &reporters.pocket,
             &Symbol::new(e, "open"),
@@ -184,8 +188,12 @@ impl StakedPipelineUSD {
     }
 
     /// Runs `op`, then checkpoints the share balances of `a` and `b` and the
-    /// total supply wherever they changed.
+    /// total supply wherever they changed. Refused in a ledger with a
+    /// carve-out, whose snapshot is the end of that ledger.
     fn tracked<R>(e: &Env, a: &Address, b: Option<&Address>, op: impl FnOnce() -> R) -> R {
+        if store::carve_ledger(e) == Some(e.ledger().sequence()) {
+            panic_with_error!(e, StakedPlusdError::CarveOutLedger);
+        }
         let a_before = Base::balance(e, a);
         let b_before = b.map(|b| Base::balance(e, b));
         let supply_before = Base::total_supply(e);

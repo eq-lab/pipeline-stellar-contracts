@@ -33,45 +33,45 @@ pub fn set_loan_registry(e: &Env, addr: &Address) {
 }
 
 // ################## COUNTERS / CONFIG PER LOAN ##################
+//
+// Persistent, not instance: the instance is one ledger entry loaded on every
+// call, and per-loan keys would grow it without bound.
+
+fn get_u32(e: &Env, key: &DataKey) -> Option<u32> {
+    e.storage()
+        .persistent()
+        .get(key)
+        .inspect(|_| extend_persistent(e, key))
+}
+
+fn set_u32(e: &Env, key: &DataKey, value: u32) {
+    e.storage().persistent().set(key, &value);
+    extend_persistent(e, key);
+}
 
 pub fn next_lot_id(e: &Env, loan_id: u32) -> u32 {
-    e.storage()
-        .instance()
-        .get(&DataKey::NextLotId(loan_id))
-        .unwrap_or(0)
+    get_u32(e, &DataKey::NextLotId(loan_id)).unwrap_or(0)
 }
 
 fn set_next_lot_id(e: &Env, loan_id: u32, id: u32) {
-    e.storage()
-        .instance()
-        .set(&DataKey::NextLotId(loan_id), &id);
+    set_u32(e, &DataKey::NextLotId(loan_id), id);
 }
 
 /// Sale ids start at 1: the minter uses `sale_id = 0` for "not a sale".
 pub fn next_sale_id(e: &Env, loan_id: u32) -> u32 {
-    e.storage()
-        .instance()
-        .get(&DataKey::NextSaleId(loan_id))
-        .unwrap_or(1)
+    get_u32(e, &DataKey::NextSaleId(loan_id)).unwrap_or(1)
 }
 
 fn set_next_sale_id(e: &Env, loan_id: u32, id: u32) {
-    e.storage()
-        .instance()
-        .set(&DataKey::NextSaleId(loan_id), &id);
+    set_u32(e, &DataKey::NextSaleId(loan_id), id);
 }
 
 pub fn floor_bps(e: &Env, loan_id: u32) -> u32 {
-    e.storage()
-        .instance()
-        .get(&DataKey::FloorBps(loan_id))
-        .unwrap_or(0)
+    get_u32(e, &DataKey::FloorBps(loan_id)).unwrap_or(0)
 }
 
 pub fn set_floor_bps(e: &Env, loan_id: u32, bps: u32) {
-    e.storage()
-        .instance()
-        .set(&DataKey::FloorBps(loan_id), &bps);
+    set_u32(e, &DataKey::FloorBps(loan_id), bps);
 }
 
 // ################## LOTS ##################

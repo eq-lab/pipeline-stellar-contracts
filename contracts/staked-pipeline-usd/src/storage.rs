@@ -25,6 +25,8 @@ pub struct Reporters {
 #[contracttype]
 pub enum DataKey {
     Reporters,
+    /// Ledger of the last `carve_out`.
+    CarveLedger,
     /// Number of checkpoints written for a holder.
     HolderCount(Address),
     HolderCheckpoint(Address, u32),
@@ -43,6 +45,16 @@ pub fn reporters(e: &Env) -> Reporters {
 
 pub fn set_reporters(e: &Env, reporters: &Reporters) {
     e.storage().instance().set(&DataKey::Reporters, reporters);
+}
+
+// ################## CARVE-OUT ##################
+
+pub fn carve_ledger(e: &Env) -> Option<u32> {
+    e.storage().instance().get(&DataKey::CarveLedger)
+}
+
+pub fn set_carve_ledger(e: &Env, ledger: u32) {
+    e.storage().instance().set(&DataKey::CarveLedger, &ledger);
 }
 
 // ################## CHECKPOINTS ##################

@@ -205,21 +205,25 @@ fn register_deal_stores_the_padded_pair() {
 }
 
 #[test]
-fn codes_are_padded_to_four_digits() {
+fn codes_are_padded_to_four_digits_and_grow_past_them() {
     let s = setup();
     let e = &s.env;
-    deploy_deal_assets(&s, 42);
-    let deal = register(&s, 42);
-    assert_eq!(
-        TokenClient::new(e, &deal.debt).symbol(),
-        String::from_str(e, "DEBT0042")
-    );
-    deploy_deal_assets(&s, MAX_LOAN_ID);
-    let deal = register(&s, MAX_LOAN_ID);
-    assert_eq!(
-        TokenClient::new(e, &deal.cargo).symbol(),
-        String::from_str(e, "CARGO9999")
-    );
+    for (loan_id, debt, cargo) in [
+        (42, "DEBT0042", "CARGO0042"),
+        (9_999, "DEBT9999", "CARGO9999"),
+        (10_000, "DEBT10000", "CARGO10000"),
+        (MAX_LOAN_ID, "DEBT9999999", "CARGO9999999"),
+    ] {
+        deploy_deal_assets(&s, loan_id);
+        assert_eq!(
+            TokenClient::new(e, &s.factory.debt_address(&loan_id)).symbol(),
+            String::from_str(e, debt)
+        );
+        assert_eq!(
+            TokenClient::new(e, &s.factory.cargo_address(&loan_id)).symbol(),
+            String::from_str(e, cargo)
+        );
+    }
 }
 
 #[test]
@@ -235,9 +239,19 @@ fn register_deal_rejections() {
         )
     };
 
-    // SACs not deployed / admin not handed over yet.
-    assert!(try_register(0).is_err());
+    // The loan must exist, even with its SACs in place.
+    deploy_deal_assets(&s, 0);
+    assert_eq!(
+        s.factory.try_register_deal(&0).err(),
+        Some(Ok(
+            loan_registry::LoanRegistryError::NonExistentLoanId.into()
+        ))
+    );
+
+    // SACs not deployed / admin not handed over yet (loan 0 has its SACs).
+    draw_loan(&s);
     let loan_id = draw_loan(&s);
+    assert!(try_register(loan_id).is_err());
     let sac = e
         .deployer()
         .with_stellar_asset(asset_xdr(e, b"DEBT", &s.debt_issuer, loan_id))

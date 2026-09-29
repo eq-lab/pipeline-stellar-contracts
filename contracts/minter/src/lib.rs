@@ -112,7 +112,7 @@ impl Minter {
         Self::ensure_can_call(e, &caller, "record_wire_in");
         extend_instance(e);
         require_positive(e, amount);
-        Self::consume_ref(e, &ref_hash);
+        Self::consume_mint_ref(e, &ref_hash);
         Self::apply_budget(e, amount);
         Self::add_bank_cash(e, amount);
 
@@ -212,7 +212,7 @@ impl Minter {
         require_positive(e, amount);
         Self::consume_ref(e, &ref_hash);
         Self::sub_bank_cash(e, amount);
-        ext::registry_disburse(e, loan_id, to_u128(e, amount));
+        let index = ext::registry_disburse(e, loan_id, to_u128(e, amount));
         Self::sync_debt(e, loan_id);
 
         let entry_id = store::new_cash_entry(
@@ -227,6 +227,7 @@ impl Minter {
                 reversed: false,
             },
         );
+        store::set_disbursement_index(e, entry_id, index);
         event::CashDisbursed {
             loan_id,
             entry_id,
@@ -261,7 +262,12 @@ impl Minter {
         }
         Self::consume_ref(e, &ref_hash);
         Self::add_bank_cash(e, amount);
-        ext::registry_undisburse(e, loan_id, to_u128(e, amount));
+        ext::registry_undisburse(
+            e,
+            loan_id,
+            store::disbursement_index(e, original_id),
+            to_u128(e, amount),
+        );
         Self::sync_debt(e, loan_id);
 
         original.reversed = true;
@@ -316,7 +322,7 @@ impl Minter {
             + to_i128(e, repayment.perf_fee)
             + to_i128(e, repayment.oet_alloc);
 
-        Self::consume_ref(e, &ref_hash);
+        Self::consume_mint_ref(e, &ref_hash);
         if interest + fees > 0 {
             Self::apply_budget(e, interest + fees);
         }
@@ -596,7 +602,7 @@ impl Minter {
         Self::ensure_can_call(e, &caller, "record_income");
         extend_instance(e);
         require_positive(e, delta);
-        Self::consume_ref(e, &ref_hash);
+        Self::consume_mint_ref(e, &ref_hash);
         Self::apply_budget(e, delta);
         Self::add_bank_cash(e, delta);
         ext::plusd_mint(e, &store::staked_plusd(e), delta);
@@ -872,7 +878,8 @@ impl Minter {
     }
 
     /// Rejects a `ref_hash` seen before and remembers it. The zero hash means
-    /// "none" and is never recorded.
+    /// "none" and is never recorded (minting calls refuse it: see
+    /// `consume_mint_ref`).
     fn consume_ref(e: &Env, ref_hash: &BytesN<32>) {
         if *ref_hash == zero_hash(e) {
             return;
@@ -881,6 +888,15 @@ impl Minter {
             panic_with_error!(e, MinterError::RefHashSeen);
         }
         store::mark_ref(e, ref_hash);
+    }
+
+    /// `consume_ref` for the calls that mint PLUSD against a bank record:
+    /// the zero hash is refused, so the same record cannot mint twice.
+    fn consume_mint_ref(e: &Env, ref_hash: &BytesN<32>) {
+        if *ref_hash == zero_hash(e) {
+            panic_with_error!(e, MinterError::MissingRef);
+        }
+        Self::consume_ref(e, ref_hash);
     }
 
     fn add_bank_cash(e: &Env, amount: i128) {

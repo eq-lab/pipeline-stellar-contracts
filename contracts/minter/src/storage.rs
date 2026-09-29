@@ -33,6 +33,8 @@ pub enum DataKey {
     WireOut(u32),
     Ramp(u32),
     CashEntry(u32),
+    /// `Disbursed` cash entry id -> the loan registry's disbursement index.
+    DisbursementIndex(u32),
     Repayment(u32, u32),
     RefHash(BytesN<32>),
 }
@@ -251,6 +253,17 @@ pub fn cash_entry(e: &Env, id: u32) -> CashEntry {
     persistent_get(
         e,
         &DataKey::CashEntry(id),
+        MinterError::NonExistentCashEntry,
+    )
+}
+
+pub fn set_disbursement_index(e: &Env, entry_id: u32, index: u32) {
+    persistent_set(e, &DataKey::DisbursementIndex(entry_id), &index);
+}
+pub fn disbursement_index(e: &Env, entry_id: u32) -> u32 {
+    persistent_get(
+        e,
+        &DataKey::DisbursementIndex(entry_id),
         MinterError::NonExistentCashEntry,
     )
 }

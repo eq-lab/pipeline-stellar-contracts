@@ -50,4 +50,7 @@ pub enum MinterError {
     WrongEntry = 26,
     /// The vault reported pulling more than requested.
     PulledMoreThanRequested = 27,
+    /// A call that mints PLUSD was given the zero `ref_hash`, which would
+    /// skip the replay check.
+    MissingRef = 28,
 }

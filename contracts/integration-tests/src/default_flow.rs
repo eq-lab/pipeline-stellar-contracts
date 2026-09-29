@@ -352,7 +352,7 @@ fn default_recovery_write_down_and_claims() {
     e.ledger().set_timestamp(YEAR);
     loan_call(&s, "set_default", loan_id, None);
     let p = s.pocket.pocket(&loan_id);
-    assert_eq!((p.snapshot_ledger, p.held), (199, 500 * UNIT));
+    assert_eq!((p.snapshot_ledger, p.held), (200, 500 * UNIT));
     assert_eq!(p.supply_at_snapshot, s.vault.total_supply());
     assert_eq!(s.vault.total_assets(), 500 * UNIT);
     assert!(s.registry.loan_money(&loan_id).carved_out);
@@ -466,6 +466,9 @@ fn cured_loan_repayments_still_go_to_the_pocket() {
     e.ledger().set_timestamp(YEAR);
     loan_call(&s, "set_default", loan_id, None);
     loan_call(&s, "cure", loan_id, None);
+    // Vault shares are frozen for the rest of the carve-out ledger; the fee
+    // stake below needs the next one.
+    e.ledger().set_sequence_number(201);
 
     // Fees are allowed again on WatchList; interest and principal go to the pocket.
     let mut r = recovery(500 * UNIT, 40 * UNIT);
