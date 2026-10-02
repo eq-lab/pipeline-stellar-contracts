@@ -191,6 +191,8 @@ fn setup<'a>() -> Setup<'a> {
             am_addr.clone(),
             String::from_str(&env, "Pipeline Loan Registry"),
             String::from_str(&env, "PLLR"),
+            s_plusd.address.clone(),
+            Address::generate(&env),
         ),
     );
     let minter = MinterClient::new(

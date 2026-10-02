@@ -52,12 +52,15 @@ fn setup<'a>() -> Setup<'a> {
     let access_manager_addr = env.register(AccessManager, (admin.clone(),));
     let access_manager = AccessManagerClient::new(&env, &access_manager_addr);
 
+    let staked_plusd = env.register(MockStakedPlusd, ());
     let loan_registry_addr = env.register(
         LoanRegistry,
         (
             access_manager_addr.clone(),
             String::from_str(&env, NAME),
             String::from_str(&env, SYMBOL),
+            staked_plusd,
+            Address::generate(&env),
         ),
     );
     let loan_registry = LoanRegistryClient::new(&env, &loan_registry_addr);
@@ -79,13 +82,6 @@ fn setup<'a>() -> Setup<'a> {
         &loan_registry_addr,
         &Symbol::new(e, "set_capital_wallet"),
         &vec![e, capital_wallet.into_val(e)],
-        &admin,
-    );
-    let staked_plusd = env.register(MockStakedPlusd, ());
-    access_manager.execute(
-        &loan_registry_addr,
-        &Symbol::new(e, "set_staked_plusd"),
-        &vec![e, staked_plusd.into_val(e)],
         &admin,
     );
 

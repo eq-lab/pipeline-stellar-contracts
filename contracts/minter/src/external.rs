@@ -139,29 +139,27 @@ pub fn vault_burn_shares(e: &Env, owner: &Address, shares: i128) -> i128 {
 
 // ################## LOAN REGISTRY ##################
 
-/// Returns the registry's index for the new disbursement.
-pub fn registry_disburse(e: &Env, loan_id: u32, amount: u128) -> u32 {
-    e.invoke_contract(
+pub fn registry_disburse(e: &Env, loan_id: u32, amount: u128) {
+    e.invoke_contract::<()>(
         &store::loan_registry(e),
         &Symbol::new(e, "disburse"),
         vec![e, loan_id.into_val(e), amount.into_val(e)],
     )
 }
 
-pub fn registry_undisburse(e: &Env, loan_id: u32, index: u32, amount: u128) {
+pub fn registry_undisburse(e: &Env, loan_id: u32, amount: u128) {
     e.invoke_contract::<()>(
         &store::loan_registry(e),
         &Symbol::new(e, "undisburse"),
-        vec![
-            e,
-            loan_id.into_val(e),
-            index.into_val(e),
-            amount.into_val(e),
-        ],
+        vec![e, loan_id.into_val(e), amount.into_val(e)],
     );
 }
 
-pub fn registry_record_payment(e: &Env, loan_id: u32, repayment: &interface::RepaymentData) -> u32 {
+pub fn registry_record_payment(
+    e: &Env,
+    loan_id: u32,
+    repayment: &interface::RepaymentData,
+) -> (u32, bool) {
     e.invoke_contract(
         &store::loan_registry(e),
         &Symbol::new(e, "record_payment"),
@@ -179,17 +177,6 @@ pub fn registry_unrecord_payment(
         &Symbol::new(e, "unrecord_payment"),
         vec![e, loan_id.into_val(e), repayment_id.into_val(e)],
     )
-}
-
-/// Whether the loan's PLUSD was carved out to its pocket (set by its first
-/// `set_default`, never cleared).
-pub fn registry_carved_out(e: &Env, loan_id: u32) -> bool {
-    let money: interface::LoanMoney = e.invoke_contract(
-        &store::loan_registry(e),
-        &Symbol::new(e, "loan_money"),
-        vec![e, loan_id.into_val(e)],
-    );
-    money.carved_out
 }
 
 pub fn registry_outstanding_total(e: &Env) -> u128 {
@@ -211,15 +198,12 @@ pub fn registry_unabsorbed_total(e: &Env) -> u128 {
 // ################## FACTORY ##################
 
 /// Assumed: `factory.sync_debt(loan_id)`. Best effort: `false` on any failure.
-pub fn factory_sync_debt(e: &Env, loan_id: u32) -> bool {
-    matches!(
-        e.try_invoke_contract::<Val, soroban_sdk::Error>(
-            &store::factory(e),
-            &Symbol::new(e, "sync_debt"),
-            vec![e, loan_id.into_val(e)],
-        ),
-        Ok(Ok(_))
-    )
+pub fn factory_sync_debt(e: &Env, loan_id: u32) {
+    e.invoke_contract::<()>(
+        &store::factory(e),
+        &Symbol::new(e, "sync_debt"),
+        vec![e, loan_id.into_val(e)],
+    );
 }
 
 // ################## POCKET ##################

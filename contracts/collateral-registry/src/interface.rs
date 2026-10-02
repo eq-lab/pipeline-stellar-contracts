@@ -13,3 +13,14 @@ pub enum LoanStatus {
     Default,
     Closed,
 }
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoanMoney {
+    pub disbursed: u128,
+    pub repaid: u128,
+    pub written_down: u128,
+    pub outstanding: u128,
+    pub accrued_interest: u128,
+    pub carved_out: bool,
+}

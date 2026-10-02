@@ -20,8 +20,8 @@ mod types;
 pub use error::MinterError;
 pub use interface::RepaymentData;
 pub use types::{
-    CashEntry, CashReason, PoolState, Ramp, RampDirection, RateLimitConfig, Repayment, WireIn,
-    WireInStatus, WireOut, WireOutStatus,
+    AddressesConfig, CashEntry, CashReason, PoolState, Ramp, RampDirection, RateLimitConfig,
+    Repayment, WireIn, WireInStatus, WireOut, WireOutStatus,
 };
 
 use external as ext;
@@ -107,7 +107,6 @@ impl Minter {
         amount: i128,
         value_date: u64,
         ref_hash: BytesN<32>,
-        lp_ref: BytesN<32>,
     ) -> u32 {
         Self::ensure_can_call(e, &caller, "record_wire_in");
         extend_instance(e);
@@ -132,7 +131,6 @@ impl Minter {
                 amount,
                 value_date,
                 ref_hash: ref_hash.clone(),
-                lp_ref: lp_ref.clone(),
                 status,
                 return_ref: zero_hash(e),
             },
@@ -143,7 +141,6 @@ impl Minter {
             amount,
             value_date,
             ref_hash,
-            lp_ref,
         }
         .publish(e);
         id
@@ -152,7 +149,7 @@ impl Minter {
     /// Stakes an escrowed wire's PLUSD into the vault for `receiver`.
     #[only_owner]
     #[when_not_paused]
-    pub fn assign_wire_in(e: &Env, id: u32, receiver: Address, lp_ref: BytesN<32>) {
+    pub fn assign_wire_in(e: &Env, id: u32, receiver: Address) {
         extend_instance(e);
         let mut wire = store::wire_in(e, id);
         if wire.status != WireInStatus::Escrowed {
@@ -162,14 +159,8 @@ impl Minter {
 
         wire.status = WireInStatus::Assigned;
         wire.receiver = receiver.clone();
-        wire.lp_ref = lp_ref.clone();
         store::set_wire_in(e, id, &wire);
-        event::WireInAssigned {
-            id,
-            receiver,
-            lp_ref,
-        }
-        .publish(e);
+        event::WireInAssigned { id, receiver }.publish(e);
     }
 
     /// Returns an escrowed wire: burns its PLUSD and takes the cash back out.
@@ -212,8 +203,8 @@ impl Minter {
         require_positive(e, amount);
         Self::consume_ref(e, &ref_hash);
         Self::sub_bank_cash(e, amount);
-        let index = ext::registry_disburse(e, loan_id, to_u128(e, amount));
-        Self::sync_debt(e, loan_id);
+        ext::registry_disburse(e, loan_id, to_u128(e, amount));
+        ext::factory_sync_debt(e, loan_id);
 
         let entry_id = store::new_cash_entry(
             e,
@@ -227,7 +218,6 @@ impl Minter {
                 reversed: false,
             },
         );
-        store::set_disbursement_index(e, entry_id, index);
         event::CashDisbursed {
             loan_id,
             entry_id,
@@ -262,13 +252,8 @@ impl Minter {
         }
         Self::consume_ref(e, &ref_hash);
         Self::add_bank_cash(e, amount);
-        ext::registry_undisburse(
-            e,
-            loan_id,
-            store::disbursement_index(e, original_id),
-            to_u128(e, amount),
-        );
-        Self::sync_debt(e, loan_id);
+        ext::registry_undisburse(e, loan_id, to_u128(e, amount));
+        ext::factory_sync_debt(e, loan_id);
 
         original.reversed = true;
         store::set_cash_entry(e, original_id, &original);
@@ -327,9 +312,7 @@ impl Minter {
             Self::apply_budget(e, interest + fees);
         }
         Self::add_bank_cash(e, cash);
-        let repayment_id = ext::registry_record_payment(e, loan_id, &repayment);
-
-        let carved_out = ext::registry_carved_out(e, loan_id);
+        let (repayment_id, carved_out) = ext::registry_record_payment(e, loan_id, &repayment);
         let principal = if carved_out {
             if interest > 0 {
                 ext::plusd_mint(e, &store::pocket(e), interest);
@@ -348,7 +331,7 @@ impl Minter {
         } else {
             0
         };
-        Self::sync_debt(e, loan_id);
+        ext::factory_sync_debt(e, loan_id);
 
         store::set_repayment(
             e,
@@ -410,7 +393,7 @@ impl Minter {
         } else {
             Self::absorb(e, rec.interest_minted);
         }
-        Self::sync_debt(e, loan_id);
+        ext::factory_sync_debt(e, loan_id);
 
         rec.reversed = true;
         store::set_repayment(e, loan_id, repayment_id, &rec);
@@ -678,23 +661,6 @@ impl Minter {
         .publish(e);
     }
 
-    #[only_owner]
-    pub fn set_factory(e: &Env, new_factory: Address) {
-        extend_instance(e);
-        store::set_factory(e, &new_factory);
-        event::FactorySet {
-            factory: new_factory,
-        }
-        .publish(e);
-    }
-
-    #[only_owner]
-    pub fn set_pocket(e: &Env, new_pocket: Address) {
-        extend_instance(e);
-        store::set_pocket(e, &new_pocket);
-        event::PocketSet { pocket: new_pocket }.publish(e);
-    }
-
     /// Sets the USDC custody wallets; each must hold a USDC trustline.
     #[only_owner]
     pub fn set_custodians(e: &Env, new_custodians: Vec<Address>) {
@@ -756,32 +722,16 @@ impl Minter {
 
     // ################## VIEWS ##################
 
-    pub fn plusd(e: &Env) -> Address {
-        store::plusd(e)
-    }
-
-    pub fn staked_plusd(e: &Env) -> Address {
-        store::staked_plusd(e)
-    }
-
-    pub fn loan_registry(e: &Env) -> Address {
-        store::loan_registry(e)
-    }
-
-    pub fn treasury(e: &Env) -> Address {
-        store::treasury(e)
-    }
-
-    pub fn factory(e: &Env) -> Address {
-        store::factory(e)
-    }
-
-    pub fn pocket(e: &Env) -> Address {
-        store::pocket(e)
-    }
-
-    pub fn usdc(e: &Env) -> Address {
-        store::usdc(e)
+    pub fn addresses_config(e: &Env) -> AddressesConfig {
+        AddressesConfig {
+            plusd: store::plusd(e),
+            staked_plusd: store::staked_plusd(e),
+            loan_registry: store::loan_registry(e),
+            pocket: store::pocket(e),
+            usdc: store::usdc(e),
+            treasury: store::treasury(e),
+            factory: store::factory(e),
+        }
     }
 
     pub fn custodians(e: &Env) -> Vec<Address> {
@@ -957,12 +907,6 @@ impl Minter {
             pulled,
         }
         .publish(e);
-    }
-
-    fn sync_debt(e: &Env, loan_id: u32) {
-        if !ext::factory_sync_debt(e, loan_id) {
-            event::SyncLagging { loan_id }.publish(e);
-        }
     }
 
     fn custody(e: &Env) -> (Vec<(Address, i128)>, bool) {

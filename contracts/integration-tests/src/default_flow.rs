@@ -72,14 +72,8 @@ impl<'a> Setup<'a> {
     }
 
     fn wire_in(&self, lp: &Address, amount: i128, ref_n: u8) {
-        self.minter.record_wire_in(
-            &self.admin,
-            lp,
-            &amount,
-            &0,
-            &h(&self.env, ref_n),
-            &zero(&self.env),
-        );
+        self.minter
+            .record_wire_in(&self.admin, lp, &amount, &0, &h(&self.env, ref_n));
     }
 
     /// PLUSD supply (the sum over every holder) must equal the minter's
@@ -101,10 +95,6 @@ impl<'a> Setup<'a> {
 
 fn h(e: &Env, n: u8) -> BytesN<32> {
     BytesN::from_array(e, &[n; 32])
-}
-
-fn zero(e: &Env) -> BytesN<32> {
-    BytesN::from_array(e, &[0; 32])
 }
 
 /// A classic issuer account with the flags `issuer-init` sets.
@@ -149,12 +139,25 @@ fn setup<'a>() -> Setup<'a> {
             0u32,
         ),
     );
+    // The pocket names the registry and the minter, which both take the pocket
+    // at construction: deploy it with placeholders, then set its reporters.
+    let pocket_addr = env.register(
+        Pocket,
+        (
+            am_addr.clone(),
+            vault_addr.clone(),
+            Address::generate(e),
+            Address::generate(e),
+        ),
+    );
     let registry_addr = env.register(
         LoanRegistry,
         (
             am_addr.clone(),
             String::from_str(e, "Pipeline Loan Registry"),
             String::from_str(e, "PLLR"),
+            vault_addr.clone(),
+            pocket_addr.clone(),
         ),
     );
     let collateral_addr =
@@ -171,8 +174,6 @@ fn setup<'a>() -> Setup<'a> {
         ),
     );
     let capital_wallet = Address::generate(e);
-    // The minter and the pocket each need the other: deploy the minter with a
-    // placeholder, then point it at the pocket.
     let minter_addr = env.register(
         Minter,
         (
@@ -181,7 +182,7 @@ fn setup<'a>() -> Setup<'a> {
             registry_addr.clone(),
             treasury.clone(),
             factory_addr.clone(),
-            Address::generate(e),
+            pocket_addr.clone(),
             usdc,
             RateLimitConfig {
                 tx_limit: 1_000_000 * UNIT,
@@ -191,16 +192,6 @@ fn setup<'a>() -> Setup<'a> {
             },
         ),
     );
-    let pocket_addr = env.register(
-        Pocket,
-        (
-            am_addr.clone(),
-            vault_addr.clone(),
-            registry_addr.clone(),
-            minter_addr.clone(),
-        ),
-    );
-
     let s = Setup {
         plusd: TokenClient::new(e, &plusd_addr),
         vault: StakedPipelineUSDClient::new(e, &vault_addr),
@@ -230,12 +221,19 @@ fn setup<'a>() -> Setup<'a> {
     let admin_role: Symbol = s.am.admin_role();
     s.am.grant_role(&admin_role, &minter_addr, &0, &s.admin);
 
-    s.exec(&minter_addr, "set_pocket", vec![e, pocket_addr.into_val(e)]);
+    s.exec(
+        &pocket_addr,
+        "set_reporters",
+        vec![
+            e,
+            vault_addr.into_val(e),
+            registry_addr.into_val(e),
+            minter_addr.into_val(e),
+        ],
+    );
     for (func, arg) in [
         ("set_minter", minter_addr.into_val(e)),
         ("set_capital_wallet", capital_wallet.into_val(e)),
-        ("set_staked_plusd", vault_addr.into_val(e)),
-        ("set_pocket", pocket_addr.into_val(e)),
         ("set_max_fee_bps", 5_000u32.into_val(e)),
         ("set_max_residual", (100 * UNIT as u128).into_val(e)),
     ] {

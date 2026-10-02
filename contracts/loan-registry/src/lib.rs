@@ -16,8 +16,8 @@ mod types;
 
 pub use error::LoanRegistryError;
 pub use types::{
-    ClosureReason, Disbursement, EconomicsEpoch, ImmutableLoanData, LoanMoney, LoanStatus,
-    MutableLoanData, RepaymentData,
+    ClosureReason, EconomicsEpoch, ImmutableLoanData, LoanMoney, LoanStatus, MutableLoanData,
+    RepaymentData,
 };
 
 use storage as store;
@@ -42,16 +42,27 @@ pub struct LoanRegistry;
 
 #[contractimpl]
 impl LoanRegistry {
-    /// Initializes the collection metadata and sets the contract owner.
+    /// Initializes the collection metadata, the contract owner, and the vault
+    /// and pocket the registry reports defaults and write-downs to.
     ///
     /// # Arguments
     ///
     /// * `owner` - Account granted ownership (intended to be the access-manager).
     /// * `name` / `symbol` - NFT collection metadata.
-    pub fn __constructor(e: &Env, owner: Address, name: String, symbol: String) {
+    /// * `staked_plusd` / `pocket` - The sPLUSD vault and the pocket.
+    pub fn __constructor(
+        e: &Env,
+        owner: Address,
+        name: String,
+        symbol: String,
+        staked_plusd: Address,
+        pocket: Address,
+    ) {
         extend_instance(e);
         Base::set_metadata(e, String::from_str(e, ""), name, symbol);
         ownable::set_owner(e, &owner);
+        store::set_staked_plusd(e, &staked_plusd);
+        store::set_pocket(e, &pocket);
     }
 
     // ################## LOAN LIFECYCLE ##################
@@ -155,10 +166,9 @@ impl LoanRegistry {
 
     /// Draws `amount` against the senior tranche. The first call on a loan
     /// opens interest epoch 0 and moves it `Approved` -> `Performing`;
-    /// subsequent calls close and reopen the current epoch. Returns the
-    /// disbursement's index, which `undisburse` takes.
+    /// subsequent calls close and reopen the current epoch.
     #[when_not_paused]
-    pub fn disburse(e: &Env, loan_id: u32, amount: u128) -> u32 {
+    pub fn disburse(e: &Env, loan_id: u32, amount: u128) {
         let minter = store::minter(e);
         minter.require_auth();
         extend_instance(e);
@@ -191,7 +201,6 @@ impl LoanRegistry {
             mutable.status = LoanStatus::Performing;
         }
         store::set_mutable(e, loan_id, &mutable);
-        let index = store::push_disbursement(e, loan_id, amount);
         store::increase_outstanding_total(e, amount);
 
         let outstanding = store::outstanding(e, loan_id);
@@ -208,16 +217,13 @@ impl LoanRegistry {
             }
             .publish(e);
         }
-        index
     }
 
-    /// Reverses `amount` of disbursement `index` (as `disburse` returned
-    /// it). Status is
-    /// unchanged. Refused once the loan is carved out: the pocket holds PLUSD
-    /// for the outstanding at default, which could then never be released or
-    /// burned.
+    /// Reverses `amount` of disbursed principal. Status is unchanged. Refused
+    /// once the loan is carved out: the pocket holds PLUSD for the outstanding
+    /// at default, which could then never be released or burned.
     #[when_not_paused]
-    pub fn undisburse(e: &Env, loan_id: u32, index: u32, amount: u128) {
+    pub fn undisburse(e: &Env, loan_id: u32, amount: u128) {
         let minter = store::minter(e);
         minter.require_auth();
         extend_instance(e);
@@ -243,7 +249,6 @@ impl LoanRegistry {
         }
 
         store::advance_epoch(e, loan_id);
-        store::reduce_disbursement(e, loan_id, index, amount);
 
         let mut mutable = store::get_mutable(e, loan_id);
         mutable.disbursed -= amount;
@@ -261,9 +266,9 @@ impl LoanRegistry {
 
     /// Records a repayment against a loan (recoveries included, on
     /// `Default`), capitalizing interest accrued so far. Returns the
-    /// repayment ID.
+    /// repayment ID and whether the loan is carved out.
     #[when_not_paused]
-    pub fn record_payment(e: &Env, loan_id: u32, repayment: RepaymentData) -> u32 {
+    pub fn record_payment(e: &Env, loan_id: u32, repayment: RepaymentData) -> (u32, bool) {
         let minter = store::minter(e);
         minter.require_auth();
         extend_instance(e);
@@ -284,6 +289,7 @@ impl LoanRegistry {
         mutable.repaid += repayment.senior_principal_repaid;
 
         let repayment_id = mutable.next_repayment_id;
+        let carved_out = mutable.carved_out;
         mutable.next_repayment_id += 1;
         store::set_mutable(e, loan_id, &mutable);
         store::decrease_outstanding_total(e, repayment.senior_principal_repaid);
@@ -291,7 +297,6 @@ impl LoanRegistry {
         let mut cumulative = store::get_cumulative_repayment(e, loan_id);
         cumulative.offtaker_received += repayment.offtaker_received;
         cumulative.equity_distributed += repayment.equity_distributed;
-        cumulative.senior_principal_repaid += repayment.senior_principal_repaid;
         cumulative.senior_interest += repayment.senior_interest;
         cumulative.mgmt_fee += repayment.mgmt_fee;
         cumulative.perf_fee += repayment.perf_fee;
@@ -307,7 +312,7 @@ impl LoanRegistry {
             outstanding,
         }
         .publish(e);
-        repayment_id
+        (repayment_id, carved_out)
     }
 
     /// Reverses a previously recorded repayment (once only). Returns the
@@ -343,7 +348,6 @@ impl LoanRegistry {
         let mut cumulative = store::get_cumulative_repayment(e, loan_id);
         cumulative.offtaker_received -= repayment.offtaker_received;
         cumulative.equity_distributed -= repayment.equity_distributed;
-        cumulative.senior_principal_repaid -= repayment.senior_principal_repaid;
         cumulative.senior_interest -= repayment.senior_interest;
         cumulative.mgmt_fee -= repayment.mgmt_fee;
         cumulative.perf_fee -= repayment.perf_fee;
@@ -674,23 +678,6 @@ impl LoanRegistry {
     }
 
     #[only_owner]
-    pub fn set_staked_plusd(e: &Env, new_staked_plusd: Address) {
-        extend_instance(e);
-        store::set_staked_plusd(e, &new_staked_plusd);
-        event::StakedPlusdSet {
-            staked_plusd: new_staked_plusd,
-        }
-        .publish(e);
-    }
-
-    #[only_owner]
-    pub fn set_pocket(e: &Env, new_pocket: Address) {
-        extend_instance(e);
-        store::set_pocket(e, &new_pocket);
-        event::PocketSet { pocket: new_pocket }.publish(e);
-    }
-
-    #[only_owner]
     pub fn set_max_fee_bps(e: &Env, new_max_fee_bps: u32) {
         extend_instance(e);
         store::set_max_fee_bps(e, new_max_fee_bps);
@@ -725,7 +712,17 @@ impl LoanRegistry {
     }
 
     pub fn cumulative_repayment_data(e: &Env, loan_id: u32) -> RepaymentData {
-        store::get_cumulative_repayment(e, loan_id)
+        let repaid = store::get_mutable(e, loan_id).repaid;
+        let totals = store::get_cumulative_repayment(e, loan_id);
+        RepaymentData {
+            offtaker_received: totals.offtaker_received,
+            senior_principal_repaid: repaid,
+            senior_interest: totals.senior_interest,
+            equity_distributed: totals.equity_distributed,
+            mgmt_fee: totals.mgmt_fee,
+            perf_fee: totals.perf_fee,
+            oet_alloc: totals.oet_alloc,
+        }
     }
 
     pub fn repayment_data(e: &Env, loan_id: u32, repayment_id: u32) -> RepaymentData {
@@ -734,10 +731,6 @@ impl LoanRegistry {
 
     pub fn is_repayment_reversed(e: &Env, loan_id: u32, repayment_id: u32) -> bool {
         store::is_reversed(e, loan_id, repayment_id)
-    }
-
-    pub fn disbursements(e: &Env, loan_id: u32) -> soroban_sdk::Vec<Disbursement> {
-        store::get_disbursements(e, loan_id)
     }
 
     pub fn economics_epoch(e: &Env, loan_id: u32, epoch_id: u32) -> EconomicsEpoch {

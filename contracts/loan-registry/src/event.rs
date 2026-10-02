@@ -112,16 +112,6 @@ pub struct LoanWrittenDown {
     pub unabsorbed: u128,
 }
 
-/// Emitted when the pocket address is set.
-///
-/// * topics - `["pocket_set"]`
-/// * data - `[pocket: Address]`
-#[contractevent]
-#[derive(Clone)]
-pub struct PocketSet {
-    pub pocket: Address,
-}
-
 /// Emitted when the risk council manually adjusts accrued interest.
 ///
 /// * topics - `["interest_adjusted", loan_id: u32]`
@@ -205,16 +195,6 @@ pub struct MinterSet {
 #[derive(Clone)]
 pub struct CapitalWalletSet {
     pub capital_wallet: Address,
-}
-
-/// Emitted when the staked PLUSD (sPLUSD) address is set.
-///
-/// * topics - `["staked_plusd_set"]`
-/// * data - `[staked_plusd: Address]`
-#[contractevent]
-#[derive(Clone)]
-pub struct StakedPlusdSet {
-    pub staked_plusd: Address,
 }
 
 /// Emitted when the max fee cap (in bps) is set.

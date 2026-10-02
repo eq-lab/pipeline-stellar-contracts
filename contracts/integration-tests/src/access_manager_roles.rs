@@ -150,6 +150,8 @@ fn setup<'a>() -> Setup<'a> {
                 access_manager.address.clone(),
                 String::from_str(&env, "LR"),
                 String::from_str(&env, "LR"),
+                Address::generate(&env),
+                Address::generate(&env),
             ),
         ),
     );
@@ -243,10 +245,8 @@ fn setup<'a>() -> Setup<'a> {
             into_symbol(&env, "close_loan"),
             into_symbol(&env, "set_minter"),
             into_symbol(&env, "set_capital_wallet"),
-            into_symbol(&env, "set_staked_plusd"),
             into_symbol(&env, "set_max_fee_bps"),
             into_symbol(&env, "set_max_residual"),
-            into_symbol(&env, "set_pocket"),
             into_symbol(&env, "write_down"),
             into_symbol(&env, "adjust_interest"),
             into_symbol(&env, "cure"),
@@ -280,8 +280,6 @@ fn setup<'a>() -> Setup<'a> {
             into_symbol(&env, "record_correction"),
             into_symbol(&env, "correct_vault_mint"),
             into_symbol(&env, "set_treasury"),
-            into_symbol(&env, "set_factory"),
-            into_symbol(&env, "set_pocket"),
             into_symbol(&env, "set_custodians"),
             into_symbol(&env, "increase_tx_limit"),
             into_symbol(&env, "decrease_tx_limit"),
@@ -506,14 +504,8 @@ fn self_checking_direct_calls_block_delayed() {
         Err(Ok(MinterError::Unauthorized.into()))
     );
     assert_eq!(
-        s.minter.try_record_wire_in(
-            delayed,
-            &s.minter.address,
-            &1,
-            &0,
-            &hash,
-            &BytesN::from_array(&s.env, &[0u8; 32])
-        ),
+        s.minter
+            .try_record_wire_in(delayed, &s.minter.address, &1, &0, &hash),
         Err(Ok(MinterError::Unauthorized.into()))
     );
 }

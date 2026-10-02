@@ -1,9 +1,9 @@
-use soroban_sdk::{contracttype, panic_with_error, Address, Env, Vec};
+use soroban_sdk::{contracttype, panic_with_error, Address, Env};
 use ttl::extend_persistent;
 
 use crate::error::LoanRegistryError;
 use crate::types::{
-    Disbursement, EconomicsEpoch, ImmutableLoanData, LoanStatus, MutableLoanData, RepaymentData,
+    EconomicsEpoch, ImmutableLoanData, LoanStatus, MutableLoanData, RepaymentData, RepaymentTotals,
 };
 use crate::{ONE, YEAR};
 
@@ -28,7 +28,6 @@ pub enum DataKey {
     CumulativeRepayment(u32),
     Repayment(u32, u32),
     ReversedRepayment(u32, u32),
-    Disbursements(u32),
     Epoch(u32, u32),
 }
 
@@ -81,26 +80,16 @@ pub fn set_capital_wallet(e: &Env, addr: &Address) {
     e.storage().instance().set(&DataKey::CapitalWallet, addr);
 }
 
-/// Panics with [`LoanRegistryError::NotConfigured`] unless `set_staked_plusd`
-/// has been called.
 pub fn staked_plusd(e: &Env) -> Address {
-    e.storage()
-        .instance()
-        .get(&DataKey::StakedPlusd)
-        .unwrap_or_else(|| panic_with_error!(e, LoanRegistryError::NotConfigured))
+    e.storage().instance().get(&DataKey::StakedPlusd).unwrap()
 }
 
 pub fn set_staked_plusd(e: &Env, addr: &Address) {
     e.storage().instance().set(&DataKey::StakedPlusd, addr);
 }
 
-/// Panics with [`LoanRegistryError::NotConfigured`] unless `set_pocket` has
-/// been called.
 pub fn pocket(e: &Env) -> Address {
-    e.storage()
-        .instance()
-        .get(&DataKey::Pocket)
-        .unwrap_or_else(|| panic_with_error!(e, LoanRegistryError::NotConfigured))
+    e.storage().instance().get(&DataKey::Pocket).unwrap()
 }
 
 pub fn set_pocket(e: &Env, addr: &Address) {
@@ -193,20 +182,20 @@ pub fn get_mutable(e: &Env, loan_id: u32) -> MutableLoanData {
         .unwrap_or_else(|| panic_with_error!(e, LoanRegistryError::NonExistentLoanId))
 }
 
-pub fn set_cumulative_repayment(e: &Env, loan_id: u32, data: &RepaymentData) {
+pub fn set_cumulative_repayment(e: &Env, loan_id: u32, data: &RepaymentTotals) {
     let key = DataKey::CumulativeRepayment(loan_id);
     e.storage().persistent().set(&key, data);
     extend_persistent(e, &key);
 }
 
 /// Cumulative repayment totals for a loan, zeroed when none has been recorded.
-pub fn get_cumulative_repayment(e: &Env, loan_id: u32) -> RepaymentData {
+pub fn get_cumulative_repayment(e: &Env, loan_id: u32) -> RepaymentTotals {
     let key = DataKey::CumulativeRepayment(loan_id);
     e.storage()
         .persistent()
         .get(&key)
         .inspect(|_| extend_persistent(e, &key))
-        .unwrap_or_else(zero_repayment)
+        .unwrap_or_else(zero_totals)
 }
 
 pub fn set_repayment(e: &Env, loan_id: u32, repayment_id: u32, data: &RepaymentData) {
@@ -239,50 +228,6 @@ pub fn set_reversed(e: &Env, loan_id: u32, repayment_id: u32) {
     extend_persistent(e, &key);
 }
 
-pub fn get_disbursements(e: &Env, loan_id: u32) -> Vec<Disbursement> {
-    let key = DataKey::Disbursements(loan_id);
-    e.storage()
-        .persistent()
-        .get(&key)
-        .inspect(|_| extend_persistent(e, &key))
-        .unwrap_or_else(|| Vec::new(e))
-}
-
-fn set_disbursements(e: &Env, loan_id: u32, list: &Vec<Disbursement>) {
-    let key = DataKey::Disbursements(loan_id);
-    e.storage().persistent().set(&key, list);
-    extend_persistent(e, &key);
-}
-
-/// Appends a disbursement and returns its index. Entries are never removed,
-/// so the index keeps naming it.
-pub fn push_disbursement(e: &Env, loan_id: u32, amount: u128) -> u32 {
-    let mut list = get_disbursements(e, loan_id);
-    list.push_back(Disbursement {
-        amount,
-        remaining: amount,
-    });
-    set_disbursements(e, loan_id, &list);
-    list.len() - 1
-}
-
-/// Reduces disbursement `index` by `amount`. Panics with
-/// [`LoanRegistryError::NoDisbursements`] if there is no such disbursement,
-/// or [`LoanRegistryError::AmountExceedsRemaining`] if `amount` exceeds its
-/// remaining balance.
-pub fn reduce_disbursement(e: &Env, loan_id: u32, index: u32, amount: u128) {
-    let mut list = get_disbursements(e, loan_id);
-    let mut entry = list
-        .get(index)
-        .unwrap_or_else(|| panic_with_error!(e, LoanRegistryError::NoDisbursements));
-    if amount > entry.remaining {
-        panic_with_error!(e, LoanRegistryError::AmountExceedsRemaining);
-    }
-    entry.remaining -= amount;
-    list.set(index, entry);
-    set_disbursements(e, loan_id, &list);
-}
-
 pub fn set_epoch(e: &Env, loan_id: u32, epoch_id: u32, epoch: &EconomicsEpoch) {
     let key = DataKey::Epoch(loan_id, epoch_id);
     e.storage().persistent().set(&key, epoch);
@@ -298,10 +243,9 @@ pub fn get_epoch(e: &Env, loan_id: u32, epoch_id: u32) -> EconomicsEpoch {
         .unwrap_or_else(|| panic_with_error!(e, LoanRegistryError::NonExistentLoanId))
 }
 
-pub fn zero_repayment() -> RepaymentData {
-    RepaymentData {
+fn zero_totals() -> RepaymentTotals {
+    RepaymentTotals {
         offtaker_received: 0,
-        senior_principal_repaid: 0,
         senior_interest: 0,
         equity_distributed: 0,
         mgmt_fee: 0,

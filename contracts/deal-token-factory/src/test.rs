@@ -71,6 +71,8 @@ fn setup<'a>() -> Setup<'a> {
             am_addr.clone(),
             String::from_str(e, "Pipeline Loan Registry"),
             String::from_str(e, "PLLR"),
+            Address::generate(e),
+            Address::generate(e),
         ),
     );
     let capital_wallet = Address::generate(e);
