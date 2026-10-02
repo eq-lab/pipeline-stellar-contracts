@@ -14,18 +14,6 @@ pub struct RepaymentData {
     pub oet_alloc: u128,
 }
 
-/// Mirrors `loan_registry::LoanMoney`.
-#[contracttype]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LoanMoney {
-    pub disbursed: u128,
-    pub repaid: u128,
-    pub written_down: u128,
-    pub outstanding: u128,
-    pub accrued_interest: u128,
-    pub carved_out: bool,
-}
-
 #[contracttype]
 pub struct CanCall {
     pub immediate: bool,

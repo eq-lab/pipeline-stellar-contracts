@@ -92,6 +92,19 @@ pub struct MutableLoanData {
     pub interest_adjustment: i128,
 }
 
+/// Running repayment totals for a loan, net of `unrecord_payment`. Principal
+/// is not repeated here: it is [`MutableLoanData::repaid`].
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepaymentTotals {
+    pub offtaker_received: u128,
+    pub senior_interest: u128,
+    pub equity_distributed: u128,
+    pub mgmt_fee: u128,
+    pub perf_fee: u128,
+    pub oet_alloc: u128,
+}
+
 /// A repayment waterfall allocation. `record_payment` stores each one and
 /// maintains a per-loan cumulative total.
 #[contracttype]
@@ -104,16 +117,6 @@ pub struct RepaymentData {
     pub mgmt_fee: u128,
     pub perf_fee: u128,
     pub oet_alloc: u128,
-}
-
-/// One draw against the senior tranche, addressed by its index in the
-/// loan's list. `remaining` tracks how much of `amount` has not yet been
-/// reversed via `undisburse` (fully reversed draws stay, at 0).
-#[contracttype]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Disbursement {
-    pub amount: u128,
-    pub remaining: u128,
 }
 
 /// Snapshot of a loan's money state, combining stored balances with the

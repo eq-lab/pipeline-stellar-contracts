@@ -238,6 +238,8 @@ fn setup_inner<'a>(real_vault: bool) -> Setup<'a> {
             am_addr.clone(),
             String::from_str(&env, "Pipeline Loan Registry"),
             String::from_str(&env, "PLLR"),
+            vault_addr.clone(),
+            pocket_addr.clone(),
         ),
     );
     let minter_addr = env.register(
@@ -269,8 +271,6 @@ fn setup_inner<'a>(real_vault: bool) -> Setup<'a> {
         ("set_minter", minter_addr.clone().into_val(&env)),
         ("set_capital_wallet", capital_wallet.into_val(&env)),
         ("set_max_fee_bps", 2_000u32.into_val(&env)),
-        ("set_staked_plusd", vault_addr.clone().into_val(&env)),
-        ("set_pocket", pocket_addr.clone().into_val(&env)),
     ] {
         am.execute(
             &registry_addr,
@@ -403,21 +403,15 @@ fn escrow(s: &Setup, amount: i128, ref_n: u8) -> u32 {
         &amount,
         &0,
         &h(&s.env, ref_n),
-        &zero(&s.env),
     )
 }
 
 /// Stakes `amount` for a fresh LP straight into the vault.
 fn wire_in_lp(s: &Setup, amount: i128, ref_n: u8) -> (Address, u32) {
     let lp = new_lp(s);
-    let id = s.minter.record_wire_in(
-        &s.mint_caller,
-        &lp,
-        &amount,
-        &0,
-        &h(&s.env, ref_n),
-        &h(&s.env, 200),
-    );
+    let id = s
+        .minter
+        .record_wire_in(&s.mint_caller, &lp, &amount, &0, &h(&s.env, ref_n));
     (lp, id)
 }
 
@@ -508,11 +502,12 @@ fn do_repay(s: &Setup, loan_id: u32, ref_n: u8) -> u32 {
 #[test]
 fn constructor_sets_config() {
     let s = setup();
-    assert_eq!(s.minter.plusd(), s.plusd_addr);
-    assert_eq!(s.minter.staked_plusd(), s.vault_addr);
-    assert_eq!(s.minter.loan_registry(), s.registry.address);
-    assert_eq!(s.minter.treasury(), s.treasury);
-    assert_eq!(s.minter.usdc(), s.usdc_addr);
+    let config = s.minter.addresses_config();
+    assert_eq!(config.plusd, s.plusd_addr);
+    assert_eq!(config.staked_plusd, s.vault_addr);
+    assert_eq!(config.loan_registry, s.registry.address);
+    assert_eq!(config.treasury, s.treasury);
+    assert_eq!(config.usdc, s.usdc_addr);
     assert_eq!(s.minter.rate_limit_config().tx_limit, TX_LIMIT);
     assert_eq!(s.minter.bank_cash(), 0);
 }
@@ -526,19 +521,7 @@ fn admin_setters() {
         "set_treasury",
         vec![&s.env, other.clone().into_val(&s.env)],
     );
-    assert_eq!(s.minter.treasury(), other);
-    admin_exec(
-        &s,
-        "set_factory",
-        vec![&s.env, other.clone().into_val(&s.env)],
-    );
-    assert_eq!(s.minter.factory(), other);
-    admin_exec(
-        &s,
-        "set_pocket",
-        vec![&s.env, other.clone().into_val(&s.env)],
-    );
-    assert_eq!(s.minter.pocket(), other);
+    assert_eq!(s.minter.addresses_config().treasury, other);
     assert_eq!(
         s.minter.try_set_treasury(&other),
         Err(Ok(MinterError::SameValue.into()))
@@ -603,7 +586,7 @@ fn record_wire_in_stakes_into_the_real_vault() {
     let s = setup_inner(true);
     let lp = new_lp(&s);
     s.minter
-        .record_wire_in(&s.mint_caller, &lp, &500, &0, &h(&s.env, 1), &zero(&s.env));
+        .record_wire_in(&s.mint_caller, &lp, &500, &0, &h(&s.env, 1));
     let vault = staked_pipeline_usd::StakedPipelineUSDClient::new(&s.env, &s.vault_addr);
     assert!(vault.balance(&lp) > 0);
     assert_eq!(s.plusd.balance(&s.vault_addr), 500);
@@ -626,7 +609,7 @@ fn record_wire_in_rejects_frozen_receiver() {
     whitelist(&s, &lp, false);
     assert_eq!(
         s.minter
-            .try_record_wire_in(&s.mint_caller, &lp, &500, &0, &h(&s.env, 1), &zero(&s.env)),
+            .try_record_wire_in(&s.mint_caller, &lp, &500, &0, &h(&s.env, 1)),
         Err(Ok(MinterError::ReceiverNotAuthorized.into()))
     );
 }
@@ -636,14 +619,8 @@ fn record_wire_in_rejects_a_receiver_without_a_plusd_trustline() {
     let s = setup();
     let nobody = Address::generate(&s.env);
     assert_eq!(
-        s.minter.try_record_wire_in(
-            &s.mint_caller,
-            &nobody,
-            &500,
-            &0,
-            &h(&s.env, 1),
-            &zero(&s.env)
-        ),
+        s.minter
+            .try_record_wire_in(&s.mint_caller, &nobody, &500, &0, &h(&s.env, 1)),
         Err(Ok(MinterError::ReceiverNotAuthorized.into()))
     );
 }
@@ -653,14 +630,8 @@ fn record_wire_in_rejects_a_seen_ref_hash() {
     let s = setup();
     escrow(&s, 500, 1);
     assert_eq!(
-        s.minter.try_record_wire_in(
-            &s.mint_caller,
-            &s.minter.address,
-            &500,
-            &0,
-            &h(&s.env, 1),
-            &zero(&s.env)
-        ),
+        s.minter
+            .try_record_wire_in(&s.mint_caller, &s.minter.address, &500, &0, &h(&s.env, 1)),
         Err(Ok(MinterError::RefHashSeen.into()))
     );
 }
@@ -673,7 +644,7 @@ fn minting_calls_refuse_the_zero_ref_hash() {
     // The zero hash skips the replay check: a mint must name its bank record.
     assert_eq!(
         s.minter
-            .try_record_wire_in(&s.mint_caller, &s.minter.address, &10, &0, &z, &z)
+            .try_record_wire_in(&s.mint_caller, &s.minter.address, &10, &0, &z)
             .err(),
         err(MinterError::MissingRef)
     );
@@ -696,14 +667,8 @@ fn record_wire_in_requires_the_mint_caller_role() {
     let s = setup();
     let stranger = Address::generate(&s.env);
     assert_eq!(
-        s.minter.try_record_wire_in(
-            &stranger,
-            &s.minter.address,
-            &500,
-            &0,
-            &h(&s.env, 1),
-            &zero(&s.env)
-        ),
+        s.minter
+            .try_record_wire_in(&stranger, &s.minter.address, &500, &0, &h(&s.env, 1)),
         Err(Ok(MinterError::Unauthorized.into()))
     );
 }
@@ -723,26 +688,14 @@ fn mint_budget_applies_per_tx_and_per_window() {
     );
 
     assert_eq!(
-        s.minter.try_record_wire_in(
-            &s.mint_caller,
-            &s.minter.address,
-            &1_001,
-            &0,
-            &h(&s.env, 1),
-            &zero(&s.env)
-        ),
+        s.minter
+            .try_record_wire_in(&s.mint_caller, &s.minter.address, &1_001, &0, &h(&s.env, 1)),
         Err(Ok(MinterError::ExceedsTxLimit.into()))
     );
     escrow(&s, 1_000, 2);
     assert_eq!(
-        s.minter.try_record_wire_in(
-            &s.mint_caller,
-            &s.minter.address,
-            &1_000,
-            &0,
-            &h(&s.env, 3),
-            &zero(&s.env)
-        ),
+        s.minter
+            .try_record_wire_in(&s.mint_caller, &s.minter.address, &1_000, &0, &h(&s.env, 3)),
         Err(Ok(MinterError::ExceedsWindowLimit.into()))
     );
     // The next UTC day starts a fresh window.
@@ -758,12 +711,7 @@ fn assign_wire_in_stakes_escrow_for_lp() {
     ops(
         &s,
         "assign_wire_in",
-        vec![
-            &s.env,
-            id.into_val(&s.env),
-            lp.clone().into_val(&s.env),
-            h(&s.env, 7).into_val(&s.env),
-        ],
+        vec![&s.env, id.into_val(&s.env), lp.clone().into_val(&s.env)],
     );
 
     assert_eq!(s.vault.shares(&lp), 500);
@@ -778,12 +726,7 @@ fn assign_wire_in_stakes_escrow_for_lp() {
         ops_err(
             &s,
             "assign_wire_in",
-            vec![
-                &s.env,
-                id.into_val(&s.env),
-                lp.into_val(&s.env),
-                h(&s.env, 7).into_val(&s.env)
-            ]
+            vec![&s.env, id.into_val(&s.env), lp.into_val(&s.env)]
         ),
         err(MinterError::WrongWireStatus)
     );
@@ -909,12 +852,12 @@ fn disburse_rejects_more_than_bank_cash() {
 }
 
 #[test]
-fn disburse_survives_a_failing_sync_debt() {
+fn disburse_fails_when_sync_debt_fails() {
     let s = setup();
     escrow(&s, 500, 1);
     let loan_id = draw_loan(&s);
     s.factory.set_fail(&true);
-    ops(
+    assert!(ops_err(
         &s,
         "disburse",
         vec![
@@ -924,9 +867,10 @@ fn disburse_survives_a_failing_sync_debt() {
             0u64.into_val(&s.env),
             h(&s.env, 2).into_val(&s.env),
         ],
-    );
-    assert_eq!(s.registry.outstanding(&loan_id), 300);
-    assert_eq!(s.factory.calls(), 0);
+    )
+    .is_some());
+    assert_eq!(s.registry.outstanding(&loan_id), 0);
+    assert_eq!(s.minter.bank_cash(), 500);
 }
 
 #[test]
@@ -996,7 +940,7 @@ fn reverse_disburse_reverses_that_entry_on_the_registry_not_the_latest() {
         .unwrap()
     };
     let first = disburse(100, 2);
-    disburse(50, 3);
+    let second = disburse(50, 3);
 
     // The older, larger entry: LIFO would have hit the 50 and reverted.
     ops(
@@ -1010,14 +954,8 @@ fn reverse_disburse_reverses_that_entry_on_the_registry_not_the_latest() {
             first.into_val(&s.env),
         ],
     );
-    let list = s.registry.disbursements(&loan_id);
-    assert_eq!(
-        (
-            list.get(0).unwrap().remaining,
-            list.get(1).unwrap().remaining
-        ),
-        (0, 50)
-    );
+    assert!(s.minter.cash_entry(&first).reversed);
+    assert!(!s.minter.cash_entry(&second).reversed);
     assert_eq!(s.registry.outstanding(&loan_id), 50);
 }
 
@@ -1620,14 +1558,8 @@ fn paused_minter_blocks_intake_but_not_reversals() {
     ops(&s, "pause", vec![&s.env, s.ops.clone().into_val(&s.env)]);
 
     assert_eq!(
-        s.minter.try_record_wire_in(
-            &s.mint_caller,
-            &s.minter.address,
-            &1,
-            &0,
-            &h(&s.env, 2),
-            &zero(&s.env)
-        ),
+        s.minter
+            .try_record_wire_in(&s.mint_caller, &s.minter.address, &1, &0, &h(&s.env, 2)),
         Err(Ok(PausableError::EnforcedPause.into()))
     );
     assert_eq!(

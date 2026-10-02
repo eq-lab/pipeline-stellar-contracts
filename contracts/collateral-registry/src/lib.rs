@@ -653,18 +653,12 @@ impl CollateralRegistry {
     }
 
     fn loan_debt(e: &Env, loan_id: u32) -> u128 {
-        let loan_registry = store::loan_registry(e);
-        let outstanding: u128 = e.invoke_contract(
-            &loan_registry,
-            &Symbol::new(e, "outstanding"),
+        let money: interface::LoanMoney = e.invoke_contract(
+            &store::loan_registry(e),
+            &Symbol::new(e, "loan_money"),
             vec![e, loan_id.into_val(e)],
         );
-        let accrued: u128 = e.invoke_contract(
-            &loan_registry,
-            &Symbol::new(e, "accrued_interest"),
-            vec![e, loan_id.into_val(e)],
-        );
-        outstanding + accrued
+        money.outstanding + money.accrued_interest
     }
 }
 

@@ -31,10 +31,6 @@ pub enum LoanRegistryError {
     OfftakerExceedsPrice = 12,
     /// Cumulative net disbursed would exceed the original senior tranche.
     DisbursementExceedsTranche = 13,
-    /// `undisburse` named a disbursement the loan does not have.
-    NoDisbursements = 14,
-    /// `undisburse` amount exceeds the disbursement's remaining balance.
-    AmountExceedsRemaining = 15,
     /// Amount exceeds the loan's current outstanding balance.
     AmountExceedsOutstanding = 16,
     /// Cumulative repaid + written-down would exceed cumulative disbursed.

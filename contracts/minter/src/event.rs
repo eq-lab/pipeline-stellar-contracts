@@ -12,7 +12,6 @@ pub struct WireIn {
     pub amount: i128,
     pub value_date: u64,
     pub ref_hash: BytesN<32>,
-    pub lp_ref: BytesN<32>,
 }
 
 /// * topics - `["wire_in_assigned", id: u32]`
@@ -22,7 +21,6 @@ pub struct WireInAssigned {
     #[topic]
     pub id: u32,
     pub receiver: Address,
-    pub lp_ref: BytesN<32>,
 }
 
 /// * topics - `["wire_in_returned", id: u32]`
@@ -169,14 +167,6 @@ pub struct LossAbsorbed {
 
 /// The factory's `sync_debt` failed; the operation itself still went through.
 ///
-/// * topics - `["sync_lagging", loan_id: u32]`
-#[contractevent]
-#[derive(Clone)]
-pub struct SyncLagging {
-    #[topic]
-    pub loan_id: u32,
-}
-
 /// * topics - `["snapshot", ledger: u32]`
 #[contractevent]
 #[derive(Clone)]
@@ -190,18 +180,6 @@ pub struct Snapshot {
 #[derive(Clone)]
 pub struct TreasurySet {
     pub treasury: Address,
-}
-
-#[contractevent]
-#[derive(Clone)]
-pub struct FactorySet {
-    pub factory: Address,
-}
-
-#[contractevent]
-#[derive(Clone)]
-pub struct PocketSet {
-    pub pocket: Address,
 }
 
 #[contractevent]

@@ -93,7 +93,6 @@ fn deploy_mock_pocket(e: &Env, shortfall: i128) -> Address {
 
 struct Setup<'a> {
     env: Env,
-    admin: Address,
     servicer: Address,
     minter: Address,
     capital_wallet: Address,
@@ -101,19 +100,30 @@ struct Setup<'a> {
     registry: LoanRegistryClient<'a>,
 }
 
-fn register<'a>(e: &Env, owner: &Address) -> LoanRegistryClient<'a> {
+fn register<'a>(
+    e: &Env,
+    owner: &Address,
+    staked_plusd: &Address,
+    pocket: &Address,
+) -> LoanRegistryClient<'a> {
     let addr = e.register(
         LoanRegistry,
         (
             owner.clone(),
             String::from_str(e, NAME),
             String::from_str(e, SYMBOL),
+            staked_plusd.clone(),
+            pocket.clone(),
         ),
     );
     LoanRegistryClient::new(e, &addr)
 }
 
 fn setup<'a>() -> Setup<'a> {
+    setup_with(0, 0)
+}
+
+fn setup_with<'a>(vault_shortfall: i128, pocket_shortfall: i128) -> Setup<'a> {
     let env = Env::default();
     env.mock_all_auths();
 
@@ -124,7 +134,9 @@ fn setup<'a>() -> Setup<'a> {
 
     let access_manager_addr = env.register(AccessManager, (admin.clone(),));
     let access_manager = AccessManagerClient::new(&env, &access_manager_addr);
-    let registry = register(&env, &access_manager_addr);
+    let mock_staked_plusd = deploy_mock_staked_plusd(&env, vault_shortfall);
+    let mock_pocket = deploy_mock_pocket(&env, pocket_shortfall);
+    let registry = register(&env, &access_manager_addr, &mock_staked_plusd, &mock_pocket);
 
     access_manager.set_target_function_role(
         &registry.address,
@@ -173,24 +185,9 @@ fn setup<'a>() -> Setup<'a> {
         &vec![e, DEFAULT_MAX_RESIDUAL.into_val(e)],
         &admin,
     );
-    let mock_staked_plusd = deploy_mock_staked_plusd(&env, 0);
-    access_manager.execute(
-        &registry.address,
-        &Symbol::new(e, "set_staked_plusd"),
-        &vec![e, mock_staked_plusd.into_val(e)],
-        &admin,
-    );
-    let mock_pocket = deploy_mock_pocket(&env, 0);
-    access_manager.execute(
-        &registry.address,
-        &Symbol::new(e, "set_pocket"),
-        &vec![e, mock_pocket.into_val(e)],
-        &admin,
-    );
 
     Setup {
         env,
-        admin,
         servicer,
         minter,
         capital_wallet,
@@ -575,9 +572,9 @@ fn undisburse_reverses_a_disbursement() {
     let s = setup();
     let loan_id = draw_default_loan(&s);
     let half = DEFAULT_SENIOR_TRANCHE / 2;
-    let index = s.registry.disburse(&loan_id, &half);
+    s.registry.disburse(&loan_id, &half);
 
-    s.registry.undisburse(&loan_id, &index, &half);
+    s.registry.undisburse(&loan_id, &half);
     assert_eq!(s.registry.mutable_loan_data(&loan_id).disbursed, 0);
     assert_eq!(s.registry.outstanding(&loan_id), 0);
     assert_eq!(s.registry.outstanding_total(), 0);
@@ -589,48 +586,14 @@ fn undisburse_reverses_a_disbursement() {
 }
 
 #[test]
-fn undisburse_rejects_exceeding_remaining() {
+fn undisburse_rejects_exceeding_outstanding() {
     let s = setup();
     let loan_id = draw_default_loan(&s);
-    // Two draws: undisbursing more than the named one's remaining, but
-    // still within total outstanding, must hit AmountExceedsRemaining
-    // rather than AmountExceedsOutstanding.
     s.registry.disburse(&loan_id, &300_000_000);
-    let second = s.registry.disburse(&loan_id, &200_000_000);
     assert_eq!(
-        s.registry.try_undisburse(&loan_id, &second, &250_000_000),
-        Err(Ok(LoanRegistryError::AmountExceedsRemaining.into()))
+        s.registry.try_undisburse(&loan_id, &300_000_001),
+        Err(Ok(LoanRegistryError::AmountExceedsOutstanding.into()))
     );
-    assert_eq!(
-        s.registry.try_undisburse(&loan_id, &2, &1),
-        Err(Ok(LoanRegistryError::NoDisbursements.into()))
-    );
-}
-
-#[test]
-fn undisburse_reverses_the_named_disbursement_not_the_latest() {
-    let s = setup();
-    let loan_id = draw_default_loan(&s);
-    let first = s.registry.disburse(&loan_id, &50);
-    let second = s.registry.disburse(&loan_id, &100);
-    assert_eq!((first, second), (0, 1));
-
-    s.registry.undisburse(&loan_id, &first, &50);
-    let list = s.registry.disbursements(&loan_id);
-    assert_eq!(list.len(), 2);
-    assert_eq!(
-        (
-            list.get(0).unwrap().remaining,
-            list.get(1).unwrap().remaining
-        ),
-        (0, 100)
-    );
-    // Reversed in full, but the index still names it.
-    assert_eq!(
-        s.registry.try_undisburse(&loan_id, &first, &1),
-        Err(Ok(LoanRegistryError::AmountExceedsRemaining.into()))
-    );
-    assert_eq!(s.registry.mutable_loan_data(&loan_id).disbursed, 100);
 }
 
 #[test]
@@ -644,7 +607,7 @@ fn undisburse_rejects_carved_out_loans() {
     // The pocket holds PLUSD for the full outstanding: shrinking it would
     // leave that PLUSD with nothing to release or burn it against.
     assert_eq!(
-        s.registry.try_undisburse(&loan_id, &0, &1),
+        s.registry.try_undisburse(&loan_id, &1),
         Err(Ok(LoanRegistryError::CarvedOut.into()))
     );
 }
@@ -654,7 +617,7 @@ fn undisburse_rejects_while_approved() {
     let s = setup();
     let loan_id = draw_default_loan(&s);
     assert_eq!(
-        s.registry.try_undisburse(&loan_id, &0, &1),
+        s.registry.try_undisburse(&loan_id, &1),
         Err(Ok(LoanRegistryError::WrongCurrentStatus.into()))
     );
 }
@@ -681,8 +644,9 @@ fn record_payment_accrues_and_records() {
         perf_fee: 2_500_000,
         oet_alloc: 0,
     };
-    let repayment_id = s.registry.record_payment(&loan_id, &repayment);
+    let (repayment_id, carved_out) = s.registry.record_payment(&loan_id, &repayment);
     assert_eq!(repayment_id, 0);
+    assert!(!carved_out);
 
     let cumulative = s.registry.cumulative_repayment_data(&loan_id);
     assert_eq!(cumulative.senior_interest, 50_000_000);
@@ -830,7 +794,8 @@ fn record_payment_on_default_allows_recovery_and_rejects_fees() {
     let mut recovery = default_repayment();
     recovery.senior_principal_repaid = 1_000_000;
     recovery.offtaker_received = 1_000_000;
-    s.registry.record_payment(&loan_id, &recovery);
+    let (_, carved_out) = s.registry.record_payment(&loan_id, &recovery);
+    assert!(carved_out);
     assert_eq!(
         s.registry.outstanding(&loan_id),
         DEFAULT_SENIOR_TRANCHE - 1_000_000
@@ -846,7 +811,7 @@ fn unrecord_payment_reverses_state() {
     let mut repayment = default_repayment();
     repayment.senior_principal_repaid = 10_000_000;
     repayment.offtaker_received = 10_000_000;
-    let repayment_id = s.registry.record_payment(&loan_id, &repayment);
+    let (repayment_id, _) = s.registry.record_payment(&loan_id, &repayment);
 
     let outstanding_before_reversal = s.registry.outstanding(&loan_id);
     let reversed = s.registry.unrecord_payment(&loan_id, &repayment_id);
@@ -869,7 +834,7 @@ fn unrecord_payment_rejects_double_reversal() {
     let s = setup();
     let loan_id = draw_default_loan(&s);
     disburse_full(&s, loan_id);
-    let repayment_id = s.registry.record_payment(&loan_id, &default_repayment());
+    let (repayment_id, _) = s.registry.record_payment(&loan_id, &default_repayment());
 
     s.registry.unrecord_payment(&loan_id, &repayment_id);
     assert_eq!(
@@ -904,18 +869,11 @@ fn set_default_carves_out_outstanding() {
 
 #[test]
 fn set_default_does_not_count_what_the_vault_could_not_move() {
-    let s = setup();
+    let s = setup_with(1_000_000, 0);
     let loan_id = draw_default_loan(&s);
     disburse_full(&s, loan_id);
     let e = &s.env;
 
-    let short_vault = deploy_mock_staked_plusd(e, 1_000_000);
-    exec_via_access_manager(
-        &s,
-        &s.admin,
-        "set_staked_plusd",
-        vec![e, short_vault.into_val(e)],
-    );
     exec_via_access_manager(&s, &s.servicer, "set_default", vec![e, loan_id.into_val(e)]);
 
     // Not a loss yet: it may be recovered. `write_down` counts it (once) if
@@ -982,19 +940,11 @@ fn write_down_reduces_outstanding_and_burns_from_pocket() {
 
 #[test]
 fn write_down_tracks_unabsorbed_total() {
-    let s = setup();
+    // The pocket holds 1M less than each write-down asks to burn.
+    let s = setup_with(0, 1_000_000);
     let loan_id = draw_default_loan(&s);
     disburse_full(&s, loan_id);
     let e = &s.env;
-
-    // The pocket holds 1M less than each write-down asks to burn.
-    let short_pocket = deploy_mock_pocket(&s.env, 1_000_000);
-    exec_via_access_manager(
-        &s,
-        &s.admin,
-        "set_pocket",
-        vec![e, short_pocket.into_val(e)],
-    );
 
     exec_via_access_manager(&s, &s.servicer, "set_default", vec![e, loan_id.into_val(e)]);
     exec_via_access_manager(
@@ -1087,7 +1037,7 @@ fn close_loan_cancelled_requires_zero_net_disbursed() {
     assert!(result.is_err());
 
     // Fully undisbursed back to zero: Cancelled now succeeds.
-    s.registry.undisburse(&other_id, &0, &1_000);
+    s.registry.undisburse(&other_id, &1_000);
     exec_via_access_manager(
         &s,
         &s.servicer,

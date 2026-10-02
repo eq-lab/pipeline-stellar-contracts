@@ -25,6 +25,19 @@ impl RateLimitConfig {
     }
 }
 
+/// The minter's single-address settings, read in one call.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AddressesConfig {
+    pub plusd: Address,
+    pub staked_plusd: Address,
+    pub loan_registry: Address,
+    pub pocket: Address,
+    pub usdc: Address,
+    pub treasury: Address,
+    pub factory: Address,
+}
+
 #[contracttype]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WireInStatus {
@@ -43,8 +56,6 @@ pub struct WireIn {
     pub amount: i128,
     pub value_date: u64,
     pub ref_hash: BytesN<32>,
-    /// Zero = none.
-    pub lp_ref: BytesN<32>,
     pub status: WireInStatus,
     /// Zero = not returned.
     pub return_ref: BytesN<32>,
