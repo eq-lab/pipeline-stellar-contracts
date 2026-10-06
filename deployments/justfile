@@ -44,33 +44,67 @@ build:
 # ─────────────────────────────────────────────────────────────────────────────
 
 # Deploy USDC SAC to use as the underlying `asset`.
-# Issued by `account`; SAC id saved under `usdc` so the manager recipes pick it
-# up automatically (unless config.usdc points at a real USDC).
+# Issued by config `usdc_mock_issuer` (a Stellar key name, default `account`);
+# SAC id saved under `usdc` so the manager recipes pick it up automatically
+# (unless config.usdc points at a real USDC). Give it its own issuer: issuer
+# flags are account-wide, so if it shares `account` with PLUSD, `init-asset`
+# gates USDC too. No auth flags are set here -> no whitelist by default; run
+# `init-usdc-asset` + `authorize-usdc` to gate it.
 [group('mock usdc')]
 deploy-usdc-mock:
     #!/usr/bin/env bash
     set -euo pipefail
     source "{{ justfile_directory() }}/lib.sh"
     account=$(cfg account); code=$(cfg usdc_mock_code USDC)
-    issuer=$(stellar keys address "$account")
+    issuer=$(stellar keys address "$(cfg usdc_mock_issuer "$account")")
     echo "Deploying mock $code SAC  issuer=$issuer  network=$NETWORK  (no auth flags -> no whitelist)"
     submit stellar contract asset deploy --asset "$code:$issuer" --source-account "$account" --network "$NETWORK"
     usdc_sac=$(stellar contract id asset --asset "$code:$issuer" --network "$NETWORK")
     save_addr usdc "$usdc_sac"
 
-# Mint mock USDC to any address (no whitelist gating). amount is raw (7 decimals).
+# Mint mock USDC to any address (no whitelist gating unless init-usdc-asset was
+# run). amount is raw (7 decimals). Signed by `usdc_mock_issuer`.
 # Note: a classic G-account recipient must hold a trustline first; contract (C...) recipients don't.
 [group('mock usdc')]
 mint-usdc to amount:
     #!/usr/bin/env bash
     set -euo pipefail
     source "{{ justfile_directory() }}/lib.sh"
-    account=$(cfg account); code=$(cfg usdc_mock_code USDC)
-    issuer=$(stellar keys address "$account")
+    usdc_key=$(cfg usdc_mock_issuer "$(cfg account)"); code=$(cfg usdc_mock_code USDC)
+    issuer=$(stellar keys address "$usdc_key")
     usdc_sac=$(stellar contract id asset --asset "$code:$issuer" --network "$NETWORK")
     echo "Minting {{ amount }} mock $code to {{ to }} on $usdc_sac"
-    submit stellar contract invoke --id "$usdc_sac" --source-account "$account" --network "$NETWORK" \
+    submit stellar contract invoke --id "$usdc_sac" --source-account "$usdc_key" --network "$NETWORK" \
         -- mint --to {{ to }} --amount {{ amount }}
+
+# Enable access control: AUTH_REQUIRED + AUTH_REVOCABLE on the mock USDC issuer
+# (`usdc_mock_issuer`). Turns mock USDC into a whitelist asset (mirrors PLUSD's
+# init-asset). Run before any tokens are held/minted to non-whitelisted
+# addresses. Not run by deploy-all; opt in only if the scenario needs a gated USDC.
+[group('mock usdc')]
+init-usdc-asset:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source "{{ justfile_directory() }}/lib.sh"
+    usdc_key=$(cfg usdc_mock_issuer "$(cfg account)")
+    echo "Enabling AUTH_REQUIRED + AUTH_REVOCABLE on USDC issuer $usdc_key"
+    submit stellar tx new set-options --set-required --set-revocable --source-account "$usdc_key" --network "$NETWORK"
+
+# Authorize (whitelist) an address to hold/receive mock USDC.
+# USDC's admin is the issuer (`usdc_mock_issuer`) itself -- unlike PLUSD, it
+# isn't transferred to the access-manager -- so this calls set_authorized on the
+# SAC directly, signed by the issuer. Requires init-usdc-asset (AUTH_REQUIRED) first.
+[group('mock usdc')]
+authorize-usdc address:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source "{{ justfile_directory() }}/lib.sh"
+    usdc_key=$(cfg usdc_mock_issuer "$(cfg account)"); code=$(cfg usdc_mock_code USDC)
+    issuer=$(stellar keys address "$usdc_key")
+    usdc_sac=$(addr usdc); [ -z "$usdc_sac" ] && usdc_sac=$(stellar contract id asset --asset "$code:$issuer" --network "$NETWORK")
+    echo "Authorizing {{ address }} on USDC ($usdc_sac)  issuer=$usdc_key"
+    submit stellar contract invoke --id "$usdc_sac" --source-account "$usdc_key" --network "$NETWORK" \
+        -- set_authorized --id {{ address }} --authorize true
 
 # ─────────────────────────────────────────────────────────────────────────────
 # PLUSD — the share asset (SAC): deploy, optional whitelist
@@ -244,7 +278,8 @@ deploy-staked-pl-usd: build
 # Deploy the loan-registry (soulbound loan NFT). owner defaults to the saved
 # access-manager (so loan ops route through AM.execute — gate them with
 # `set-function-role`), falling back to issuer if no AM exists.
-# name/symbol from config `loan_registry.*`.
+# name/symbol from config `loan_registry.*`. Takes the saved staked-pl-usd and
+# pocket, so deploy both first.
 [group('core contracts')]
 deploy-loan-registry: build
     #!/usr/bin/env bash
@@ -255,43 +290,217 @@ deploy-loan-registry: build
     owner=$(addr access_manager); [ -z "$owner" ] && owner=$issuer
     name=$(cfg loan_registry.name "Pipeline Loan Registry")
     symbol=$(cfg loan_registry.symbol PLLR)
-    echo "loan-registry: owner=$owner name='$name' symbol=$symbol"
+    vault=$(addr staked_pl_usd); pocket=$(addr pocket)
+    [ -n "$vault" ] && [ -n "$pocket" ] || \
+        { echo "ERROR: deploy staked-pl-usd + pocket before the loan-registry"; exit 1; }
+    echo "loan-registry: owner=$owner name='$name' symbol=$symbol vault=$vault pocket=$pocket"
     id=$(submit stellar contract deploy \
         --wasm "{{ wasm }}/loan_registry.wasm" --alias loan-registry \
         --source-account "$account" --network "$NETWORK" \
-        -- --owner "$owner" --name "$name" --symbol "$symbol" | tail -n1)
+        -- --owner "$owner" --name "$name" --symbol "$symbol" \
+           --staked_plusd "$vault" --pocket "$pocket" | tail -n1)
     echo "loan-registry deployed: $id"
     save_addr loan_registry "$id"
 
-# Deploy the yield-minter. Mints realized loan interest as PLUSD — senior interest
-# to the staked vault, fees to `treasury` — deriving PLUSD from the vault's asset.
-# access-manager / staked-pl-usd / loan-registry come from saved addresses;
-# treasury from config `yield_minter.treasury`, defaulting to issuer.
-# Post-deploy role wiring is done by `setup-access` (it grants the yield-minter
-# the `MINTER` role to relay PLUSD mint, and gates its `mint_yield` behind
-# `YIELD_CALLER`); `deploy-all` also points the loan-registry at it via set-yield-minter.
+# Deploy the collateral-registry (pledged lots per loan). Owner is the
+# access-manager; it reads (never writes) the saved loan-registry.
 [group('core contracts')]
-deploy-yield-minter: build
+deploy-collateral-registry: build
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source "{{ justfile_directory() }}/lib.sh"
+    account=$(cfg account)
+    access_manager=$(addr access_manager)
+    [ -n "$access_manager" ] || { echo "ERROR: no access-manager. Run deploy-access-manager first"; exit 1; }
+    registry=$(addr loan_registry)
+    [ -n "$registry" ] || { echo "ERROR: no loan-registry. Run deploy-loan-registry first"; exit 1; }
+    echo "collateral-registry: owner(access-manager)=$access_manager loan_registry=$registry"
+    id=$(submit stellar contract deploy \
+        --wasm "{{ wasm }}/collateral_registry.wasm" --alias collateral-registry \
+        --source-account "$account" --network "$NETWORK" \
+        -- --owner "$access_manager" --loan_registry "$registry" | tail -n1)
+    echo "collateral-registry deployed: $id"
+    save_addr collateral_registry "$id"
+
+# Deploy the deal-token-factory (per-loan DEBT<nnnn> / CARGO<nnnn> SACs).
+# The issuers are classic accounts from config `deal_tokens.debt_issuer` /
+# `deal_tokens.cargo_issuer`: a local Stellar key name or a G-address (e.g. a
+# backend trustee whose key isn't held here). Run `init-deal-issuers` on them
+# before any deal is created.
+[group('core contracts')]
+deploy-deal-token-factory: build
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source "{{ justfile_directory() }}/lib.sh"
+    account=$(cfg account)
+    access_manager=$(addr access_manager)
+    [ -n "$access_manager" ] || { echo "ERROR: no access-manager. Run deploy-access-manager first"; exit 1; }
+    registry=$(addr loan_registry)
+    [ -n "$registry" ] || { echo "ERROR: no loan-registry. Run deploy-loan-registry first"; exit 1; }
+    collateral=$(addr collateral_registry)
+    [ -n "$collateral" ] || { echo "ERROR: no collateral-registry. Run deploy-collateral-registry first"; exit 1; }
+    debt_key=$(cfg deal_tokens.debt_issuer); cargo_key=$(cfg deal_tokens.cargo_issuer)
+    [ -n "$debt_key" ] && [ -n "$cargo_key" ] || { echo "ERROR: set deal_tokens.debt_issuer and deal_tokens.cargo_issuer (key names or G-addresses) in config.json"; exit 1; }
+    debt_issuer=$(key_address "$debt_key"); cargo_issuer=$(key_address "$cargo_key")
+    echo "deal-token-factory: owner(access-manager)=$access_manager loan_registry=$registry collateral_registry=$collateral"
+    echo "  debt_issuer=$debt_issuer ($debt_key) cargo_issuer=$cargo_issuer ($cargo_key)"
+    id=$(submit stellar contract deploy \
+        --wasm "{{ wasm }}/deal_token_factory.wasm" --alias deal-token-factory \
+        --source-account "$account" --network "$NETWORK" \
+        -- --owner "$access_manager" --loan_registry "$registry" --collateral_registry "$collateral" \
+           --debt_issuer "$debt_issuer" --cargo_issuer "$cargo_issuer" | tail -n1)
+    echo "deal-token-factory deployed: $id"
+    save_addr deal_token_factory "$id"
+
+# Deploy the minter: the cash ledger that mints/burns PLUSD against bank wires,
+# disburses and books repayments on the loan-registry, and releases recoveries
+# to the pocket. PLUSD is derived from the vault's asset.
+#   treasury -> config `minter.treasury`, else issuer.
+#   usdc     -> config `usdc`, else saved.
+#   rate limit -> config `minter.{tx_limit,window_limit,window,shift}`.
+# Takes the saved pocket, so deploy it first.
+[group('core contracts')]
+deploy-minter: build
     #!/usr/bin/env bash
     set -euo pipefail
     source "{{ justfile_directory() }}/lib.sh"
     account=$(cfg account)
     issuer=$(stellar keys address "$account")
-    access_manager=$(addr access_manager); [ -z "$access_manager" ] && access_manager=access-manager
-    [ -n "$(addr access_manager)" ] || { echo "ERROR: no access-manager. Run deploy-access-manager first"; exit 1; }
+    access_manager=$(addr access_manager)
+    [ -n "$access_manager" ] || { echo "ERROR: no access-manager. Run deploy-access-manager first"; exit 1; }
     vault=$(addr staked_pl_usd)
     [ -n "$vault" ] || { echo "ERROR: no staked-pl-usd. Run deploy-staked-pl-usd first"; exit 1; }
-    registry=$(addr loan_registry); [ -z "$registry" ] && registry=loan-registry
-    [ -n "$(addr loan_registry)" ] || { echo "ERROR: no loan-registry. Run deploy-loan-registry first"; exit 1; }
-    treasury=$(cfg yield_minter.treasury); [ -z "$treasury" ] && treasury=$issuer
-    echo "yield-minter: access_manager=$access_manager vault(sPLUSD)=$vault registry=$registry treasury=$treasury"
+    registry=$(addr loan_registry)
+    [ -n "$registry" ] || { echo "ERROR: no loan-registry. Run deploy-loan-registry first"; exit 1; }
+    factory=$(addr deal_token_factory)
+    [ -n "$factory" ] || { echo "ERROR: no deal-token-factory. Run deploy-deal-token-factory first"; exit 1; }
+    usdc=$(cfg usdc); [ -z "$usdc" ] && usdc=$(addr usdc)
+    [ -n "$usdc" ] || { echo "ERROR: no USDC asset. Run deploy-usdc-mock, or set \"usdc\" in config.json (or USDC=C... env)"; exit 1; }
+    treasury=$(cfg minter.treasury); [ -z "$treasury" ] && treasury=$issuer
+    pocket=$(addr pocket)
+    [ -n "$pocket" ] || { echo "ERROR: no pocket. Run deploy-pocket first"; exit 1; }
+    tx_limit=$(cfg minter.tx_limit 10000000000000)
+    window_limit=$(cfg minter.window_limit 100000000000000)
+    window=$(cfg minter.window 86400)
+    shift=$(cfg minter.shift 0)
+    rl_config=$(jq -nc --arg tx_limit "$tx_limit" --arg window_limit "$window_limit" \
+        --argjson window "$window" --argjson shift "$shift" \
+        '{tx_limit:$tx_limit, window_limit:$window_limit, window:$window, shift:$shift}')
+    echo "minter: owner(access-manager)=$access_manager vault(sPLUSD)=$vault registry=$registry factory=$factory"
+    echo "  treasury=$treasury pocket=$pocket usdc=$usdc"
+    echo "  rate-limit: tx_limit=$tx_limit window_limit=$window_limit window=${window}s shift=${shift}s"
     id=$(submit stellar contract deploy \
-        --wasm "{{ wasm }}/yield_minter.wasm" --alias yield-minter \
+        --wasm "{{ wasm }}/minter.wasm" --alias minter \
         --source-account "$account" --network "$NETWORK" \
         -- --access_manager "$access_manager" --staked_plusd "$vault" \
-           --loan_registry "$registry" --treasury "$treasury" | tail -n1)
-    echo "yield-minter deployed: $id"
-    save_addr yield_minter "$id"
+           --loan_registry "$registry" --treasury "$treasury" --factory "$factory" \
+           --pocket "$pocket" --usdc "$usdc" --rate_limit_config "$rl_config" | tail -n1)
+    echo "minter deployed: $id"
+    save_addr minter "$id"
+
+# Deploy the pocket: holds a defaulted loan's carved-out PLUSD for the vault's
+# snapshot holders. Its reporters are the vault (opens), loan-registry (burns on
+# write-down) and minter (releases recoveries). Both of the latter take the pocket
+# at construction, so it is deployed first with the issuer standing in for any
+# that is not saved yet; `wire-contracts` sets the real ones (pocket.set_reporters).
+[group('core contracts')]
+deploy-pocket: build
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source "{{ justfile_directory() }}/lib.sh"
+    account=$(cfg account)
+    access_manager=$(addr access_manager)
+    [ -n "$access_manager" ] || { echo "ERROR: no access-manager. Run deploy-access-manager first"; exit 1; }
+    issuer=$(stellar keys address "$account")
+    vault=$(addr staked_pl_usd)
+    [ -n "$vault" ] || { echo "ERROR: no staked-pl-usd. Run deploy-staked-pl-usd first"; exit 1; }
+    registry=$(addr loan_registry); [ -z "$registry" ] && registry=$issuer   # placeholder; wire-contracts sets the real one
+    minter=$(addr minter); [ -z "$minter" ] && minter=$issuer               # placeholder; wire-contracts sets the real one
+    echo "pocket: owner(access-manager)=$access_manager vault=$vault registry=$registry minter=$minter"
+    id=$(submit stellar contract deploy \
+        --wasm "{{ wasm }}/pocket.wasm" --alias pocket \
+        --source-account "$account" --network "$NETWORK" \
+        -- --owner "$access_manager" --staked_plusd "$vault" \
+           --loan_registry "$registry" --minter "$minter" | tail -n1)
+    echo "pocket deployed: $id"
+    save_addr pocket "$id"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Deal tokens — per-loan DEBT<nnnn> / CARGO<nnnn> SACs
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Set AUTH_REQUIRED + AUTH_REVOCABLE + CLAWBACK_ENABLED on both deal-token issuers
+# (the factory freezes, mints and claws back DEBT to mirror the loan's
+# outstanding). Each issuer key signs and pays for its own set-options, so both
+# must be funded. An issuer configured as a G-address has no local key, so it is
+# skipped with the command its holder must run. Idempotent.
+[group('deal tokens')]
+init-deal-issuers:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source "{{ justfile_directory() }}/lib.sh"
+    for k in debt_issuer cargo_issuer; do
+        key=$(cfg "deal_tokens.$k")
+        [ -n "$key" ] || { echo "ERROR: set deal_tokens.$k (a key name or G-address) in config.json"; exit 1; }
+        if is_account "$key"; then
+            echo "SKIP $k $key: no local key. Its holder must run:"
+            echo "  stellar tx new set-options --set-required --set-revocable --set-clawback-enabled --source-account <$key> --network $NETWORK"
+            continue
+        fi
+        echo "Enabling AUTH_REQUIRED + AUTH_REVOCABLE + CLAWBACK_ENABLED on $k $key ($(stellar keys address "$key"))"
+        submit stellar tx new set-options --set-required --set-revocable --set-clawback-enabled \
+            --source-account "$key" --network "$NETWORK"
+    done
+
+# Create the deal tokens for a drawn loan: deploy the DEBT<nnnn> / CARGO<nnnn>
+# SACs (id zero-padded to 4 digits), hand their admin to the factory, then
+# factory.register_deal (via AM). Each step is skipped if already done.
+# A trustee job: the issuers sign the admin handover, and the DEBT issuer signs
+# register_deal as AM caller, so it must hold TRUSTEE. Both issuers must be local
+# key names; otherwise the issuer's holder runs this.
+# Before the loan's first minter.disburse, the capital wallet (the loan NFT
+# holder) needs a DEBT<nnnn> trustline if it is a G-account: disburse calls
+# factory.sync_debt, which mints DEBT to it.
+[group('deal tokens')]
+new-deal loan_id:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source "{{ justfile_directory() }}/lib.sh"
+    account=$(cfg account)
+    factory=$(addr deal_token_factory)
+    [ -n "$factory" ] || { echo "ERROR: no deal-token-factory. Run deploy-deal-token-factory first"; exit 1; }
+    sac_admin() { stellar contract invoke --id "$1" --source-account "$account" --network "$NETWORK" --send=no -- admin 2>/dev/null | tr -d '"'; }
+    for pair in DEBT:debt_issuer CARGO:cargo_issuer; do
+        prefix=${pair%%:*}; key=$(cfg "deal_tokens.${pair#*:}")
+        [ -n "$key" ] || { echo "ERROR: set deal_tokens.${pair#*:} in config.json"; exit 1; }
+        is_account "$key" && { echo "ERROR: deal_tokens.${pair#*:} is $key, not a local key; its holder must run new-deal"; exit 1; }
+        issuer=$(stellar keys address "$key")
+        code=$(printf '%s%04d' "$prefix" {{ loan_id }})
+        sac=$(stellar contract id asset --asset "$code:$issuer" --network "$NETWORK")
+        current_admin=$(sac_admin "$sac" || true)
+        if [ -z "$current_admin" ]; then
+            echo "Deploying $code SAC ($sac)  issuer=$issuer"
+            submit stellar contract asset deploy --asset "$code:$issuer" --source-account "$account" --network "$NETWORK"
+            current_admin=$issuer
+        fi
+        if [ "$current_admin" != "$factory" ]; then
+            echo "Transferring $code admin -> deal-token-factory ($factory)"
+            submit stellar contract invoke --id "$sac" --source-account "$key" --network "$NETWORK" \
+                -- set_admin --new_admin "$factory"
+        else
+            echo "$code ($sac): admin already the factory"
+        fi
+    done
+    if stellar contract invoke --id "$factory" --source-account "$account" --network "$NETWORK" --send=no \
+        -- deal --loan_id {{ loan_id }} >/dev/null 2>&1; then
+        echo "deal {{ loan_id }} already registered on the factory"
+    else
+        trustee_key=$(cfg deal_tokens.debt_issuer); trustee=$(stellar keys address "$trustee_key")
+        access_manager=$(addr access_manager); [ -z "$access_manager" ] && access_manager=access-manager
+        echo "  exec register_deal on $factory  via AM ($access_manager)  caller=$trustee (TRUSTEE)"
+        submit stellar contract invoke --id "$access_manager" --source-account "$trustee_key" --network "$NETWORK" \
+            -- execute --target "$factory" --function register_deal --args "[{\"u32\":{{ loan_id }}}]" --caller "$trustee"
+    fi
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Wiring — runtime permissions that make the full scenario work
@@ -329,25 +538,62 @@ set-function-role target functions role:
         -- set_target_function_role --target {{ target }} \
            --functions '{{ functions }}' --role {{ role }} --caller "$admin"
 
-# Point the loan-registry at the yield-minter (registry.set_yield_minter, relayed
-# through AM.execute since the AM owns the registry). Signed by the AM admin.
-# yield_minter / loan-registry default to their saved addresses.
+# Relay any owner-gated call through AM.execute, signed by the AM admin.
+# `args` is a JSON array of ScVals.
+# e.g. just exec <loan-registry-id> set_max_fee_bps '[{"u32":5000}]'
 [group('wiring')]
-set-yield-minter yield_minter="":
+exec target function args="[]":
     #!/usr/bin/env bash
     set -euo pipefail
     source "{{ justfile_directory() }}/lib.sh"
-    account=$(cfg account)
-    issuer=$(stellar keys address "$account")
-    admin=$(cfg access_manager.admin); [ -z "$admin" ] && admin=$issuer
-    access_manager=$(addr access_manager); [ -z "$access_manager" ] && access_manager=access-manager
-    registry=$(addr loan_registry); [ -z "$registry" ] && registry=loan-registry
-    yield_minter="{{ yield_minter }}"; [ -z "$yield_minter" ] && yield_minter=$(addr yield_minter)
-    [ -n "$yield_minter" ] || { echo "ERROR: no yield-minter. Run deploy-yield-minter first, or pass an id"; exit 1; }
-    args="[{\"address\":\"$yield_minter\"}]"
-    echo "set_yield_minter on loan-registry ($registry) -> $yield_minter  via AM ($access_manager)  caller=$admin"
-    submit stellar contract invoke --id "$access_manager" --source-account "$account" --network "$NETWORK" \
-        -- execute --target "$registry" --function set_yield_minter --args "$args" --caller "$admin"
+    am_exec "{{ target }}" "{{ function }}" '{{ args }}'
+
+# Cross-wire the loan contracts (all admin ops relayed through AM.execute),
+# mirroring contracts/integration-tests default_flow. Idempotent.
+#   pocket.set_reporters               -> (staked-pl-usd, loan-registry, minter), replacing
+#                                         deploy-pocket's placeholders
+#   loan-registry.set_minter
+#   loan-registry.set_capital_wallet   -> config `loan_registry.capital_wallet` (required; it
+#                                         receives every loan NFT and its DEBT tokens)
+#   loan-registry.set_max_fee_bps      -> config `loan_registry.max_fee_bps` (default 5000)
+#   loan-registry.set_max_residual     -> config `loan_registry.max_residual` (raw u128, default 100 PLUSD)
+#   staked-pl-usd.set_reporters        -> (loan-registry, minter, pocket)
+#   minter.set_custodians              -> config `minter.custodians` (G/C addresses, each
+#                                         needs a USDC trustline); skipped when empty.
+[group('wiring')]
+wire-contracts:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source "{{ justfile_directory() }}/lib.sh"
+    registry=$(addr loan_registry); minter=$(addr minter); pocket=$(addr pocket); vault=$(addr staked_pl_usd)
+    [ -n "$registry" ] && [ -n "$minter" ] && [ -n "$pocket" ] && [ -n "$vault" ] || \
+        { echo "ERROR: deploy staked-pl-usd + loan-registry + minter + pocket before wire-contracts"; exit 1; }
+    capital_wallet=$(cfg loan_registry.capital_wallet)
+    [ -n "$capital_wallet" ] || { echo "ERROR: set loan_registry.capital_wallet in config.json (or LOAN_REGISTRY_CAPITAL_WALLET env)"; exit 1; }
+    max_fee_bps=$(cfg loan_registry.max_fee_bps 5000)
+    max_residual=$(cfg loan_registry.max_residual 1000000000)
+    a() { printf '{"address":"%s"}' "$1"; }
+
+    echo "Wiring pocket reporters"
+    am_exec "$pocket" set_reporters "[$(a "$vault"),$(a "$registry"),$(a "$minter")]"
+    echo "Wiring minter"
+    custodians=$(jq -c '[(.minter.custodians // [])[] | select(. != "") | {address: .}]' "$CONFIG")
+    if [ "$custodians" != "[]" ]; then
+        am_exec "$minter" set_custodians "[{\"vec\":$custodians}]"
+    else
+        echo "  skip set_custodians (minter.custodians is empty)"
+    fi
+
+    echo "Wiring loan-registry"
+    am_exec "$registry" set_minter         "[$(a "$minter")]"
+    am_exec "$registry" set_capital_wallet "[$(a "$capital_wallet")]"
+    am_exec "$registry" set_max_fee_bps    "[{\"u32\":$max_fee_bps}]"
+    am_exec "$registry" set_max_residual   "[{\"u128\":\"$max_residual\"}]"
+
+    echo "Wiring staked-pl-usd reporters"
+    am_exec "$vault" set_reporters "[$(a "$registry"),$(a "$minter"),$(a "$pocket")]"
+
+    echo; echo "wire-contracts complete on $NETWORK."
 
 # Custodian approves the withdrawal-queue to spend `amount` of USDC (raw), enabling
 # withdrawal-queue.claim_request's transfer_from(custodian -> user). The signer (`account`)
@@ -399,25 +645,33 @@ deploy-all: build
     if [ -z "$(cfg usdc)" ] && ! have usdc; then step deploy-usdc-mock; fi
     have plusd || step deploy-asset
     step init-asset
+    step init-deal-issuers
     # ── core contracts ──
-    have access_manager   || step deploy-access-manager
-    have deposit_manager  || step deploy-deposit-manager
-    have withdrawal_queue || step deploy-withdrawal-queue
-    have staked_pl_usd    || step deploy-staked-pl-usd
-    have loan_registry    || step deploy-loan-registry
-    have yield_minter     || step deploy-yield-minter
-
-    vault=$(addr staked_pl_usd); withdrawal_queue=$(addr withdrawal_queue); yield_minter=$(addr yield_minter)
+    have access_manager      || step deploy-access-manager
+    have deposit_manager     || step deploy-deposit-manager
+    have withdrawal_queue    || step deploy-withdrawal-queue
+    have staked_pl_usd       || step deploy-staked-pl-usd
+    have pocket              || step deploy-pocket
+    have loan_registry       || step deploy-loan-registry
+    have collateral_registry || step deploy-collateral-registry
+    have deal_token_factory  || step deploy-deal-token-factory
+    have minter              || step deploy-minter
 
     # ── access control: map every privileged method to a role and grant the roles ──
     step setup-access
 
-    # ── point the loan-registry at the yield-minter (admin op) ──
-    step set-yield-minter "$yield_minter"
+    # ── cross-wire minter / loan-registry / vault / pocket (admin ops) ──
+    step wire-contracts
 
     # ── PLUSD-holding contracts get whitelisted; custodian pre-approves the queue ──
-    step whitelist "$vault"
-    step whitelist "$withdrawal_queue"
+    for k in staked_pl_usd withdrawal_queue minter pocket; do step whitelist "$(addr "$k")"; done
+    # The treasury receives PLUSD fees. A G-address needs a PLUSD trustline before
+    # it can be whitelisted, so only contract treasuries are handled here.
+    treasury=$(cfg minter.treasury)
+    case "$treasury" in
+        C*) step whitelist "$treasury" ;;
+        G*) echo "NOTE: treasury $treasury is an account — add a PLUSD trustline, then: just whitelist $treasury" ;;
+    esac
     step approve-usdc "$(cfg withdrawal_queue.approve_amount)"
 
     echo; echo "deploy-all complete on $NETWORK. Addresses: networks/$NETWORK/addresses.json"
@@ -447,9 +701,11 @@ setup-access:
     access_manager=$(addr access_manager); [ -z "$access_manager" ] && access_manager=access-manager
 
     plusd=$(addr plusd); deposit_manager=$(addr deposit_manager); withdrawal_queue=$(addr withdrawal_queue)
-    registry=$(addr loan_registry); yield_minter=$(addr yield_minter); vault=$(addr staked_pl_usd)
-    [ -n "$plusd" ] && [ -n "$deposit_manager" ] && [ -n "$withdrawal_queue" ] && [ -n "$registry" ] && [ -n "$yield_minter" ] && [ -n "$vault" ] || \
-        { echo "ERROR: deploy PLUSD + deposit-manager + withdrawal-queue + staked-pl-usd + loan-registry + yield-minter before setup-access"; exit 1; }
+    registry=$(addr loan_registry); minter=$(addr minter); vault=$(addr staked_pl_usd)
+    pocket=$(addr pocket); collateral=$(addr collateral_registry); factory=$(addr deal_token_factory)
+    for v in plusd deposit_manager withdrawal_queue registry minter vault pocket collateral factory; do
+        [ -n "${!v}" ] || { echo "ERROR: $v not deployed. Run deploy-all's deploy steps before setup-access"; exit 1; }
+    done
 
     access_manager_invoke()   { submit stellar contract invoke --id "$access_manager" --source-account "$account" --network "$NETWORK" -- "$@"; }
     map_role() { echo "  map  $3  <-  $1 $2"; access_manager_invoke set_target_function_role --target "$1" --functions "$2" --role "$3" --caller "$admin"; }
@@ -462,46 +718,62 @@ setup-access:
     }
 
     echo "Mapping privileged methods to roles on access-manager ($access_manager)"
-    map_role "$plusd"    '["mint"]'                                                                MINTER
-    map_role "$plusd"    '["set_authorized"]'                                                      WHITELIST_ADMIN
-    map_role "$registry" '["draw_loan","update_mutable","record_payment","rollover","close_loan"]' TRUSTEE
-    map_role "$registry" '["amend_economics","set_default"]'                                       RISK_COUNCIL
-    map_role "$yield_minter"       '["mint_yield"]'                                                          YIELD_CALLER
+    map_role "$plusd"      '["mint"]'                                                              MINTER
+    map_role "$plusd"      '["set_authorized"]'                                                    WHITELIST_ADMIN
+
+    map_role "$registry"   '["draw_loan","update_mutable","rollover","close_loan"]'                TRUSTEE
+    map_role "$registry"   '["amend_economics","set_default","write_down","adjust_interest","cure","close_defaulted"]' RISK_COUNCIL
+
+    map_role "$collateral" '["pledge","revalue","set_stage","set_control","add_doc","adjust_quantity","release"]' TRUSTEE
+    map_role "$collateral" '["set_haircut","set_floor","liquidate"]'                               RISK_COUNCIL
+
+    map_role "$factory"    '["register_deal"]'                                                     TRUSTEE
+
+    # record_wire_in / repay / record_income check `can_call` themselves and
+    # require immediate execution, so CASH_REPORTER holders must have delay 0.
+    map_role "$minter"     '["record_wire_in","repay","record_income"]'                            CASH_REPORTER
+    map_role "$minter"     '["assign_wire_in","return_wire_in","disburse","settle_wire_out","cancel_wire_out","open_ramp","close_ramp","record_expense"]' TRUSTEE
+    map_role "$minter"     '["reverse_disburse","reverse_repay","record_correction","correct_vault_mint"]' RISK_COUNCIL
 
     # Already the AM's implicit default for an unmapped function (ADMIN is the
     # fallback role), but mapped explicitly so the access spec is legible from
     # on-chain state rather than relying on that fallback.
-    map_role "$deposit_manager"  '["set_custodian"]'                                                 ADMIN
-    map_role "$withdrawal_queue" '["set_custodian"]'                                                 ADMIN
-    map_role "$yield_minter"     '["set_treasury"]'                                                  ADMIN
-    map_role "$registry"         '["set_yield_minter"]'                                              ADMIN
+    map_role "$deposit_manager"  '["set_custodian"]'                                               ADMIN
+    map_role "$withdrawal_queue" '["set_custodian"]'                                               ADMIN
+    map_role "$minter"     '["set_treasury","set_custodians"]'                                     ADMIN
+    map_role "$registry"   '["set_minter","set_capital_wallet","set_max_fee_bps","set_max_residual"]' ADMIN
+    map_role "$vault"      '["set_reporters"]'                                                     ADMIN
+    map_role "$pocket"     '["set_reporters"]'                                                     ADMIN
+    map_role "$collateral" '["set_loan_registry"]'                                                 ADMIN
+    map_role "$factory"    '["set_loan_registry","set_collateral_registry","set_issuers"]'         ADMIN
 
-    # pause/upgrade on every Pausable/Upgradeable contract (yield-minter and the
-    # access-manager itself implement neither, so they're not mapped here).
-    for c in "$deposit_manager" "$withdrawal_queue" "$registry" "$vault"; do
+    # pause/upgrade on every Pausable/Upgradeable contract (the deal-token-factory
+    # is only Upgradeable; the access-manager itself implements neither).
+    for c in "$deposit_manager" "$withdrawal_queue" "$registry" "$vault" "$minter" "$pocket" "$collateral"; do
         map_role "$c" '["pause"]'   PAUSER
         map_role "$c" '["upgrade"]' UPGRADER
     done
+    map_role "$factory" '["upgrade"]' UPGRADER
 
     echo "Granting roles to accounts"
     grant MINTER          "$deposit_manager"     # deposit-manager relays PLUSD mint on claim
-    grant MINTER          "$yield_minter"        # yield-minter relays PLUSD mint for yield
+    grant MINTER          "$minter"              # minter relays PLUSD mint for wires in / yield
     grant_all WHITELIST_ADMIN whitelist_admin    # whitelists PLUSD holders
-    grant_all TRUSTEE trustee                    # loan origination + servicing
-    grant_all RISK_COUNCIL risk_council          # risk actions, time-locked
-    grant_all YIELD_CALLER yield_caller          # triggers mint_yield
+    grant_all TRUSTEE trustee                    # loan origination + servicing, deal tokens, collateral, cash ops
+    grant_all RISK_COUNCIL risk_council          # risk actions + reversals, time-locked
+    grant_all CASH_REPORTER cash_reporter        # books wires in, repayments, income on the minter
     grant_all PAUSER pauser                      # emergency pause
     grant_all UPGRADER upgrader                  # contract upgrades
 
     echo "Granting GUARDIAN and setting it as guardian of the operational roles"
     grant_all GUARDIAN guardian
-    for r in MINTER WHITELIST_ADMIN TRUSTEE RISK_COUNCIL YIELD_CALLER PAUSER UPGRADER; do guard "$r"; done
+    for r in MINTER WHITELIST_ADMIN TRUSTEE RISK_COUNCIL CASH_REPORTER PAUSER UPGRADER; do guard "$r"; done
 
     echo; echo "setup-access complete on $NETWORK."
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Manager admin/tech methods
-# `contract` is a contract alias (deposit-manager / withdrawal-queue / yield-minter)
+# `contract` is a contract alias (deposit-manager / withdrawal-queue / minter / ...)
 # or a C-address. These methods are `#[only_owner]`, and the owner is the
 # access-manager — so each call is relayed through AM.execute, and the manager's
 # owner check is satisfied because the AM is the direct invoker. The AM.execute
@@ -542,7 +814,7 @@ set-custodian contract custodian:
     submit stellar contract invoke --id "$access_manager" --source-account "$account" --network "$NETWORK" \
         -- execute --target "{{ contract }}" --function set_custodian --args "$args" --caller "$admin"
 
-# Set the treasury on the yield-minter (receives the fee share of minted yield).
+# Set the treasury on the minter (receives the fee shares).
 [group('manager admin')]
 set-treasury contract treasury:
     #!/usr/bin/env bash
@@ -556,7 +828,8 @@ set-treasury contract treasury:
     submit stellar contract invoke --id "$access_manager" --source-account "$account" --network "$NETWORK" \
         -- execute --target "{{ contract }}" --function set_treasury --args "$args" --caller "$admin"
 
-# ── deposit-manager: mint rate-limiting knobs (amounts are raw i128, 7 decimals) ──
+# ── deposit-manager / minter: mint rate-limiting knobs (amounts are raw i128, 7 decimals) ──
+# The tx/window limit recipes below work on either contract (set_min_deposit is deposit-manager only).
 
 # Set the deposit-manager's minimum deposit.
 [group('manager admin')]
@@ -572,7 +845,7 @@ set-min-deposit contract amount:
     submit stellar contract invoke --id "$access_manager" --source-account "$account" --network "$NETWORK" \
         -- execute --target "{{ contract }}" --function set_min_deposit --args "$args" --caller "$admin"
 
-# Raise the deposit-manager's per-tx mint limit (must strictly increase, <= window limit).
+# Raise the per-tx mint limit (must strictly increase, <= window limit).
 [group('manager admin')]
 increase-tx-limit contract amount:
     #!/usr/bin/env bash
@@ -586,7 +859,7 @@ increase-tx-limit contract amount:
     submit stellar contract invoke --id "$access_manager" --source-account "$account" --network "$NETWORK" \
         -- execute --target "{{ contract }}" --function increase_tx_limit --args "$args" --caller "$admin"
 
-# Lower the deposit-manager's per-tx mint limit (must strictly decrease, >= 0).
+# Lower the per-tx mint limit (must strictly decrease, >= 0).
 [group('manager admin')]
 decrease-tx-limit contract amount:
     #!/usr/bin/env bash
@@ -600,7 +873,7 @@ decrease-tx-limit contract amount:
     submit stellar contract invoke --id "$access_manager" --source-account "$account" --network "$NETWORK" \
         -- execute --target "{{ contract }}" --function decrease_tx_limit --args "$args" --caller "$admin"
 
-# Raise the deposit-manager's per-window mint limit (must strictly increase).
+# Raise the per-window mint limit (must strictly increase).
 [group('manager admin')]
 increase-window-limit contract amount:
     #!/usr/bin/env bash
@@ -614,7 +887,7 @@ increase-window-limit contract amount:
     submit stellar contract invoke --id "$access_manager" --source-account "$account" --network "$NETWORK" \
         -- execute --target "{{ contract }}" --function increase_window_limit --args "$args" --caller "$admin"
 
-# Lower the deposit-manager's per-window mint limit (must strictly decrease, >= tx limit).
+# Lower the per-window mint limit (must strictly decrease, > 0, >= tx limit).
 [group('manager admin')]
 decrease-window-limit contract amount:
     #!/usr/bin/env bash
@@ -628,7 +901,9 @@ decrease-window-limit contract amount:
     submit stellar contract invoke --id "$access_manager" --source-account "$account" --network "$NETWORK" \
         -- execute --target "{{ contract }}" --function decrease_window_limit --args "$args" --caller "$admin"
 
-# Set the withdrawal-queue's redemption rate (raw i128; 0 < rate < RATE_ONE = 1_000_000).
+# Put the withdrawal-queue into shutdown by setting its redemption rate below par
+# (raw i128; 0 < rate < RATE_ONE = 1_000_000). One-way: it can only be set once —
+# any later call fails with AlreadyInShutdown.
 [group('manager admin')]
 set-rate contract rate:
     #!/usr/bin/env bash
@@ -642,7 +917,8 @@ set-rate contract rate:
     submit stellar contract invoke --id "$access_manager" --source-account "$account" --network "$NETWORK" \
         -- execute --target "{{ contract }}" --function set_rate --args "$args" --caller "$admin"
 
-# Pause a manager (blocks request/claim until unpaused).
+# Pause a contract (blocks its `when_not_paused` methods until unpaused).
+# Mapped to PAUSER by `setup-access`.
 [group('manager admin')]
 pause contract:
     #!/usr/bin/env bash
@@ -656,7 +932,7 @@ pause contract:
     submit stellar contract invoke --id "$access_manager" --source-account "$account" --network "$NETWORK" \
         -- execute --target "{{ contract }}" --function pause --args "$args" --caller "$admin"
 
-# Unpause a manager.
+# Unpause a contract. Not mapped by `setup-access`, so it stays ADMIN-only.
 [group('manager admin')]
 unpause contract:
     #!/usr/bin/env bash
@@ -670,7 +946,7 @@ unpause contract:
     submit stellar contract invoke --id "$access_manager" --source-account "$account" --network "$NETWORK" \
         -- execute --target "{{ contract }}" --function unpause --args "$args" --caller "$admin"
 
-# Upgrade a manager to a new wasm hash (BytesN<32>, 64-hex). Get the hash from
+# Upgrade a contract to a new wasm hash (BytesN<32>, 64-hex). Get the hash from
 # `stellar contract upload --wasm <file> ...` (e.g. the attested CI build).
 [group('manager admin')]
 upgrade contract wasm_hash:

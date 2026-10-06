@@ -28,10 +28,22 @@
   },
   "loan_registry": {
     "name": "Pipeline Loan Registry",
-    "symbol": "PLLR"
+    "symbol": "PLLR",
+    "capital_wallet": "",
+    "max_fee_bps": "5000",
+    "max_residual": "1000000000"
   },
-  "yield_minter": {
-    "treasury": "GCKNQ7XCKEOSOZVQUBOB7UEYAATPS6KU35PHMLJHUFHRCPU6KJFARGY5"
+  "deal_tokens": {
+    "debt_issuer": "",
+    "cargo_issuer": ""
+  },
+  "minter": {
+    "treasury": "GCKNQ7XCKEOSOZVQUBOB7UEYAATPS6KU35PHMLJHUFHRCPU6KJFARGY5",
+    "custodians": [],
+    "tx_limit": "10000000000000",
+    "window_limit": "100000000000000",
+    "window": "86400",
+    "shift": "0"
   },
   "access": {
     "whitelist_admin": [
@@ -43,7 +55,7 @@
         { "address": "GCGQVOJHQNDO4UWCKQ2Y2R6JU7EUD63UT4DRME3NXMP6LPBE7DIOGQ5C", "delay": "0" }
     ],
     "risk_council": [{ "address": "", "delay": "86400" }],
-    "yield_caller": [{ "address": "GCOBEHPPNIX6CNQUUUJLDIBKL3CJTEWBMHGS3TDAAO4QCMQZJQ4X4RVE", "delay": "0" }],
+    "cash_reporter": [{ "address": "GCOBEHPPNIX6CNQUUUJLDIBKL3CJTEWBMHGS3TDAAO4QCMQZJQ4X4RVE", "delay": "0" }],
     "guardian": [{ "address": "", "delay": "0" }],
     "pauser": [{ "address": "", "delay": "0" }],
     "upgrader": [{ "address": "", "delay": "0" }]

@@ -104,7 +104,7 @@ submit() {
             rc=$?    # capture here: $? after `fi` would be the if-compound's status (0)
         fi
         err=$(cat "$tmp_err")
-        if printf '%s' "$err" | grep -qiE 'not yet|finaliz|bad.?seq|txbadseq|try.?again|try_again_later|sequence|timed out|timeout|deadline|txtoolate|rate.?limit|\b(429|502|503|504)\b|submission failed|temporarily'; then
+        if printf '%s' "$err" | grep -qiE 'not yet|finaliz|bad.?seq|txbadseq|try.?again|try_again_later|sequence|timed out|timeout|deadline|txtoolate|rate.?limit|\b(429|502|503|504)\b|submission failed|temporarily|client error \((connect|sendrequest)\)'; then
             if [ "$n" -ge "$max" ]; then
                 echo "submit: still failing after $max attempts; giving up." >&2
                 printf '%s\n' "$err" >&2
@@ -121,6 +121,33 @@ submit() {
         rm -f "$tmp_err"
         return "$rc"
     done
+}
+
+# am_exec <target> <function> <args-json>
+# Relays an owner-gated call through AM.execute, signed by `account` with the AM
+# admin (config `access_manager.admin`, else issuer) as caller. `args-json` is a
+# JSON array of ScVals, e.g. '[{"address":"C..."},{"u32":5}]'.
+am_exec() {
+    local account admin access_manager
+    account=$(cfg account)
+    admin=$(cfg access_manager.admin); [ -z "$admin" ] && admin=$(stellar keys address "$account")
+    access_manager=$(addr access_manager); [ -z "$access_manager" ] && access_manager=access-manager
+    echo "  exec $2 on $1  args=$3  via AM ($access_manager)  caller=$admin"
+    submit stellar contract invoke --id "$access_manager" --source-account "$account" --network "$NETWORK" \
+        -- execute --target "$1" --function "$2" --args "$3" --caller "$admin"
+}
+
+# is_account <value>
+# True when <value> is a G-address rather than a local Stellar key name.
+is_account() {
+    [[ "$1" =~ ^G[A-Z2-7]{55}$ ]]
+}
+
+# key_address <key-name|G...address>
+# Resolves a config value that may be either a local Stellar key name or a
+# G-address to the G-address.
+key_address() {
+    if is_account "$1"; then printf '%s' "$1"; else stellar keys address "$1"; fi
 }
 
 # strkey_to_pubkey <G...address>
