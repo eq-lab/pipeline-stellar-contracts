@@ -30,17 +30,29 @@
   },
   "loan_registry": {
     "name": "Pipeline Loan Registry",
-    "symbol": "PLLR"
+    "symbol": "PLLR",
+    "capital_wallet": "",
+    "max_fee_bps": "5000",
+    "max_residual": "1000000000"
   },
-  "yield_minter": {
-    "treasury": ""
+  "deal_tokens": {
+    "debt_issuer": "",
+    "cargo_issuer": ""
+  },
+  "minter": {
+    "treasury": "",
+    "custodians": [],
+    "tx_limit": "10000000000000",
+    "window_limit": "100000000000000",
+    "window": "86400",
+    "shift": "0"
   },
 
   "access": {
     "whitelist_admin": [{ "address": "", "delay": "0" }],
     "trustee": [{ "address": "", "delay": "0" }],
     "risk_council": [{ "address": "", "delay": "86400" }],
-    "yield_caller": [{ "address": "", "delay": "0" }],
+    "cash_reporter": [{ "address": "", "delay": "0" }],
     "guardian": [{ "address": "", "delay": "0" }],
     "pauser": [{ "address": "", "delay": "0" }],
     "upgrader": [{ "address": "", "delay": "0" }]
