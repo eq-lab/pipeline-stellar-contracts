@@ -1,15 +1,15 @@
 {
-  "account": "pipelineDeployer",
+  "account": "pipelineMainnetDeployer",
   "asset_code": "PLUSD",
   "usdc": "CCW67TSZV3SSS2HXMBQ5JFGCKJNXKZM7UQUWUZPUTHXSTZLEO7SJMI75",
   "rpc_url": "",
   "allowance_ttl": "518400",
   "access_manager": {
-    "admin": "GCKNQ7XCKEOSOZVQUBOB7UEYAATPS6KU35PHMLJHUFHRCPU6KJFARGY5"
+    "admin": "GCL4CHJ5JKDT3CY6DBIQKWPHPHURFEVUKORVL7TWFPOIYKVYJ33KO2C7"
   },
   "deposit_manager": {
-    "custodian": "GD6H753ZULZJVYJ7UEYVFPCLOHC6235ALM2PNBXGUREHVGBEN4ZSFKRH",
-    "verifier": "GCZAXE3CKBUT7KLRARIJG2FZ4COLNIPQA4ZQKN2SLVW2AUHNAJ2JCBV2",
+    "custodian": "GDTH7UXSQXLHICUPQGOWGR7JK5AM2BQN7FLGYNXKKVZ3G76C76DGJGCL",
+    "verifier": "GAUCCZEC6VTN4RGKUC7WFGSUD7O4IIUJCZHOQEBC5JFM7MFUXQI6VSXN",
     "min_deposit": "10000000000",
     "tx_limit": "50000000000000",
     "window_limit": "100000000000000",
@@ -17,8 +17,8 @@
     "shift": "0"
   },
   "withdrawal_queue": {
-    "custodian": "GA5TTGWUQY33KGD2JYG7AJR4LTGUWADISMFWZ7AUHSOTUYINT4VUVQ27",
-    "verifier": "GCZAXE3CKBUT7KLRARIJG2FZ4COLNIPQA4ZQKN2SLVW2AUHNAJ2JCBV2",
+    "custodian": "GDCMV2DTEBBW5D6XFSZQVNFUVA7B2ILBF5REBORVKWEJDZTXOQV7WSGY",
+    "verifier": "GAUCCZEC6VTN4RGKUC7WFGSUD7O4IIUJCZHOQEBC5JFM7MFUXQI6VSXN",
     "approve_amount": "0"
   },
   "staked_pl_usd": {
@@ -29,16 +29,16 @@
   "loan_registry": {
     "name": "Pipeline Loan Registry",
     "symbol": "PLLR",
-    "capital_wallet": "",
+    "capital_wallet": "GCIOLH4MMXFCZNBUG2Q2UVIWV4ZK5LXZBHTFX5KATNRWKDUTIHUIHORW",
     "max_fee_bps": "5000",
     "max_residual": "1000000000"
   },
   "deal_tokens": {
-    "debt_issuer": "",
-    "cargo_issuer": ""
+    "debt_issuer": "GCAV4247SEGLABL7ES62SKONUAK2J2AGFW2I7TPVQNOU64QFMQJCMOAT",
+    "cargo_issuer": "GCAV4247SEGLABL7ES62SKONUAK2J2AGFW2I7TPVQNOU64QFMQJCMOAT"
   },
   "minter": {
-    "treasury": "GCKNQ7XCKEOSOZVQUBOB7UEYAATPS6KU35PHMLJHUFHRCPU6KJFARGY5",
+    "treasury": "GCIOLH4MMXFCZNBUG2Q2UVIWV4ZK5LXZBHTFX5KATNRWKDUTIHUIHORW",
     "custodians": [],
     "tx_limit": "10000000000000",
     "window_limit": "100000000000000",
@@ -47,15 +47,12 @@
   },
   "access": {
     "whitelist_admin": [
-        { "address": "GCOBEHPPNIX6CNQUUUJLDIBKL3CJTEWBMHGS3TDAAO4QCMQZJQ4X4RVE", "delay": "0" },
-        { "address": "GCKNQ7XCKEOSOZVQUBOB7UEYAATPS6KU35PHMLJHUFHRCPU6KJFARGY5", "delay": "0" }
+        { "address": "GCL4CHJ5JKDT3CY6DBIQKWPHPHURFEVUKORVL7TWFPOIYKVYJ33KO2C7", "delay": "0" },
+        { "address": "GBEYDS3ZW674FO2VK3MUONRNRTL7KEYK3TW5MMR54C2M3LXNRB7X7ADA", "delay": "0" }
     ],
-    "trustee": [
-        { "address": "GAZFDDYKOOHWNMBAQWDURXBV3WNFQIT4UR2NWV5SGTKA4CCV7LIEZH6G", "delay": "0" },
-        { "address": "GCGQVOJHQNDO4UWCKQ2Y2R6JU7EUD63UT4DRME3NXMP6LPBE7DIOGQ5C", "delay": "0" }
-    ],
+    "trustee": [{ "address": "", "delay": "0" }],
     "risk_council": [{ "address": "", "delay": "86400" }],
-    "cash_reporter": [{ "address": "GCOBEHPPNIX6CNQUUUJLDIBKL3CJTEWBMHGS3TDAAO4QCMQZJQ4X4RVE", "delay": "0" }],
+    "cash_reporter": [{ "address": "", "delay": "0" }],
     "guardian": [{ "address": "", "delay": "0" }],
     "pauser": [{ "address": "", "delay": "0" }],
     "upgrader": [{ "address": "", "delay": "0" }]

@@ -9,7 +9,7 @@
     "admin": "GCGIDG442DTFPZL7L32IDUSOTQXJVAWS4T4HSYC7L5R4T6H5HV2KMZ52"
   },
   "deposit_manager": {
-    "custodian": "GAPCFSTTZPIGXTPHRYLZ5DC5O4RWCPIMR6ODV2KREAQQY6E4L66AEKNJ",
+    "custodian": "GD6H753ZULZJVYJ7UEYVFPCLOHC6235ALM2PNBXGUREHVGBEN4ZSFKRH",
     "verifier": "GCZAXE3CKBUT7KLRARIJG2FZ4COLNIPQA4ZQKN2SLVW2AUHNAJ2JCBV2",
     "min_deposit": "10000000000",
     "tx_limit": "50000000000000",
@@ -18,7 +18,7 @@
     "shift": "0"
   },
   "withdrawal_queue": {
-    "custodian": "GAPCFSTTZPIGXTPHRYLZ5DC5O4RWCPIMR6ODV2KREAQQY6E4L66AEKNJ",
+    "custodian": "GA5TTGWUQY33KGD2JYG7AJR4LTGUWADISMFWZ7AUHSOTUYINT4VUVQ27",
     "verifier": "GCZAXE3CKBUT7KLRARIJG2FZ4COLNIPQA4ZQKN2SLVW2AUHNAJ2JCBV2",
     "approve_amount": "0"
   },
@@ -53,10 +53,14 @@
     ],
     "trustee": [
         { "address": "GAZFDDYKOOHWNMBAQWDURXBV3WNFQIT4UR2NWV5SGTKA4CCV7LIEZH6G", "delay": "0" },
-        { "address": "GCGQVOJHQNDO4UWCKQ2Y2R6JU7EUD63UT4DRME3NXMP6LPBE7DIOGQ5C", "delay": "0" }
+        { "address": "GCGQVOJHQNDO4UWCKQ2Y2R6JU7EUD63UT4DRME3NXMP6LPBE7DIOGQ5C", "delay": "0" },
+        { "address": "GC72TZLZW2JXYG3ZDH7COT2GXARYLFAQOANNPZSL5COWSK5MVRQGRCOK", "delay": "0" }
     ],
-    "risk_council": [{ "address": "", "delay": "86400" }],
-    "cash_reporter": [{ "address": "GCOBEHPPNIX6CNQUUUJLDIBKL3CJTEWBMHGS3TDAAO4QCMQZJQ4X4RVE", "delay": "0" }],
+    "risk_council": [{ "address": "GAZFDDYKOOHWNMBAQWDURXBV3WNFQIT4UR2NWV5SGTKA4CCV7LIEZH6G", "delay": "86400" }],
+    "cash_reporter": [
+        { "address": "GCOBEHPPNIX6CNQUUUJLDIBKL3CJTEWBMHGS3TDAAO4QCMQZJQ4X4RVE", "delay": "0" },
+        { "address": "GAZFDDYKOOHWNMBAQWDURXBV3WNFQIT4UR2NWV5SGTKA4CCV7LIEZH6G", "delay": "0" }
+    ],
     "guardian": [{ "address": "", "delay": "0" }],
     "pauser": [{ "address": "", "delay": "0" }],
     "upgrader": [{ "address": "", "delay": "0" }]
