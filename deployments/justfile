@@ -506,10 +506,12 @@ new-deal loan_id:
 # Wiring — runtime permissions that make the full scenario work
 # ─────────────────────────────────────────────────────────────────────────────
 
-# Grant an AM role to an account (execution_delay 0). Signed by the AM admin.
+# Grant an AM role to an account with an execution delay (seconds, default 0).
+# Signed by the AM admin.
 # e.g. just grant-role MINTER <deposit-manager-id>
+#      just grant-role RISK_COUNCIL G... 86400
 [group('wiring')]
-grant-role role account:
+grant-role role account delay="0":
     #!/usr/bin/env bash
     set -euo pipefail
     source "{{ justfile_directory() }}/lib.sh"
@@ -517,9 +519,9 @@ grant-role role account:
     issuer=$(stellar keys address "$account")
     admin=$(cfg access_manager.admin); [ -z "$admin" ] && admin=$issuer
     access_manager=$(addr access_manager); [ -z "$access_manager" ] && access_manager=access-manager
-    echo "grant_role '{{ role }}' on access-manager ($access_manager) -> {{ account }}  (caller=$admin)"
+    echo "grant_role '{{ role }}' on access-manager ($access_manager) -> {{ account }}  delay={{ delay }}s  (caller=$admin)"
     submit stellar contract invoke --id "$access_manager" --source-account "$account" --network "$NETWORK" \
-        -- grant_role --role {{ role }} --account {{ account }} --execution_delay 0 --caller "$admin"
+        -- grant_role --role {{ role }} --account {{ account }} --execution_delay {{ delay }} --caller "$admin"
 
 # Map one or more functions on a target contract to an AM role. `functions` is a
 # JSON array of symbol names. Signed by the AM admin.
