@@ -1,12 +1,10 @@
 #![no_std]
-//! Admin of every deal's `DEBT<nnnn>` / `CARGO<nnnn>` classic asset (the loan
-//! id, zero-padded to at least four digits): mirrors
-//! of the loan record, never money. DEBT (1 token = 1 USD of principal
-//! outstanding) is held by the loan's NFT owner, the capital wallet, frozen
-//! between syncs; CARGO (1 token = 1 unit of pledged cargo) is held by this
-//! contract.
+//! Admin of every deal's `DEBT<nnnn>` classic asset (the loan id, zero-padded
+//! to at least four digits): a mirror of the loan record, never money. DEBT
+//! (1 token = 1 USD of principal outstanding) is held by the loan's NFT owner,
+//! the capital wallet, frozen between syncs.
 //!
-//! The SACs are deployed off-chain (`new-deal`), and each issuer signs
+//! The SAC is deployed off-chain (`new-deal`), and the issuer signs
 //! `set_admin(factory)` before `register_deal`.
 use soroban_sdk::{
     address_payload::AddressPayload,
@@ -28,8 +26,8 @@ pub use storage::Deal;
 
 use storage as store;
 
-/// Highest loan id a deal code can carry: `CARGO` plus seven digits fills the
-/// 12-character classic asset code.
+/// Highest loan id a deal code can carry: seven digits, as deployed (`DEBT`
+/// plus eight would still fit the 12-character classic asset code).
 pub const MAX_LOAN_ID: u32 = 9_999_999;
 /// Loan ids are zero-padded to at least this many digits (`DEBT0042`).
 const MIN_DIGITS: usize = 4;
@@ -87,27 +85,18 @@ pub struct DealTokenFactory;
 impl DealTokenFactory {
     /// * `owner` - The access-manager.
     /// * `loan_registry` - Source of DEBT: `outstanding` and the NFT owner.
-    /// * `collateral_registry` - Source of CARGO: `cargo_quantity`.
-    /// * `debt_issuer` / `cargo_issuer` - Classic accounts issuing every
-    ///   `DEBT<nnnn>` / `CARGO<nnnn>`.
-    pub fn __constructor(
-        e: &Env,
-        owner: Address,
-        loan_registry: Address,
-        collateral_registry: Address,
-        debt_issuer: Address,
-        cargo_issuer: Address,
-    ) {
+    /// * `debt_issuer` - Classic account issuing every `DEBT<nnnn>`.
+    pub fn __constructor(e: &Env, owner: Address, loan_registry: Address, debt_issuer: Address) {
         extend_instance(e);
         ownable::set_owner(e, &owner);
-        store::set_registries(e, &loan_registry, &collateral_registry);
-        store::set_issuers(e, &debt_issuer, &cargo_issuer);
+        store::set_loan_registry(e, &loan_registry);
+        store::set_debt_issuer(e, &debt_issuer);
     }
 
-    /// Registers the deal for `loan_id`: its `DEBT<nnnn>` / `CARGO<nnnn>`
-    /// SACs must already be deployed with this contract as admin. Lets this
-    /// contract hold its own CARGO. The loan must exist. The capital wallet's
-    /// DEBT trustline is not needed yet (`sync_debt` fails until it exists).
+    /// Registers the deal for `loan_id`: its `DEBT<nnnn>` SAC must already be
+    /// deployed with this contract as admin. The loan must exist. The capital
+    /// wallet's DEBT trustline is not needed yet (`sync_debt` fails until it
+    /// exists).
     #[only_owner]
     pub fn register_deal(e: &Env, loan_id: u32) -> Deal {
         extend_instance(e);
@@ -118,21 +107,15 @@ impl DealTokenFactory {
         }
         let deal = Deal {
             debt: Self::debt_address(e, loan_id),
-            cargo: Self::cargo_address(e, loan_id),
         };
-        let this = e.current_contract_address();
-        for sac in [&deal.debt, &deal.cargo] {
-            if StellarAssetClient::new(e, sac).admin() != this {
-                panic_with_error!(e, DealTokenFactoryError::AdminNotFactory);
-            }
+        if StellarAssetClient::new(e, &deal.debt).admin() != e.current_contract_address() {
+            panic_with_error!(e, DealTokenFactoryError::AdminNotFactory);
         }
-        StellarAssetClient::new(e, &deal.cargo).set_authorized(&this, &true);
         store::set_deal(e, loan_id, &deal);
 
         event::DealRegistered {
             loan_id,
             debt: deal.debt.clone(),
-            cargo: deal.cargo.clone(),
         }
         .publish(e);
         deal
@@ -178,65 +161,22 @@ impl DealTokenFactory {
         .publish(e);
     }
 
-    /// Brings this contract's CARGO balance to the loan's pledged cargo
-    /// quantity. Callable by anyone.
-    pub fn sync_cargo(e: &Env, loan_id: u32) {
-        extend_instance(e);
-        let cargo = store::deal(e, loan_id).cargo;
-        let target: i128 = e.invoke_contract(
-            &store::collateral_registry(e),
-            &Symbol::new(e, "cargo_quantity"),
-            vec![e, loan_id.into_val(e)],
-        );
-
-        let this = e.current_contract_address();
-        let previous = TokenClient::new(e, &cargo).balance(&this);
-        let (minted, burned) = if target > previous {
-            (target - previous, 0)
-        } else {
-            (0, previous - target)
-        };
-        if minted > 0 {
-            StellarAssetClient::new(e, &cargo).mint(&this, &minted);
-        } else if burned > 0 {
-            TokenClient::new(e, &cargo).burn(&this, &burned);
-        }
-
-        event::CargoSynced {
-            loan_id,
-            target,
-            previous,
-            minted,
-            burned,
-        }
-        .publish(e);
-    }
-
     // ################## ADMIN ##################
 
     #[only_owner]
     pub fn set_loan_registry(e: &Env, loan_registry: Address) {
         extend_instance(e);
-        Self::set_registries(e, loan_registry, store::collateral_registry(e));
-    }
-
-    #[only_owner]
-    pub fn set_collateral_registry(e: &Env, collateral_registry: Address) {
-        extend_instance(e);
-        Self::set_registries(e, store::loan_registry(e), collateral_registry);
+        store::set_loan_registry(e, &loan_registry);
+        event::LoanRegistrySet { loan_registry }.publish(e);
     }
 
     /// Applies to deals registered from now on; registered deals keep their
     /// tokens.
     #[only_owner]
-    pub fn set_issuers(e: &Env, debt_issuer: Address, cargo_issuer: Address) {
+    pub fn set_debt_issuer(e: &Env, debt_issuer: Address) {
         extend_instance(e);
-        store::set_issuers(e, &debt_issuer, &cargo_issuer);
-        event::IssuersSet {
-            debt_issuer,
-            cargo_issuer,
-        }
-        .publish(e);
+        store::set_debt_issuer(e, &debt_issuer);
+        event::DebtIssuerSet { debt_issuer }.publish(e);
     }
 
     // ################## VIEWS ##################
@@ -244,12 +184,9 @@ impl DealTokenFactory {
     /// The `DEBT<nnnn>` SAC address for `loan_id` under the current issuer,
     /// computable before it is deployed.
     pub fn debt_address(e: &Env, loan_id: u32) -> Address {
-        Self::sac_address(e, b"DEBT", &store::debt_issuer(e), loan_id)
-    }
-
-    /// The `CARGO<nnnn>` SAC address for `loan_id` under the current issuer.
-    pub fn cargo_address(e: &Env, loan_id: u32) -> Address {
-        Self::sac_address(e, b"CARGO", &store::cargo_issuer(e), loan_id)
+        e.deployer()
+            .with_stellar_asset(asset_xdr(e, b"DEBT", &store::debt_issuer(e), loan_id))
+            .deployed_address()
     }
 
     pub fn deal(e: &Env, loan_id: u32) -> Deal {
@@ -260,16 +197,8 @@ impl DealTokenFactory {
         store::loan_registry(e)
     }
 
-    pub fn collateral_registry(e: &Env) -> Address {
-        store::collateral_registry(e)
-    }
-
     pub fn debt_issuer(e: &Env) -> Address {
         store::debt_issuer(e)
-    }
-
-    pub fn cargo_issuer(e: &Env) -> Address {
-        store::cargo_issuer(e)
     }
 
     // ################## INTERNAL ##################
@@ -284,21 +213,6 @@ impl DealTokenFactory {
                 vec![e, loan_id.into_val(e)],
             ),
         )
-    }
-
-    fn sac_address(e: &Env, prefix: &[u8], issuer: &Address, loan_id: u32) -> Address {
-        e.deployer()
-            .with_stellar_asset(asset_xdr(e, prefix, issuer, loan_id))
-            .deployed_address()
-    }
-
-    fn set_registries(e: &Env, loan_registry: Address, collateral_registry: Address) {
-        store::set_registries(e, &loan_registry, &collateral_registry);
-        event::RegistriesSet {
-            loan_registry,
-            collateral_registry,
-        }
-        .publish(e);
     }
 }
 

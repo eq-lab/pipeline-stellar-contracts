@@ -322,11 +322,10 @@ deploy-collateral-registry: build
     echo "collateral-registry deployed: $id"
     save_addr collateral_registry "$id"
 
-# Deploy the deal-token-factory (per-loan DEBT<nnnn> / CARGO<nnnn> SACs).
-# The issuers are classic accounts from config `deal_tokens.debt_issuer` /
-# `deal_tokens.cargo_issuer`: a local Stellar key name or a G-address (e.g. a
-# backend trustee whose key isn't held here). Run `init-deal-issuers` on them
-# before any deal is created.
+# Deploy the deal-token-factory (per-loan DEBT<nnnn> SACs). The issuer is the
+# classic account from config `deal_tokens.debt_issuer`: a local Stellar key name
+# or a G-address (e.g. a backend trustee whose key isn't held here). Run
+# `init-deal-issuers` on it before any deal is created.
 [group('core contracts')]
 deploy-deal-token-factory: build
     #!/usr/bin/env bash
@@ -337,18 +336,15 @@ deploy-deal-token-factory: build
     [ -n "$access_manager" ] || { echo "ERROR: no access-manager. Run deploy-access-manager first"; exit 1; }
     registry=$(addr loan_registry)
     [ -n "$registry" ] || { echo "ERROR: no loan-registry. Run deploy-loan-registry first"; exit 1; }
-    collateral=$(addr collateral_registry)
-    [ -n "$collateral" ] || { echo "ERROR: no collateral-registry. Run deploy-collateral-registry first"; exit 1; }
-    debt_key=$(cfg deal_tokens.debt_issuer); cargo_key=$(cfg deal_tokens.cargo_issuer)
-    [ -n "$debt_key" ] && [ -n "$cargo_key" ] || { echo "ERROR: set deal_tokens.debt_issuer and deal_tokens.cargo_issuer (key names or G-addresses) in config.json"; exit 1; }
-    debt_issuer=$(key_address "$debt_key"); cargo_issuer=$(key_address "$cargo_key")
-    echo "deal-token-factory: owner(access-manager)=$access_manager loan_registry=$registry collateral_registry=$collateral"
-    echo "  debt_issuer=$debt_issuer ($debt_key) cargo_issuer=$cargo_issuer ($cargo_key)"
+    debt_key=$(cfg deal_tokens.debt_issuer)
+    [ -n "$debt_key" ] || { echo "ERROR: set deal_tokens.debt_issuer (a key name or G-address) in config.json"; exit 1; }
+    debt_issuer=$(key_address "$debt_key")
+    echo "deal-token-factory: owner(access-manager)=$access_manager loan_registry=$registry"
+    echo "  debt_issuer=$debt_issuer ($debt_key)"
     id=$(submit stellar contract deploy \
         --wasm "{{ wasm }}/deal_token_factory.wasm" --alias deal-token-factory \
         --source-account "$account" --network "$NETWORK" \
-        -- --owner "$access_manager" --loan_registry "$registry" --collateral_registry "$collateral" \
-           --debt_issuer "$debt_issuer" --cargo_issuer "$cargo_issuer" | tail -n1)
+        -- --owner "$access_manager" --loan_registry "$registry" --debt_issuer "$debt_issuer" | tail -n1)
     echo "deal-token-factory deployed: $id"
     save_addr deal_token_factory "$id"
 
@@ -426,38 +422,36 @@ deploy-pocket: build
     save_addr pocket "$id"
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Deal tokens — per-loan DEBT<nnnn> / CARGO<nnnn> SACs
+# Deal tokens — per-loan DEBT<nnnn> SACs
 # ─────────────────────────────────────────────────────────────────────────────
 
-# Set AUTH_REQUIRED + AUTH_REVOCABLE + CLAWBACK_ENABLED on both deal-token issuers
-# (the factory freezes, mints and claws back DEBT to mirror the loan's
-# outstanding). Each issuer key signs and pays for its own set-options, so both
-# must be funded. An issuer configured as a G-address has no local key, so it is
-# skipped with the command its holder must run. Idempotent.
+# Set AUTH_REQUIRED + AUTH_REVOCABLE + CLAWBACK_ENABLED on the DEBT issuer (the
+# factory freezes, mints and claws back DEBT to mirror the loan's outstanding).
+# The issuer key signs and pays for its own set-options, so it must be funded.
+# An issuer configured as a G-address has no local key, so it is skipped with the
+# command its holder must run. Idempotent.
 [group('deal tokens')]
 init-deal-issuers:
     #!/usr/bin/env bash
     set -euo pipefail
     source "{{ justfile_directory() }}/lib.sh"
-    for k in debt_issuer cargo_issuer; do
-        key=$(cfg "deal_tokens.$k")
-        [ -n "$key" ] || { echo "ERROR: set deal_tokens.$k (a key name or G-address) in config.json"; exit 1; }
-        if is_account "$key"; then
-            echo "SKIP $k $key: no local key. Its holder must run:"
-            echo "  stellar tx new set-options --set-required --set-revocable --set-clawback-enabled --source-account <$key> --network $NETWORK"
-            continue
-        fi
-        echo "Enabling AUTH_REQUIRED + AUTH_REVOCABLE + CLAWBACK_ENABLED on $k $key ($(stellar keys address "$key"))"
-        submit stellar tx new set-options --set-required --set-revocable --set-clawback-enabled \
-            --source-account "$key" --network "$NETWORK"
-    done
+    key=$(cfg deal_tokens.debt_issuer)
+    [ -n "$key" ] || { echo "ERROR: set deal_tokens.debt_issuer (a key name or G-address) in config.json"; exit 1; }
+    if is_account "$key"; then
+        echo "SKIP debt_issuer $key: no local key. Its holder must run:"
+        echo "  stellar tx new set-options --set-required --set-revocable --set-clawback-enabled --source-account <$key> --network $NETWORK"
+        exit 0
+    fi
+    echo "Enabling AUTH_REQUIRED + AUTH_REVOCABLE + CLAWBACK_ENABLED on debt_issuer $key ($(stellar keys address "$key"))"
+    submit stellar tx new set-options --set-required --set-revocable --set-clawback-enabled \
+        --source-account "$key" --network "$NETWORK"
 
-# Create the deal tokens for a drawn loan: deploy the DEBT<nnnn> / CARGO<nnnn>
-# SACs (id zero-padded to 4 digits), hand their admin to the factory, then
+# Create the deal token for a drawn loan: deploy the DEBT<nnnn> SAC (id
+# zero-padded to 4 digits), hand its admin to the factory, then
 # factory.register_deal (via AM). Each step is skipped if already done.
-# A trustee job: the issuers sign the admin handover, and the DEBT issuer signs
-# register_deal as AM caller, so it must hold TRUSTEE. Both issuers must be local
-# key names; otherwise the issuer's holder runs this.
+# A trustee job: the DEBT issuer signs the admin handover and register_deal as AM
+# caller, so it must hold TRUSTEE. The issuer must be a local key name; otherwise
+# its holder runs this.
 # Before the loan's first minter.disburse, the capital wallet (the loan NFT
 # holder) needs a DEBT<nnnn> trustline if it is a G-account: disburse calls
 # factory.sync_debt, which mints DEBT to it.
@@ -470,36 +464,33 @@ new-deal loan_id:
     factory=$(addr deal_token_factory)
     [ -n "$factory" ] || { echo "ERROR: no deal-token-factory. Run deploy-deal-token-factory first"; exit 1; }
     sac_admin() { stellar contract invoke --id "$1" --source-account "$account" --network "$NETWORK" --send=no -- admin 2>/dev/null | tr -d '"'; }
-    for pair in DEBT:debt_issuer CARGO:cargo_issuer; do
-        prefix=${pair%%:*}; key=$(cfg "deal_tokens.${pair#*:}")
-        [ -n "$key" ] || { echo "ERROR: set deal_tokens.${pair#*:} in config.json"; exit 1; }
-        is_account "$key" && { echo "ERROR: deal_tokens.${pair#*:} is $key, not a local key; its holder must run new-deal"; exit 1; }
-        issuer=$(stellar keys address "$key")
-        code=$(printf '%s%04d' "$prefix" {{ loan_id }})
-        sac=$(stellar contract id asset --asset "$code:$issuer" --network "$NETWORK")
-        current_admin=$(sac_admin "$sac" || true)
-        if [ -z "$current_admin" ]; then
-            echo "Deploying $code SAC ($sac)  issuer=$issuer"
-            submit stellar contract asset deploy --asset "$code:$issuer" --source-account "$account" --network "$NETWORK"
-            current_admin=$issuer
-        fi
-        if [ "$current_admin" != "$factory" ]; then
-            echo "Transferring $code admin -> deal-token-factory ($factory)"
-            submit stellar contract invoke --id "$sac" --source-account "$key" --network "$NETWORK" \
-                -- set_admin --new_admin "$factory"
-        else
-            echo "$code ($sac): admin already the factory"
-        fi
-    done
+    key=$(cfg deal_tokens.debt_issuer)
+    [ -n "$key" ] || { echo "ERROR: set deal_tokens.debt_issuer in config.json"; exit 1; }
+    is_account "$key" && { echo "ERROR: deal_tokens.debt_issuer is $key, not a local key; its holder must run new-deal"; exit 1; }
+    issuer=$(stellar keys address "$key")
+    code=$(printf 'DEBT%04d' {{ loan_id }})
+    sac=$(stellar contract id asset --asset "$code:$issuer" --network "$NETWORK")
+    current_admin=$(sac_admin "$sac" || true)
+    if [ -z "$current_admin" ]; then
+        echo "Deploying $code SAC ($sac)  issuer=$issuer"
+        submit stellar contract asset deploy --asset "$code:$issuer" --source-account "$account" --network "$NETWORK"
+        current_admin=$issuer
+    fi
+    if [ "$current_admin" != "$factory" ]; then
+        echo "Transferring $code admin -> deal-token-factory ($factory)"
+        submit stellar contract invoke --id "$sac" --source-account "$key" --network "$NETWORK" \
+            -- set_admin --new_admin "$factory"
+    else
+        echo "$code ($sac): admin already the factory"
+    fi
     if stellar contract invoke --id "$factory" --source-account "$account" --network "$NETWORK" --send=no \
         -- deal --loan_id {{ loan_id }} >/dev/null 2>&1; then
         echo "deal {{ loan_id }} already registered on the factory"
     else
-        trustee_key=$(cfg deal_tokens.debt_issuer); trustee=$(stellar keys address "$trustee_key")
         access_manager=$(addr access_manager); [ -z "$access_manager" ] && access_manager=access-manager
-        echo "  exec register_deal on $factory  via AM ($access_manager)  caller=$trustee (TRUSTEE)"
-        submit stellar contract invoke --id "$access_manager" --source-account "$trustee_key" --network "$NETWORK" \
-            -- execute --target "$factory" --function register_deal --args "[{\"u32\":{{ loan_id }}}]" --caller "$trustee"
+        echo "  exec register_deal on $factory  via AM ($access_manager)  caller=$issuer (TRUSTEE)"
+        submit stellar contract invoke --id "$access_manager" --source-account "$key" --network "$NETWORK" \
+            -- execute --target "$factory" --function register_deal --args "[{\"u32\":{{ loan_id }}}]" --caller "$issuer"
     fi
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -747,7 +738,7 @@ setup-access:
     map_role "$vault"      '["set_reporters"]'                                                     ADMIN
     map_role "$pocket"     '["set_reporters"]'                                                     ADMIN
     map_role "$collateral" '["set_loan_registry"]'                                                 ADMIN
-    map_role "$factory"    '["set_loan_registry","set_collateral_registry","set_issuers"]'         ADMIN
+    map_role "$factory"    '["set_loan_registry","set_debt_issuer"]'                               ADMIN
 
     # pause/upgrade on every Pausable/Upgradeable contract (the deal-token-factory
     # is only Upgradeable; the access-manager itself implements neither).

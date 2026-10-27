@@ -44,7 +44,6 @@ struct Setup<'a> {
     factory: DealTokenFactoryClient<'a>,
     collateral: CollateralRegistryClient<'a>,
     debt_issuer: Address,
-    cargo_issuer: Address,
     capital_wallet: Address,
     holders: std::vec::Vec<Address>,
 }
@@ -162,16 +161,10 @@ fn setup<'a>() -> Setup<'a> {
     );
     let collateral_addr =
         env.register(CollateralRegistry, (am_addr.clone(), registry_addr.clone()));
-    let (debt_issuer, cargo_issuer) = (issuer(e), issuer(e));
+    let debt_issuer = issuer(e);
     let factory_addr = env.register(
         DealTokenFactory,
-        (
-            am_addr.clone(),
-            registry_addr.clone(),
-            collateral_addr.clone(),
-            debt_issuer.clone(),
-            cargo_issuer.clone(),
-        ),
+        (am_addr.clone(), registry_addr.clone(), debt_issuer.clone()),
     );
     let capital_wallet = Address::generate(e);
     let minter_addr = env.register(
@@ -201,7 +194,6 @@ fn setup<'a>() -> Setup<'a> {
         factory: DealTokenFactoryClient::new(e, &factory_addr),
         collateral: CollateralRegistryClient::new(e, &collateral_addr),
         debt_issuer,
-        cargo_issuer,
         capital_wallet: capital_wallet.clone(),
         holders: std::vec![
             vault_addr.clone(),
@@ -281,17 +273,12 @@ fn draw_and_disburse(s: &Setup, amount: i128) -> u32 {
         ),
     )
     .unwrap();
-    // `new-deal`: deploy the pair, hand the admins to the factory, register.
-    for (prefix, issuer) in [
-        (&b"DEBT"[..], &s.debt_issuer),
-        (&b"CARGO"[..], &s.cargo_issuer),
-    ] {
-        let sac = e
-            .deployer()
-            .with_stellar_asset(asset_xdr(e, prefix, issuer, loan_id))
-            .deploy();
-        StellarAssetClient::new(e, &sac).set_admin(&s.factory.address);
-    }
+    // `new-deal`: deploy DEBT, hand its admin to the factory, register.
+    let sac = e
+        .deployer()
+        .with_stellar_asset(asset_xdr(e, b"DEBT", &s.debt_issuer, loan_id))
+        .deploy();
+    StellarAssetClient::new(e, &sac).set_admin(&s.factory.address);
     s.exec(
         &s.factory.address,
         "register_deal",
@@ -543,9 +530,6 @@ fn liquidated_cargo_is_a_recovery_and_default_works_with_the_vault_paused() {
     );
     assert_eq!(s.collateral.collateral_value(&loan_id), 800 * UNIT);
     assert_eq!(s.collateral.coverage(&loan_id), 16_000);
-    s.factory.sync_cargo(&loan_id);
-    let cargo = TokenClient::new(&e, &s.factory.deal(&loan_id).cargo);
-    assert_eq!(cargo.balance(&s.factory.address), 100 * UNIT);
 
     // The spec's sequence: pause the vault, default, unpause.
     e.ledger().set_sequence_number(200);
@@ -584,8 +568,6 @@ fn liquidated_cargo_is_a_recovery_and_default_works_with_the_vault_paused() {
         ),
     )
     .unwrap();
-    s.factory.sync_cargo(&loan_id);
-    assert_eq!(cargo.balance(&s.factory.address), 40 * UNIT);
 
     let repayment_id = s.minter.repay(
         &s.admin,
