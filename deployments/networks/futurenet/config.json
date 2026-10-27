@@ -36,8 +36,7 @@
     "max_residual": "1000000000"
   },
   "deal_tokens": {
-    "debt_issuer": "",
-    "cargo_issuer": ""
+    "debt_issuer": ""
   },
   "minter": {
     "treasury": "",
