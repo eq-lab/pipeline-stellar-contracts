@@ -1,0 +1,853 @@
+#![no_std]
+//! The security registry: one record per piece of security the lenders hold
+//! for a loan (an endorsed B/L, a warehouse pledge, an assigned receivable,
+//! ...), grouped into lots: one batch of goods, or the money that stands for
+//! it. Records hold no value and the registry mints nothing; it computes each
+//! loan's value, LTV and margin-call state. It reads the loan registry and
+//! never writes to it.
+use soroban_sdk::{
+    contract, contractimpl, panic_with_error, vec, Address, BytesN, Env, IntoVal, Symbol, Vec,
+};
+use stellar_access::ownable::{self as ownable, Ownable};
+use stellar_contract_utils::pausable::{self as pausable, Pausable};
+use stellar_contract_utils::upgradeable::{self as upgradeable, Upgradeable};
+use stellar_macros::{only_owner, when_not_paused};
+use ttl::extend_instance;
+
+mod error;
+mod event;
+mod interface;
+mod storage;
+mod types;
+
+pub use error::SecurityRegistryError;
+pub use types::{
+    Control, ControlKind, Doc, DocKind, Lot, Mark, NewRecord, PaymentTerm, Perfection, Protection,
+    Record, RecordStatus, Terms, Unit,
+};
+
+use storage as store;
+
+#[cfg(test)]
+mod test;
+
+/// Quantities and marks are 7dp.
+const UNIT: i128 = 10_000_000;
+/// `value_per_unit` a USD record is auto-marked at by `register` (par, 7dp
+/// scale).
+pub const PAR_VALUE: i128 = UNIT;
+/// Documents `register` and `add_doc` may fill; the evidence `perfect`,
+/// `handover` and `mark_enforced` add goes on top, so a full list never
+/// blocks them.
+const MAX_DOCS_PER_RECORD: u32 = 16;
+const BPS_ONE: u128 = 10_000;
+
+fn first_mark(v: &Vec<Mark>) -> Option<Mark> {
+    v.get(0)
+}
+
+#[contract]
+pub struct SecurityRegistry;
+
+#[contractimpl]
+impl SecurityRegistry {
+    /// * `owner` - Account granted ownership (intended to be the access-manager).
+    /// * `loan_registry` - The loan registry this contract reads (never writes to).
+    pub fn __constructor(e: &Env, owner: Address, loan_registry: Address) {
+        extend_instance(e);
+        ownable::set_owner(e, &owner);
+        store::set_loan_registry(e, &loan_registry);
+    }
+
+    // ################## RECORDS (SECURITY_AGENT) ##################
+    //
+    // Direct calls checked against the access-manager, so the contract sees
+    // the agent: `perfect` and `attest` record who confirmed.
+
+    /// Registers a `PendingPerfection` record against `loan_id`. `lot_id` 0
+    /// opens a new lot; a later record of the same batch passes its lot. The
+    /// loan must exist, not be `Closed`, and have terms. A USD record is
+    /// marked at par. Returns the `record_id`.
+    #[when_not_paused]
+    pub fn register(e: &Env, caller: Address, loan_id: u32, lot_id: u32, record: NewRecord) -> u32 {
+        Self::ensure_can_call(e, &caller, "register");
+        extend_instance(e);
+        Self::ensure_loan_not_closed(e, loan_id);
+        Self::loan_terms(e, loan_id);
+        Self::validate_new_record(e, &record);
+        let lot_id = Self::assign_lot(e, loan_id, lot_id, &record);
+        let mark = Self::initial_mark(e, &record.unit);
+
+        let NewRecord {
+            protection,
+            commodity,
+            unit,
+            reference_quantity,
+            reference_grade,
+            region,
+            site_hash,
+            control,
+            perfection,
+            release_condition,
+            docs,
+        } = record;
+        let record_id = store::next_record_id(e);
+        store::open_record(e, loan_id, record_id);
+        store::set_record(
+            e,
+            &Record {
+                record_id,
+                loan_id,
+                lot_id,
+                protection: protection.clone(),
+                commodity,
+                unit,
+                reference_quantity,
+                reference_grade,
+                region,
+                site_hash,
+                control,
+                perfection,
+                release_condition,
+                docs,
+                status: RecordStatus::PendingPerfection,
+                perfected_at: 0,
+                attested_by: None,
+                attested_at: 0,
+                flagged_by: 0,
+                mark,
+            },
+        );
+
+        event::RecordRegistered {
+            loan_id,
+            record_id,
+            lot_id,
+            protection,
+        }
+        .publish(e);
+        Self::update_margin_call(e, loan_id);
+        record_id
+    }
+
+    /// `PendingPerfection` -> `Active`: the security is legally effective.
+    /// Adds `evidence_hash` as a `Perfection` doc; counts as the agent's
+    /// first confirmation. A counting record's lot must have no `Active`
+    /// counting record: replacing one is a `handover`.
+    #[when_not_paused]
+    pub fn perfect(e: &Env, caller: Address, record_id: u32, evidence_hash: BytesN<32>) {
+        Self::ensure_can_call(e, &caller, "perfect");
+        extend_instance(e);
+        let mut record = store::get_record(e, record_id);
+        Self::ensure_status(e, &record, RecordStatus::PendingPerfection);
+        Self::ensure_lot_uncounted(e, &record);
+        Self::activate(e, &mut record, caller, evidence_hash.clone());
+        store::set_record(e, &record);
+
+        event::RecordPerfected {
+            loan_id: record.loan_id,
+            record_id,
+            evidence_hash,
+        }
+        .publish(e);
+        Self::update_margin_call(e, record.loan_id);
+    }
+
+    /// The papers change, the lot stays: `to_record_id` becomes `Active` as
+    /// in `perfect` and `from_record_id` is released, in one step. `from`
+    /// must be `Active`, counting and not flagged; `to` `PendingPerfection`,
+    /// counting, and of the same loan and lot. `to` takes `from`'s mark when
+    /// their commodity and unit match.
+    #[when_not_paused]
+    pub fn handover(
+        e: &Env,
+        caller: Address,
+        from_record_id: u32,
+        to_record_id: u32,
+        evidence_hash: BytesN<32>,
+    ) {
+        Self::ensure_can_call(e, &caller, "handover");
+        extend_instance(e);
+        let mut from = store::get_record(e, from_record_id);
+        let mut to = store::get_record(e, to_record_id);
+        Self::ensure_can_hand_over(e, &from, &to);
+
+        if to.commodity == from.commodity && to.unit == from.unit {
+            to.mark = from.mark.clone();
+        }
+        Self::activate(e, &mut to, caller, evidence_hash.clone());
+        store::set_record(e, &to);
+        from.status = RecordStatus::Released;
+        store::set_record(e, &from);
+        store::close_record(e, from.loan_id, from_record_id);
+
+        event::RecordHandedOver {
+            loan_id: from.loan_id,
+            from_record_id,
+            to_record_id,
+            evidence_hash,
+        }
+        .publish(e);
+        Self::update_margin_call(e, from.loan_id);
+    }
+
+    /// The agent confirms an `Active` record still stands.
+    #[when_not_paused]
+    pub fn attest(e: &Env, caller: Address, record_id: u32) {
+        Self::ensure_can_call(e, &caller, "attest");
+        extend_instance(e);
+        let mut record = store::get_record(e, record_id);
+        Self::ensure_status(e, &record, RecordStatus::Active);
+
+        record.attested_by = Some(caller.clone());
+        record.attested_at = e.ledger().timestamp();
+        store::set_record(e, &record);
+
+        event::RecordAttested {
+            loan_id: record.loan_id,
+            record_id,
+            attested_by: caller,
+        }
+        .publish(e);
+        Self::update_margin_call(e, record.loan_id);
+    }
+
+    /// Attaches a supporting document reference to a record (up to 16; no
+    /// removal).
+    #[when_not_paused]
+    pub fn add_doc(e: &Env, caller: Address, record_id: u32, kind: DocKind, sha256: BytesN<32>) {
+        Self::ensure_can_call(e, &caller, "add_doc");
+        extend_instance(e);
+        let mut record = store::get_record(e, record_id);
+        if record.docs.len() >= MAX_DOCS_PER_RECORD {
+            panic_with_error!(e, SecurityRegistryError::TooManyDocs);
+        }
+        record.docs.push_back(Doc {
+            kind: kind.clone(),
+            sha256: sha256.clone(),
+        });
+        store::set_record(e, &record);
+
+        event::DocAdded {
+            loan_id: record.loan_id,
+            record_id,
+            kind,
+            sha256,
+        }
+        .publish(e);
+        Self::update_margin_call(e, record.loan_id);
+    }
+
+    /// Releases an open record: it no longer secures the loan. Allowed when
+    /// the record is `PendingPerfection` or `InsuranceLossPayee`, the loan's
+    /// outstanding principal is 0, or LTV without the record is at most
+    /// `advance_ratio_bps`. Otherwise only the Risk Council's
+    /// `release_with_consent` can.
+    #[when_not_paused]
+    pub fn release(e: &Env, caller: Address, record_id: u32, reason_hash: BytesN<32>) {
+        Self::ensure_can_call(e, &caller, "release");
+        extend_instance(e);
+        let record = store::get_record(e, record_id);
+        Self::ensure_open(e, &record);
+        Self::ensure_releasable(e, &record);
+        Self::release_record(e, record, reason_hash, false);
+    }
+
+    /// The agent reports a breach of the security mandate on a loan that is
+    /// not `Closed`. Records nothing but the event.
+    #[when_not_paused]
+    pub fn report_mandate_breach(
+        e: &Env,
+        caller: Address,
+        loan_id: u32,
+        evidence_hash: BytesN<32>,
+    ) {
+        Self::ensure_can_call(e, &caller, "report_mandate_breach");
+        extend_instance(e);
+        Self::ensure_loan_not_closed(e, loan_id);
+        event::MandateBreach {
+            loan_id,
+            evidence_hash,
+        }
+        .publish(e);
+    }
+
+    /// `Active` -> `UnderEnforcement`, on a `Default` loan.
+    #[when_not_paused]
+    pub fn start_enforcement(e: &Env, caller: Address, record_id: u32) {
+        Self::ensure_can_call(e, &caller, "start_enforcement");
+        extend_instance(e);
+        let mut record = store::get_record(e, record_id);
+        Self::ensure_status(e, &record, RecordStatus::Active);
+        if Self::loan_status(e, record.loan_id) != interface::LoanStatus::Default {
+            panic_with_error!(e, SecurityRegistryError::WrongLoanStatus);
+        }
+
+        record.status = RecordStatus::UnderEnforcement;
+        store::set_record(e, &record);
+
+        event::EnforcementStarted {
+            loan_id: record.loan_id,
+            record_id,
+        }
+        .publish(e);
+        Self::update_margin_call(e, record.loan_id);
+    }
+
+    /// `UnderEnforcement` -> `Enforced`, adding `proceeds_hash` as a
+    /// `Proceeds` doc. The proceeds are booked separately, by the minter's
+    /// `repay` with `sale_id = record_id`.
+    #[when_not_paused]
+    pub fn mark_enforced(e: &Env, caller: Address, record_id: u32, proceeds_hash: BytesN<32>) {
+        Self::ensure_can_call(e, &caller, "mark_enforced");
+        extend_instance(e);
+        let mut record = store::get_record(e, record_id);
+        Self::ensure_status(e, &record, RecordStatus::UnderEnforcement);
+
+        record.docs.push_back(Doc {
+            kind: DocKind::Proceeds,
+            sha256: proceeds_hash.clone(),
+        });
+        record.status = RecordStatus::Enforced;
+        store::set_record(e, &record);
+        store::close_record(e, record.loan_id, record_id);
+
+        event::RecordEnforced {
+            loan_id: record.loan_id,
+            record_id,
+            proceeds_hash,
+        }
+        .publish(e);
+        Self::update_margin_call(e, record.loan_id);
+    }
+
+    // ################## RISK COUNCIL ##################
+
+    /// Releases an open record in any status, on the lenders' consent.
+    #[only_owner]
+    #[when_not_paused]
+    pub fn release_with_consent(e: &Env, record_id: u32, consent_hash: BytesN<32>) {
+        extend_instance(e);
+        let record = store::get_record(e, record_id);
+        Self::ensure_open(e, &record);
+        Self::release_record(e, record, consent_hash, true);
+    }
+
+    // ################## TERMS / VALUATION ##################
+
+    /// Sets a loan's terms. `terms.margin_call_at` is ignored: the contract
+    /// keeps its own, so an open margin call stays open (or cures, if the new
+    /// advance ratio allows).
+    #[only_owner]
+    #[when_not_paused]
+    pub fn set_terms(e: &Env, loan_id: u32, terms: Terms) {
+        extend_instance(e);
+        // The loan registry rejects a loan id it never drew.
+        Self::loan_status(e, loan_id);
+        if terms.margin_call_ratio_bps < terms.advance_ratio_bps {
+            panic_with_error!(e, SecurityRegistryError::InvalidRatio);
+        }
+
+        let terms = Terms {
+            margin_call_at: store::terms(e, loan_id).map_or(0, |t| t.margin_call_at),
+            ..terms
+        };
+        store::set_terms(e, loan_id, &terms);
+
+        event::TermsSet { loan_id, terms }.publish(e);
+        Self::update_margin_call(e, loan_id);
+    }
+
+    /// Sets a record's valuation mark at the current ledger time. A zero mark
+    /// (worthless collateral) is allowed; a negative one is not. A USD
+    /// record's mark is kept as data only: its value is its face amount.
+    #[only_owner]
+    #[when_not_paused]
+    pub fn revalue(
+        e: &Env,
+        record_id: u32,
+        value_per_unit: i128,
+        benchmark: Symbol,
+        report_hash: BytesN<32>,
+    ) {
+        extend_instance(e);
+        if value_per_unit < 0 {
+            panic_with_error!(e, SecurityRegistryError::InvalidValue);
+        }
+
+        let mut record = store::get_record(e, record_id);
+        record.mark = vec![
+            e,
+            Mark {
+                value_per_unit,
+                at: e.ledger().timestamp(),
+                benchmark: benchmark.clone(),
+                report_hash: report_hash.clone(),
+            },
+        ];
+        store::set_record(e, &record);
+
+        event::Revalued {
+            loan_id: record.loan_id,
+            record_id,
+            value_per_unit,
+            benchmark,
+            report_hash,
+        }
+        .publish(e);
+        Self::update_margin_call(e, record.loan_id);
+    }
+
+    /// Opens a margin call ([`event::MarginCall`]) when LTV first goes above
+    /// the terms' `margin_call_ratio_bps`, unless a counted goods record's
+    /// price is stale ([`event::PriceStale`] instead). Cures it
+    /// ([`event::MarginCallCured`]) once LTV is back at or below
+    /// `advance_ratio_bps`. A loan without terms has nothing to check.
+    /// Callable by anyone; every write with a loan runs this same check at
+    /// its end.
+    #[when_not_paused]
+    pub fn check_coverage(e: &Env, loan_id: u32) {
+        extend_instance(e);
+        Self::update_margin_call(e, loan_id);
+    }
+
+    // ################## ADMIN ##################
+
+    #[only_owner]
+    pub fn set_loan_registry(e: &Env, new_loan_registry: Address) {
+        extend_instance(e);
+        store::set_loan_registry(e, &new_loan_registry);
+        event::LoanRegistrySet {
+            loan_registry: new_loan_registry,
+        }
+        .publish(e);
+    }
+
+    // ################## VIEWS ##################
+
+    pub fn record(e: &Env, record_id: u32) -> Record {
+        store::get_record(e, record_id)
+    }
+
+    /// The loan's open records: not `Released` or `Enforced`.
+    pub fn records(e: &Env, loan_id: u32) -> Vec<Record> {
+        let mut result = Vec::new(e);
+        for record_id in store::open_records(e, loan_id).iter() {
+            result.push_back(store::get_record(e, record_id));
+        }
+        result
+    }
+
+    pub fn active_records(e: &Env, loan_id: u32) -> Vec<Record> {
+        let mut result = Vec::new(e);
+        for record in Self::records(e, loan_id).iter() {
+            if record.status == RecordStatus::Active {
+                result.push_back(record);
+            }
+        }
+        result
+    }
+
+    pub fn terms(e: &Env, loan_id: u32) -> Terms {
+        Self::loan_terms(e, loan_id)
+    }
+
+    /// Sum, over the counted records, of the counted quantity times the mark
+    /// for a goods record (zero while it has no mark) and the face amount for
+    /// any other.
+    pub fn collateral_value(e: &Env, loan_id: u32) -> i128 {
+        Self::valuation(e, loan_id, 0, 0).0
+    }
+
+    /// `collateral_value / (outstanding + accrued_interest)`, in bps.
+    /// `u32::MAX` when the denominator is zero or the ratio overflows a `u32`.
+    pub fn coverage(e: &Env, loan_id: u32) -> u32 {
+        let denominator = Self::loan_debt(e, loan_id);
+        if denominator == 0 {
+            return u32::MAX;
+        }
+        let value = Self::collateral_value(e, loan_id);
+        let value = if value < 0 { 0 } else { value as u128 };
+        match value
+            .checked_mul(BPS_ONE)
+            .and_then(|n| n.checked_div(denominator))
+        {
+            Some(bps) if bps <= u128::from(u32::MAX) => bps as u32,
+            _ => u32::MAX,
+        }
+    }
+
+    /// Seconds since the oldest mark among the counted goods records.
+    /// `u64::MAX` if one of them has no mark yet; `0` if none count.
+    pub fn mark_age(e: &Env, loan_id: u32) -> u64 {
+        let mut oldest: Option<u64> = None;
+        for record in Self::counted_records(e, loan_id).iter() {
+            if !record.protection.is_goods() {
+                continue;
+            }
+            match first_mark(&record.mark) {
+                None => return u64::MAX,
+                Some(mark) => {
+                    oldest = Some(match oldest {
+                        Some(o) if o <= mark.at => o,
+                        _ => mark.at,
+                    });
+                }
+            }
+        }
+        match oldest {
+            None => 0,
+            Some(at) => e.ledger().timestamp() - at,
+        }
+    }
+
+    pub fn loan_registry(e: &Env) -> Address {
+        store::loan_registry(e)
+    }
+
+    // ################## INTERNAL ##################
+
+    /// The records that count toward value: `Active` and of a protection
+    /// that counts. `perfect` and `handover` keep it to one per lot.
+    fn counted_records(e: &Env, loan_id: u32) -> Vec<Record> {
+        let mut counted = Vec::new(e);
+        for record in Self::records(e, loan_id).iter() {
+            if record.status == RecordStatus::Active && record.protection.counts() {
+                counted.push_back(record);
+            }
+        }
+        counted
+    }
+
+    fn counted_quantity(record: &Record) -> i128 {
+        record.reference_quantity
+    }
+
+    /// The counted records' value, leaving out `exclude` (0 = none), and
+    /// whether a counted goods record's price is stale: no mark, or (when
+    /// `price_stale_after` is not 0) a mark older than it.
+    fn valuation(e: &Env, loan_id: u32, exclude: u32, price_stale_after: u64) -> (i128, bool) {
+        let now = e.ledger().timestamp();
+        let mut numerator: i128 = 0;
+        let mut price_stale = false;
+        for record in Self::counted_records(e, loan_id).iter() {
+            if record.record_id == exclude {
+                continue;
+            }
+            let term = if record.protection.is_goods() {
+                let Some(mark) = first_mark(&record.mark) else {
+                    price_stale = true;
+                    continue;
+                };
+                if price_stale_after != 0 && now.saturating_sub(mark.at) > price_stale_after {
+                    price_stale = true;
+                }
+                Self::counted_quantity(&record).checked_mul(mark.value_per_unit)
+            } else {
+                record.reference_quantity.checked_mul(UNIT)
+            };
+            numerator = term
+                .and_then(|term| numerator.checked_add(term))
+                .unwrap_or_else(|| panic_with_error!(e, SecurityRegistryError::Overflow));
+        }
+        (numerator / UNIT, price_stale)
+    }
+
+    /// `debt / value`, in bps, rounded up. 0 without debt; `u32::MAX` when
+    /// there is debt and no value, or the ratio overflows a `u32`.
+    fn ltv_bps(debt: u128, value: i128) -> u32 {
+        if debt == 0 {
+            return 0;
+        }
+        if value <= 0 {
+            return u32::MAX;
+        }
+        match debt.checked_mul(BPS_ONE) {
+            Some(n) => u32::try_from(n.div_ceil(value as u128)).unwrap_or(u32::MAX),
+            None => u32::MAX,
+        }
+    }
+
+    fn update_margin_call(e: &Env, loan_id: u32) {
+        let Some(mut terms) = store::terms(e, loan_id) else {
+            return;
+        };
+        let (value, price_stale) = Self::valuation(e, loan_id, 0, terms.price_stale_after);
+        let ltv_bps = Self::ltv_bps(Self::loan_debt(e, loan_id), value);
+        if terms.margin_call_at == 0 {
+            if ltv_bps <= terms.margin_call_ratio_bps {
+                return;
+            }
+            if price_stale {
+                event::PriceStale {
+                    loan_id,
+                    ltv_bps,
+                    margin_call_ratio_bps: terms.margin_call_ratio_bps,
+                }
+                .publish(e);
+                return;
+            }
+            let now = e.ledger().timestamp();
+            terms.margin_call_at = now;
+            store::set_terms(e, loan_id, &terms);
+            event::MarginCall {
+                loan_id,
+                ltv_bps,
+                margin_call_ratio_bps: terms.margin_call_ratio_bps,
+                cure_by: now.saturating_add(terms.cure_period),
+            }
+            .publish(e);
+        } else if ltv_bps <= terms.advance_ratio_bps {
+            terms.margin_call_at = 0;
+            store::set_terms(e, loan_id, &terms);
+            event::MarginCallCured { loan_id, ltv_bps }.publish(e);
+        }
+    }
+
+    /// `PendingPerfection` -> `Active` with `evidence_hash` as a `Perfection`
+    /// doc; counts as `agent`'s first confirmation.
+    fn activate(e: &Env, record: &mut Record, agent: Address, evidence_hash: BytesN<32>) {
+        let now = e.ledger().timestamp();
+        record.docs.push_back(Doc {
+            kind: DocKind::Perfection,
+            sha256: evidence_hash,
+        });
+        record.status = RecordStatus::Active;
+        record.perfected_at = now;
+        record.attested_by = Some(agent);
+        record.attested_at = now;
+    }
+
+    fn release_record(e: &Env, mut record: Record, reason_hash: BytesN<32>, by_consent: bool) {
+        record.status = RecordStatus::Released;
+        store::set_record(e, &record);
+        store::close_record(e, record.loan_id, record.record_id);
+
+        event::RecordReleased {
+            loan_id: record.loan_id,
+            record_id: record.record_id,
+            reason_hash,
+            by_consent,
+        }
+        .publish(e);
+        Self::update_margin_call(e, record.loan_id);
+    }
+
+    /// The checks on a new record's fields that need no storage.
+    fn validate_new_record(e: &Env, record: &NewRecord) {
+        let goods = record.protection.is_goods();
+        if record.reference_quantity <= 0 {
+            panic_with_error!(e, SecurityRegistryError::InvalidQuantity);
+        }
+        if goods == (record.unit == Unit::Usd) {
+            panic_with_error!(e, SecurityRegistryError::InvalidUnit);
+        }
+        if !goods
+            && (!record.region.is_empty() || record.site_hash != BytesN::from_array(e, &[0u8; 32]))
+        {
+            panic_with_error!(e, SecurityRegistryError::InvalidLocation);
+        }
+        if !goods && !record.commodity.is_empty() {
+            panic_with_error!(e, SecurityRegistryError::InvalidCommodity);
+        }
+        if record.docs.len() > MAX_DOCS_PER_RECORD {
+            panic_with_error!(e, SecurityRegistryError::TooManyDocs);
+        }
+    }
+
+    /// The lot a new record joins: a new one for `lot_id` 0, else `lot_id`,
+    /// which must be `loan_id`'s. The lot's first goods record sets its goods
+    /// unit; later ones must match it.
+    fn assign_lot(e: &Env, loan_id: u32, lot_id: u32, record: &NewRecord) -> u32 {
+        let (lot_id, mut lot, mut changed) = if lot_id == 0 {
+            let lot = Lot {
+                loan_id,
+                goods_unit: Vec::new(e),
+            };
+            (store::next_lot_id(e), lot, true)
+        } else {
+            let lot = store::get_lot(e, lot_id);
+            if lot.loan_id != loan_id {
+                panic_with_error!(e, SecurityRegistryError::WrongLot);
+            }
+            (lot_id, lot, false)
+        };
+        if record.protection.is_goods() {
+            match lot.goods_unit.get(0) {
+                Some(unit) if unit != record.unit => {
+                    panic_with_error!(e, SecurityRegistryError::UnitMismatch)
+                }
+                Some(_) => {}
+                None => {
+                    lot.goods_unit.push_back(record.unit.clone());
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            store::set_lot(e, lot_id, &lot);
+        }
+        lot_id
+    }
+
+    /// A USD record starts marked at par; a goods record unmarked.
+    fn initial_mark(e: &Env, unit: &Unit) -> Vec<Mark> {
+        if *unit != Unit::Usd {
+            return Vec::new(e);
+        }
+        vec![
+            e,
+            Mark {
+                value_per_unit: PAR_VALUE,
+                at: e.ledger().timestamp(),
+                benchmark: Symbol::new(e, "PAR"),
+                report_hash: BytesN::from_array(e, &[0u8; 32]),
+            },
+        ]
+    }
+
+    /// A counting record may not become `Active` beside another `Active`
+    /// counting record of its lot.
+    fn ensure_lot_uncounted(e: &Env, record: &Record) {
+        if record.protection.counts()
+            && Self::counted_records(e, record.loan_id)
+                .iter()
+                .any(|counted| counted.lot_id == record.lot_id)
+        {
+            panic_with_error!(e, SecurityRegistryError::LotAlreadyCounted);
+        }
+    }
+
+    fn ensure_can_hand_over(e: &Env, from: &Record, to: &Record) {
+        if to.loan_id != from.loan_id || to.lot_id != from.lot_id {
+            panic_with_error!(e, SecurityRegistryError::WrongLot);
+        }
+        Self::ensure_status(e, from, RecordStatus::Active);
+        Self::ensure_status(e, to, RecordStatus::PendingPerfection);
+        if !from.protection.counts() || !to.protection.counts() {
+            panic_with_error!(e, SecurityRegistryError::NotCounting);
+        }
+        if from.flagged_by != 0 {
+            panic_with_error!(e, SecurityRegistryError::Flagged);
+        }
+    }
+
+    /// The agent may release a `PendingPerfection` or `InsuranceLossPayee`
+    /// record, any record once the loan's outstanding principal is 0, and
+    /// any other while LTV without it stays at most `advance_ratio_bps`.
+    fn ensure_releasable(e: &Env, record: &Record) {
+        if record.status == RecordStatus::PendingPerfection
+            || record.protection == Protection::InsuranceLossPayee
+        {
+            return;
+        }
+        let money = Self::loan_money(e, record.loan_id);
+        if money.outstanding == 0 {
+            return;
+        }
+        let terms = Self::loan_terms(e, record.loan_id);
+        let (value, _) = Self::valuation(e, record.loan_id, record.record_id, 0);
+        if Self::ltv_bps(money.outstanding + money.accrued_interest, value)
+            > terms.advance_ratio_bps
+        {
+            panic_with_error!(e, SecurityRegistryError::LtvTooHigh);
+        }
+    }
+
+    fn ensure_loan_not_closed(e: &Env, loan_id: u32) {
+        if Self::loan_status(e, loan_id) == interface::LoanStatus::Closed {
+            panic_with_error!(e, SecurityRegistryError::LoanClosed);
+        }
+    }
+
+    fn ensure_open(e: &Env, record: &Record) {
+        if !record.status.is_open() {
+            panic_with_error!(e, SecurityRegistryError::WrongRecordStatus);
+        }
+    }
+
+    fn ensure_status(e: &Env, record: &Record, status: RecordStatus) {
+        if record.status != status {
+            panic_with_error!(e, SecurityRegistryError::WrongRecordStatus);
+        }
+    }
+
+    fn loan_terms(e: &Env, loan_id: u32) -> Terms {
+        store::terms(e, loan_id)
+            .unwrap_or_else(|| panic_with_error!(e, SecurityRegistryError::NoTerms))
+    }
+
+    /// Authorizes `caller` to invoke `function` on this contract by deferring
+    /// to the access-manager: `require_auth` plus the `can_call` check that
+    /// `AccessManager::execute` performs (immediate execution only).
+    fn ensure_can_call(e: &Env, caller: &Address, function: &str) {
+        caller.require_auth();
+        let manager = ownable::get_owner(e)
+            .unwrap_or_else(|| panic_with_error!(e, SecurityRegistryError::NotConfigured));
+        let can_call: interface::CanCall = e.invoke_contract(
+            &manager,
+            &Symbol::new(e, "can_call"),
+            vec![
+                e,
+                caller.into_val(e),
+                e.current_contract_address().into_val(e),
+                Symbol::new(e, function).into_val(e),
+            ],
+        );
+        if !can_call.immediate {
+            panic_with_error!(e, SecurityRegistryError::Unauthorized);
+        }
+    }
+
+    fn loan_status(e: &Env, loan_id: u32) -> interface::LoanStatus {
+        let loan_registry = store::loan_registry(e);
+        e.invoke_contract(
+            &loan_registry,
+            &Symbol::new(e, "status"),
+            vec![e, loan_id.into_val(e)],
+        )
+    }
+
+    fn loan_money(e: &Env, loan_id: u32) -> interface::LoanMoney {
+        e.invoke_contract(
+            &store::loan_registry(e),
+            &Symbol::new(e, "loan_money"),
+            vec![e, loan_id.into_val(e)],
+        )
+    }
+
+    /// Outstanding plus accrued interest.
+    fn loan_debt(e: &Env, loan_id: u32) -> u128 {
+        let money = Self::loan_money(e, loan_id);
+        money.outstanding + money.accrued_interest
+    }
+}
+
+// ################## ADMIN TRAITS ##################
+
+#[contractimpl(contracttrait)]
+impl Ownable for SecurityRegistry {}
+
+#[contractimpl(contracttrait)]
+impl Pausable for SecurityRegistry {
+    #[only_owner]
+    fn pause(e: &Env, _caller: Address) {
+        extend_instance(e);
+        pausable::pause(e);
+    }
+
+    #[only_owner]
+    fn unpause(e: &Env, _caller: Address) {
+        extend_instance(e);
+        pausable::unpause(e);
+    }
+}
+
+#[contractimpl]
+impl Upgradeable for SecurityRegistry {
+    #[only_owner]
+    fn upgrade(e: &Env, new_wasm_hash: BytesN<32>, _operator: Address) {
+        extend_instance(e);
+        upgradeable::upgrade(e, &new_wasm_hash);
+    }
+}

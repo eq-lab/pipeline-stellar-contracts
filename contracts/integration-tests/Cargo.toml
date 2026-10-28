@@ -20,4 +20,4 @@ loan-registry = { path = "../loan-registry" }
 minter = { path = "../minter" }
 pocket = { path = "../pocket" }
 deal-token-factory = { path = "../deal-token-factory" }
-collateral-registry = { path = "../collateral-registry" }
+security-registry = { path = "../security-registry" }

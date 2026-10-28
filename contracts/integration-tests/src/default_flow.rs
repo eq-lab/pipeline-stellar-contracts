@@ -1,22 +1,22 @@
 //! A loan's default end to end, with the real contracts: wires in, disburse,
 //! `set_default` carving the loan's PLUSD out of the vault into its pocket,
 //! a recovery released to the snapshot holders, a write-down burned from the
-//! pocket, claims, the reversal of a recovery, and a liquidation of pledged
-//! cargo booked as a recovery. After every step PLUSD
+//! pocket, claims, the reversal of a recovery, and the proceeds of enforced
+//! security booked as a recovery. After every step PLUSD
 //! supply equals the minter's `total_assets`, and the capital wallet's
 //! `DEBT<nnnn>` follows the loan's outstanding through the minter's syncs.
 
 use access_manager::{AccessManager, AccessManagerClient};
-use collateral_registry::{
-    CargoDetails, CargoValuationMode, CollateralRegistry, CollateralRegistryClient, Control,
-    ControlKind, LotKind, LotStage, PledgeLot, Unit,
-};
 use deal_token_factory::{asset_xdr, DealTokenFactory, DealTokenFactoryClient};
 use loan_registry::{
     ClosureReason, ImmutableLoanData, LoanRegistry, LoanRegistryClient, LoanStatus,
 };
 use minter::{Minter, MinterClient, RateLimitConfig, RepaymentData};
 use pocket::{Pocket, PocketClient};
+use security_registry::{
+    Control, ControlKind, NewRecord, PaymentTerm, Perfection, Protection, RecordStatus,
+    SecurityRegistry, SecurityRegistryClient, Terms, Unit,
+};
 use staked_pipeline_usd::{StakedPipelineUSD, StakedPipelineUSDClient};
 use stellar_contract_utils::pausable::PausableError;
 
@@ -42,7 +42,7 @@ struct Setup<'a> {
     pocket: PocketClient<'a>,
     minter: MinterClient<'a>,
     factory: DealTokenFactoryClient<'a>,
-    collateral: CollateralRegistryClient<'a>,
+    security: SecurityRegistryClient<'a>,
     debt_issuer: Address,
     capital_wallet: Address,
     holders: std::vec::Vec<Address>,
@@ -159,8 +159,7 @@ fn setup<'a>() -> Setup<'a> {
             pocket_addr.clone(),
         ),
     );
-    let collateral_addr =
-        env.register(CollateralRegistry, (am_addr.clone(), registry_addr.clone()));
+    let security_addr = env.register(SecurityRegistry, (am_addr.clone(), registry_addr.clone()));
     let debt_issuer = issuer(e);
     let factory_addr = env.register(
         DealTokenFactory,
@@ -192,7 +191,7 @@ fn setup<'a>() -> Setup<'a> {
         pocket: PocketClient::new(e, &pocket_addr),
         minter: MinterClient::new(e, &minter_addr),
         factory: DealTokenFactoryClient::new(e, &factory_addr),
-        collateral: CollateralRegistryClient::new(e, &collateral_addr),
+        security: SecurityRegistryClient::new(e, &security_addr),
         debt_issuer,
         capital_wallet: capital_wallet.clone(),
         holders: std::vec![
@@ -469,67 +468,88 @@ fn cured_loan_repayments_still_go_to_the_pocket() {
 }
 
 #[test]
-fn liquidated_cargo_is_a_recovery_and_default_works_with_the_vault_paused() {
+fn enforced_security_is_a_recovery_and_default_works_with_the_vault_paused() {
     let mut s = setup();
     let e = s.env.clone();
     let a = s.lp();
     s.wire_in(&a, 1_000 * UNIT, 1);
     let loan_id = draw_and_disburse(&s, 500 * UNIT);
-    let col = s.collateral.address.clone();
+    let sec = s.security.address.clone();
 
-    // 100 MT pledged under a CMA, marked at $10/MT, 20 % haircut: $800 of
-    // collateral against $500 outstanding.
-    let lot_id = u32::try_from_val(
-        &e,
-        &s.exec(
-            &col,
-            "pledge",
-            vec![
-                &e,
-                loan_id.into_val(&e),
-                PledgeLot {
-                    kind: LotKind::Cargo(CargoDetails {
-                        commodity: String::from_str(&e, "copper concentrate"),
-                        valuation_mode: CargoValuationMode::MetalConcentrate,
-                    }),
-                    unit: Unit::Mt,
-                    quantity: 100 * UNIT,
-                    location: Vec::new(&e),
-                    haircut_bps: 2_000,
-                }
-                .into_val(&e),
-            ],
-        ),
-    )
-    .unwrap();
+    let agent = Address::generate(&e);
+    let security_agent = Symbol::new(&e, "SECURITY_AGENT");
+    let mut functions = Vec::new(&e);
+    for f in ["register", "perfect", "start_enforcement", "mark_enforced"] {
+        functions.push_back(Symbol::new(&e, f));
+    }
+    s.am.set_target_function_role(&sec, &functions, &security_agent, &s.admin);
+    s.am.grant_role(&security_agent, &agent, &0, &s.admin);
     s.exec(
-        &col,
-        "set_control",
+        &sec,
+        "set_terms",
         vec![
             &e,
             loan_id.into_val(&e),
-            lot_id.into_val(&e),
-            Control {
-                kind: ControlKind::Cma,
-                reference: String::from_str(&e, "CMA-1"),
+            Terms {
+                advance_ratio_bps: 8_000,
+                margin_call_ratio_bps: 8_500,
+                cure_period: 7 * 86_400,
+                price_stale_after: 2 * 86_400,
+                payment_term: PaymentTerm::OpenAccount,
+                grace_period: 0,
+                default_rate: 0,
+                attestation_interval: 0,
+                inspection_interval: 0,
+                tolerance_bps: 50,
+                grade_tolerance_bps: 100,
+                margin_call_at: 0,
             }
             .into_val(&e),
         ],
     );
-    s.exec(
-        &col,
-        "revalue",
-        vec![
-            &e,
-            loan_id.into_val(&e),
-            lot_id.into_val(&e),
-            (10 * UNIT).into_val(&e),
-            Symbol::new(&e, "LME").into_val(&e),
-            h(&e, 60).into_val(&e),
-        ],
-    );
-    assert_eq!(s.collateral.collateral_value(&loan_id), 800 * UNIT);
-    assert_eq!(s.collateral.coverage(&loan_id), 16_000);
+
+    // 60 MT and 40 MT, two lots under a CMA, marked at $10/MT: $1,000 of
+    // collateral against $500 outstanding.
+    let mut records = std::vec::Vec::new();
+    for tonnes in [60, 40] {
+        let record_id = s.security.register(
+            &agent,
+            &loan_id,
+            &0,
+            &NewRecord {
+                protection: Protection::CollateralManagement,
+                commodity: String::from_str(&e, "copper concentrate"),
+                unit: Unit::Mt,
+                reference_quantity: tonnes * UNIT,
+                reference_grade: 0,
+                region: String::from_str(&e, "Chile"),
+                site_hash: h(&e, 64),
+                control: Control {
+                    kind: ControlKind::CollateralManager,
+                    reference: String::from_str(&e, "CMA-1"),
+                },
+                perfection: Perfection::Registration,
+                release_condition: h(&e, 62),
+                docs: Vec::new(&e),
+            },
+        );
+        s.security.perfect(&agent, &record_id, &h(&e, 63));
+        s.exec(
+            &sec,
+            "revalue",
+            vec![
+                &e,
+                record_id.into_val(&e),
+                (10 * UNIT).into_val(&e),
+                Symbol::new(&e, "LME").into_val(&e),
+                h(&e, 60).into_val(&e),
+            ],
+        );
+        records.push(record_id);
+    }
+    let (enforced, kept) = (records[0], records[1]);
+    assert_eq!(s.security.collateral_value(&loan_id), 1_000 * UNIT);
+    assert_eq!(s.security.coverage(&loan_id), 20_000);
 
     // The spec's sequence: pause the vault, default, unpause.
     e.ledger().set_sequence_number(200);
@@ -553,39 +573,33 @@ fn liquidated_cargo_is_a_recovery_and_default_works_with_the_vault_paused() {
     );
     s.assert_invariant();
 
-    // Sell 60 MT; the sale proceeds come in as a recovery tagged with the sale.
-    let sale_id = u32::try_from_val(
-        &e,
-        &s.exec(
-            &col,
-            "liquidate",
-            vec![
-                &e,
-                loan_id.into_val(&e),
-                lot_id.into_val(&e),
-                (60 * UNIT).into_val(&e),
-            ],
-        ),
-    )
-    .unwrap();
-
+    // Enforce on the 60 MT; the proceeds come in as a recovery tagged with
+    // the record.
+    s.security.start_enforcement(&agent, &enforced);
+    s.security.mark_enforced(&agent, &enforced, &h(&e, 65));
     let repayment_id = s.minter.repay(
         &s.admin,
         &loan_id,
         &recovery(480 * UNIT, 20 * UNIT),
         &0,
         &h(&e, 61),
-        &sale_id,
+        &enforced,
     );
-    assert_eq!(s.minter.repayment(&loan_id, &repayment_id).sale_id, sale_id);
+    assert_eq!(
+        s.minter.repayment(&loan_id, &repayment_id).sale_id,
+        enforced
+    );
     let p = s.pocket.pocket(&loan_id);
     assert_eq!((p.held, p.released_total), (20 * UNIT, 500 * UNIT));
     assert_eq!(s.registry.outstanding(&loan_id), 20 * UNIT as u128);
     s.assert_invariant();
     s.assert_debt_mirrors(loan_id);
 
-    // The remaining 40 MT still count toward coverage of what is left.
-    let lot = s.collateral.lot(&loan_id, &lot_id);
-    assert_eq!((lot.quantity, lot.stage), (40 * UNIT, LotStage::Pledged));
-    assert!(s.collateral.coverage(&loan_id) > 10_000);
+    // The other 40 MT still count toward coverage of what is left.
+    assert_eq!(s.security.record(&enforced).status, RecordStatus::Enforced);
+    assert_eq!(
+        s.security.active_records(&loan_id),
+        vec![&e, s.security.record(&kept)]
+    );
+    assert!(s.security.coverage(&loan_id) > 10_000);
 }
