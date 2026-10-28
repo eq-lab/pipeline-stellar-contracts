@@ -302,10 +302,10 @@ deploy-loan-registry: build
     echo "loan-registry deployed: $id"
     save_addr loan_registry "$id"
 
-# Deploy the collateral-registry (pledged lots per loan). Owner is the
+# Deploy the security-registry (security records per loan). Owner is the
 # access-manager; it reads (never writes) the saved loan-registry.
 [group('core contracts')]
-deploy-collateral-registry: build
+deploy-security-registry: build
     #!/usr/bin/env bash
     set -euo pipefail
     source "{{ justfile_directory() }}/lib.sh"
@@ -314,12 +314,12 @@ deploy-collateral-registry: build
     [ -n "$access_manager" ] || { echo "ERROR: no access-manager. Run deploy-access-manager first"; exit 1; }
     registry=$(addr loan_registry)
     [ -n "$registry" ] || { echo "ERROR: no loan-registry. Run deploy-loan-registry first"; exit 1; }
-    echo "collateral-registry: owner(access-manager)=$access_manager loan_registry=$registry"
+    echo "security-registry: owner(access-manager)=$access_manager loan_registry=$registry"
     id=$(submit stellar contract deploy \
-        --wasm "{{ wasm }}/collateral_registry.wasm" --alias collateral-registry \
+        --wasm "{{ wasm }}/security_registry.wasm" --alias security-registry \
         --source-account "$account" --network "$NETWORK" \
         -- --owner "$access_manager" --loan_registry "$registry" | tail -n1)
-    echo "collateral-registry deployed: $id"
+    echo "security-registry deployed: $id"
     save_addr collateral_registry "$id"
 
 # Deploy the deal-token-factory (per-loan DEBT<nnnn> SACs). The issuer is the
@@ -646,7 +646,7 @@ deploy-all: build
     have staked_pl_usd       || step deploy-staked-pl-usd
     have pocket              || step deploy-pocket
     have loan_registry       || step deploy-loan-registry
-    have collateral_registry || step deploy-collateral-registry
+    have collateral_registry || step deploy-security-registry
     have deal_token_factory  || step deploy-deal-token-factory
     have minter              || step deploy-minter
 
@@ -695,8 +695,8 @@ setup-access:
 
     plusd=$(addr plusd); deposit_manager=$(addr deposit_manager); withdrawal_queue=$(addr withdrawal_queue)
     registry=$(addr loan_registry); minter=$(addr minter); vault=$(addr staked_pl_usd)
-    pocket=$(addr pocket); collateral=$(addr collateral_registry); factory=$(addr deal_token_factory)
-    for v in plusd deposit_manager withdrawal_queue registry minter vault pocket collateral factory; do
+    pocket=$(addr pocket); security=$(addr collateral_registry); factory=$(addr deal_token_factory)
+    for v in plusd deposit_manager withdrawal_queue registry minter vault pocket security factory; do
         [ -n "${!v}" ] || { echo "ERROR: $v not deployed. Run deploy-all's deploy steps before setup-access"; exit 1; }
     done
 
@@ -717,8 +717,8 @@ setup-access:
     map_role "$registry"   '["draw_loan","update_mutable","rollover","close_loan"]'                TRUSTEE
     map_role "$registry"   '["amend_economics","set_default","write_down","adjust_interest","cure","close_defaulted"]' RISK_COUNCIL
 
-    map_role "$collateral" '["pledge","revalue","set_stage","set_control","add_doc","adjust_quantity","release"]' TRUSTEE
-    map_role "$collateral" '["set_haircut","set_floor","liquidate"]'                               RISK_COUNCIL
+    map_role "$security"   '["pledge","revalue","set_stage","set_control","add_doc","adjust_quantity","release"]' TRUSTEE
+    map_role "$security"   '["set_haircut","set_floor","liquidate"]'                               RISK_COUNCIL
 
     map_role "$factory"    '["register_deal"]'                                                     TRUSTEE
 
@@ -737,12 +737,12 @@ setup-access:
     map_role "$registry"   '["set_minter","set_capital_wallet","set_max_fee_bps","set_max_residual"]' ADMIN
     map_role "$vault"      '["set_reporters"]'                                                     ADMIN
     map_role "$pocket"     '["set_reporters"]'                                                     ADMIN
-    map_role "$collateral" '["set_loan_registry"]'                                                 ADMIN
+    map_role "$security"   '["set_loan_registry"]'                                                 ADMIN
     map_role "$factory"    '["set_loan_registry","set_debt_issuer"]'                               ADMIN
 
     # pause/upgrade on every Pausable/Upgradeable contract (the deal-token-factory
     # is only Upgradeable; the access-manager itself implements neither).
-    for c in "$deposit_manager" "$withdrawal_queue" "$registry" "$vault" "$minter" "$pocket" "$collateral"; do
+    for c in "$deposit_manager" "$withdrawal_queue" "$registry" "$vault" "$minter" "$pocket" "$security"; do
         map_role "$c" '["pause"]'   PAUSER
         map_role "$c" '["upgrade"]' UPGRADER
     done
@@ -752,7 +752,7 @@ setup-access:
     grant MINTER          "$deposit_manager"     # deposit-manager relays PLUSD mint on claim
     grant MINTER          "$minter"              # minter relays PLUSD mint for wires in / yield
     grant_all WHITELIST_ADMIN whitelist_admin    # whitelists PLUSD holders
-    grant_all TRUSTEE trustee                    # loan origination + servicing, deal tokens, collateral, cash ops
+    grant_all TRUSTEE trustee                    # loan origination + servicing, deal tokens, security records, cash ops
     grant_all RISK_COUNCIL risk_council          # risk actions + reversals, time-locked
     grant_all CASH_REPORTER cash_reporter        # books wires in, repayments, income on the minter
     grant_all PAUSER pauser                      # emergency pause

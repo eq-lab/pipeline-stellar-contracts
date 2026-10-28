@@ -275,19 +275,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "collateral-registry"
-version = "0.0.0"
-dependencies = [
- "access-manager",
- "loan-registry",
- "soroban-sdk",
- "stellar-access",
- "stellar-contract-utils",
- "stellar-macros",
- "ttl",
-]
-
-[[package]]
 name = "const-oid"
 version = "0.9.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -868,7 +855,6 @@ name = "integration-tests"
 version = "0.0.0"
 dependencies = [
  "access-manager",
- "collateral-registry",
  "deal-token-factory",
  "deposit-manager",
  "ed25519-dalek",
@@ -876,6 +862,7 @@ dependencies = [
  "minter",
  "pocket",
  "request-queue",
+ "security-registry",
  "soroban-sdk",
  "staked-pipeline-usd",
  "stellar-contract-utils",
@@ -1272,6 +1259,19 @@ dependencies = [
  "generic-array",
  "subtle",
  "zeroize",
+]
+
+[[package]]
+name = "security-registry"
+version = "0.0.0"
+dependencies = [
+ "access-manager",
+ "loan-registry",
+ "soroban-sdk",
+ "stellar-access",
+ "stellar-contract-utils",
+ "stellar-macros",
+ "ttl",
 ]
 
 [[package]]

@@ -1,0 +1,54 @@
+use soroban_sdk::contracterror;
+
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum SecurityRegistryError {
+    /// No record carries this `record_id`.
+    NonExistentRecord = 1,
+    /// No lot carries this `lot_id`.
+    NonExistentLot = 2,
+    /// A loan already carries 32 open records.
+    TooManyRecords = 3,
+    /// A reference quantity must be greater than zero.
+    InvalidQuantity = 4,
+    /// A goods record's unit must not be `Usd`; any other record's must.
+    InvalidUnit = 5,
+    /// A goods record's unit doesn't match its lot's other goods records.
+    UnitMismatch = 6,
+    /// A USD record cannot carry a region or a site hash.
+    InvalidLocation = 7,
+    /// A USD record cannot carry a commodity.
+    InvalidCommodity = 8,
+    /// The call was attempted against a `Closed` loan.
+    LoanClosed = 9,
+    /// The loan's current status does not permit this call.
+    WrongLoanStatus = 10,
+    /// The lot belongs to another loan, or the records to other lots.
+    WrongLot = 11,
+    /// The record's current status does not permit this call.
+    WrongRecordStatus = 12,
+    /// A record already carries 16 documents.
+    TooManyDocs = 13,
+    /// The loan has no terms yet.
+    NoTerms = 14,
+    /// `margin_call_ratio_bps` is below `advance_ratio_bps`.
+    InvalidRatio = 15,
+    /// The lot already has an `Active` counting record: hand it over instead.
+    LotAlreadyCounted = 16,
+    /// A handover is between counting records only.
+    NotCounting = 17,
+    /// A flagged record cannot be handed over.
+    Flagged = 18,
+    /// The release would leave LTV above `advance_ratio_bps`.
+    LtvTooHigh = 19,
+    /// `loan_registry` has not been set yet.
+    NotConfigured = 20,
+    /// A checked arithmetic operation overflowed.
+    Overflow = 21,
+    /// A mark's `value_per_unit` must not be negative.
+    InvalidValue = 22,
+    /// The caller may not call this function immediately through the
+    /// access-manager.
+    Unauthorized = 23,
+}
