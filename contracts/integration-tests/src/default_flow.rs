@@ -548,6 +548,9 @@ fn enforced_security_is_a_recovery_and_default_works_with_the_vault_paused() {
         records.push(record_id);
     }
     let (enforced, kept) = (records[0], records[1]);
+    // Each record's NFT goes to the capital wallet, which holds the loan's.
+    assert_eq!(s.security.owner_of(&enforced), s.capital_wallet);
+    assert_eq!(s.security.balance(&s.capital_wallet), 2);
     assert_eq!(s.security.collateral_value(&loan_id), 1_000 * UNIT);
     assert_eq!(s.security.coverage(&loan_id), 20_000);
 
@@ -597,6 +600,7 @@ fn enforced_security_is_a_recovery_and_default_works_with_the_vault_paused() {
 
     // The other 40 MT still count toward coverage of what is left.
     assert_eq!(s.security.record(&enforced).status, RecordStatus::Enforced);
+    assert_eq!(s.security.balance(&s.capital_wallet), 1);
     assert_eq!(
         s.security.active_records(&loan_id),
         vec![&e, s.security.record(&kept)]

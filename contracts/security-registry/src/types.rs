@@ -131,7 +131,8 @@ impl RecordStatus {
 }
 
 /// One piece of security the lenders hold, keyed by `record_id`. Never
-/// deleted; it ends as `Released` or `Enforced`.
+/// deleted; it ends as `Released` or `Enforced`, which burns its NFT (same
+/// id).
 ///
 /// `mark` is modeled as a 0-or-1-element `Vec` rather than `Option<Mark>`:
 /// this SDK version's `#[contracttype]` derive cannot generate a spec for an

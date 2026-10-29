@@ -51,4 +51,6 @@ pub enum SecurityRegistryError {
     /// The caller may not call this function immediately through the
     /// access-manager.
     Unauthorized = 23,
+    /// Record NFTs are soulbound: no transfers or approvals.
+    NonTransferable = 24,
 }

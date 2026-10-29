@@ -7,11 +7,12 @@ use soroban_sdk::{
     vec, Address, BytesN, Env, Event, IntoVal, String, Symbol, TryFromVal, Val, Vec,
 };
 use stellar_contract_utils::pausable::PausableError;
+use stellar_tokens::non_fungible::{burnable::Burn, Mint, NonFungibleTokenError};
 
 use super::*;
 
-const NAME: &str = "Pipeline Loan Registry";
-const SYMBOL: &str = "PLLR";
+const LOAN_REGISTRY_NAME: &str = "Pipeline Loan Registry";
+const LOAN_REGISTRY_SYMBOL: &str = "PLLR";
 
 const DAY: u64 = 86_400;
 const START: u64 = 1_000 * DAY;
@@ -64,8 +65,8 @@ fn setup<'a>() -> Setup<'a> {
         LoanRegistry,
         (
             access_manager_addr.clone(),
-            String::from_str(e, NAME),
-            String::from_str(e, SYMBOL),
+            String::from_str(e, LOAN_REGISTRY_NAME),
+            String::from_str(e, LOAN_REGISTRY_SYMBOL),
             env.register(MockStakedPlusd, ()),
             Address::generate(e),
         ),
@@ -1079,6 +1080,115 @@ fn agent_writes_stop_while_paused() {
         s.registry.try_register(&s.agent, &loan_id, &0, &bl(e, 10)),
         Err(Ok(PausableError::EnforcedPause.into()))
     );
+}
+
+// ################## NFT ##################
+
+#[test]
+fn each_record_is_a_soulbound_nft_of_the_loans_holder() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let holder = s.loan_registry.owner_of(&loan_id);
+    assert_eq!(
+        s.registry.name(),
+        String::from_str(e, "Pipeline Security Registry")
+    );
+    assert_eq!(s.registry.symbol(), String::from_str(e, "PLSR"));
+
+    let bl_id = register(&s, loan_id, 0, &bl(e, 10));
+    assert!(emitted(
+        &s,
+        Mint {
+            to: holder.clone(),
+            token_id: bl_id,
+        }
+    ));
+    let cash_id = register(&s, loan_id, 0, &usd_record(e, Protection::CashCover, 1_000));
+    assert_eq!(s.registry.owner_of(&bl_id), holder);
+    assert_eq!(s.registry.owner_of(&cash_id), holder);
+    assert_eq!(s.registry.balance(&holder), 2);
+    assert_eq!(s.registry.token_uri(&bl_id), String::from_str(e, ""));
+    assert_eq!(
+        s.registry.try_token_uri(&99),
+        Err(Ok(NonFungibleTokenError::NonExistentToken.into()))
+    );
+
+    let other = Address::generate(e);
+    let non_transferable = Err(Ok(err(SecurityRegistryError::NonTransferable)));
+    assert_eq!(
+        s.registry.try_transfer(&holder, &other, &bl_id),
+        non_transferable
+    );
+    assert_eq!(
+        s.registry
+            .try_transfer_from(&other, &holder, &other, &bl_id),
+        non_transferable
+    );
+    assert_eq!(
+        s.registry.try_approve(&holder, &other, &bl_id, &1_000),
+        non_transferable
+    );
+    assert_eq!(
+        s.registry.try_approve_for_all(&holder, &other, &1_000),
+        non_transferable
+    );
+}
+
+#[test]
+fn a_record_that_ends_burns_its_nft() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let holder = s.loan_registry.owner_of(&loan_id);
+    // $10,000,000 of cash cover keeps every release under the advance ratio.
+    let cash_id = active(
+        &s,
+        loan_id,
+        &usd_record(e, Protection::CashCover, 10_000_000),
+    );
+    let released = register(&s, loan_id, 0, &bl(e, 10));
+    let handed_over = active(&s, loan_id, &bl(e, 10));
+    let lot_id = s.registry.record(&handed_over).lot_id;
+    let warehouse = register(
+        &s,
+        loan_id,
+        lot_id,
+        &goods_record(e, Protection::WarehousePledge, 10),
+    );
+    let by_consent = register(&s, loan_id, 0, &bl(e, 10));
+    let enforced = active(&s, loan_id, &bl(e, 10));
+    assert_eq!(s.registry.balance(&holder), 6);
+
+    let burned = |record_id: u32| {
+        assert!(emitted(
+            &s,
+            Burn {
+                from: holder.clone(),
+                token_id: record_id,
+            }
+        ));
+        assert_eq!(
+            s.registry.try_owner_of(&record_id),
+            Err(Ok(NonFungibleTokenError::NonExistentToken.into()))
+        );
+    };
+    release(&s, released);
+    burned(released);
+    handover(&s, handed_over, warehouse);
+    burned(handed_over);
+    s.registry.release_with_consent(&by_consent, &h(e, 14));
+    burned(by_consent);
+    set_default(&s, loan_id);
+    s.registry.start_enforcement(&s.agent, &enforced);
+    mark_enforced(&s, enforced);
+    burned(enforced);
+
+    // The record stays readable; only the open ones keep a token.
+    assert_eq!(s.registry.record(&released).status, RecordStatus::Released);
+    assert_eq!(s.registry.owner_of(&cash_id), holder);
+    assert_eq!(s.registry.owner_of(&warehouse), holder);
+    assert_eq!(s.registry.balance(&holder), 2);
 }
 
 // ################## VALUE / LTV / MARGIN CALL ##################
