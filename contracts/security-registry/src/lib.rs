@@ -2,16 +2,19 @@
 //! The security registry: one record per piece of security the lenders hold
 //! for a loan (an endorsed B/L, a warehouse pledge, an assigned receivable,
 //! ...), grouped into lots: one batch of goods, or the money that stands for
-//! it. Records hold no value and the registry mints nothing; it computes each
-//! loan's value, LTV and margin-call state. It reads the loan registry and
-//! never writes to it.
+//! it. Each record is a soulbound NFT (`token_id` = `record_id`) held by the
+//! holder of the loan's NFT and burned when the record ends; it carries no
+//! value. The registry computes each loan's value, LTV and margin-call state.
+//! It reads the loan registry and never writes to it.
 use soroban_sdk::{
-    contract, contractimpl, panic_with_error, vec, Address, BytesN, Env, IntoVal, Symbol, Vec,
+    contract, contractimpl, panic_with_error, vec, Address, BytesN, Env, IntoVal, String, Symbol,
+    Vec,
 };
 use stellar_access::ownable::{self as ownable, Ownable};
 use stellar_contract_utils::pausable::{self as pausable, Pausable};
 use stellar_contract_utils::upgradeable::{self as upgradeable, Upgradeable};
 use stellar_macros::{only_owner, when_not_paused};
+use stellar_tokens::non_fungible::{burnable::emit_burn, Base, NonFungibleToken};
 use ttl::extend_instance;
 
 mod error;
@@ -41,6 +44,10 @@ pub const PAR_VALUE: i128 = UNIT;
 /// blocks them.
 const MAX_DOCS_PER_RECORD: u32 = 16;
 const BPS_ONE: u128 = 10_000;
+/// NFT collection metadata. Constants rather than constructor arguments, so a
+/// deployment upgraded in place needs no metadata migration.
+const NAME: &str = "Pipeline Security Registry";
+const SYMBOL: &str = "PLSR";
 
 fn first_mark(v: &Vec<Mark>) -> Option<Mark> {
     v.get(0)
@@ -67,7 +74,8 @@ impl SecurityRegistry {
     /// Registers a `PendingPerfection` record against `loan_id`. `lot_id` 0
     /// opens a new lot; a later record of the same batch passes its lot. The
     /// loan must exist, not be `Closed`, and have terms. A USD record is
-    /// marked at par. Returns the `record_id`.
+    /// marked at par. Mints the record's NFT to the holder of the loan's
+    /// NFT. Returns the `record_id`.
     #[when_not_paused]
     pub fn register(e: &Env, caller: Address, loan_id: u32, lot_id: u32, record: NewRecord) -> u32 {
         Self::ensure_can_call(e, &caller, "register");
@@ -118,6 +126,7 @@ impl SecurityRegistry {
                 mark,
             },
         );
+        Base::mint(e, &Self::loan_holder(e, loan_id), record_id);
 
         event::RecordRegistered {
             loan_id,
@@ -178,8 +187,7 @@ impl SecurityRegistry {
         Self::activate(e, &mut to, caller, evidence_hash.clone());
         store::set_record(e, &to);
         from.status = RecordStatus::Released;
-        store::set_record(e, &from);
-        store::close_record(e, from.loan_id, from_record_id);
+        Self::close(e, &from);
 
         event::RecordHandedOver {
             loan_id: from.loan_id,
@@ -309,8 +317,7 @@ impl SecurityRegistry {
             sha256: proceeds_hash.clone(),
         });
         record.status = RecordStatus::Enforced;
-        store::set_record(e, &record);
-        store::close_record(e, record.loan_id, record_id);
+        Self::close(e, &record);
 
         event::RecordEnforced {
             loan_id: record.loan_id,
@@ -620,8 +627,7 @@ impl SecurityRegistry {
 
     fn release_record(e: &Env, mut record: Record, reason_hash: BytesN<32>, by_consent: bool) {
         record.status = RecordStatus::Released;
-        store::set_record(e, &record);
-        store::close_record(e, record.loan_id, record.record_id);
+        Self::close(e, &record);
 
         event::RecordReleased {
             loan_id: record.loan_id,
@@ -631,6 +637,16 @@ impl SecurityRegistry {
         }
         .publish(e);
         Self::update_margin_call(e, record.loan_id);
+    }
+
+    /// Stores a record that just became `Released` or `Enforced`, takes it
+    /// off its loan's open list and burns its NFT.
+    fn close(e: &Env, record: &Record) {
+        store::set_record(e, record);
+        store::close_record(e, record.loan_id, record.record_id);
+        let holder = Base::owner_of(e, record.record_id);
+        Base::update(e, Some(&holder), None, record.record_id);
+        emit_burn(e, &holder, record.record_id);
     }
 
     /// The checks on a new record's fields that need no storage.
@@ -808,6 +824,15 @@ impl SecurityRegistry {
         )
     }
 
+    /// The holder of the loan's NFT: the capital wallet it was drawn for.
+    fn loan_holder(e: &Env, loan_id: u32) -> Address {
+        e.invoke_contract(
+            &store::loan_registry(e),
+            &Symbol::new(e, "owner_of"),
+            vec![e, loan_id.into_val(e)],
+        )
+    }
+
     fn loan_money(e: &Env, loan_id: u32) -> interface::LoanMoney {
         e.invoke_contract(
             &store::loan_registry(e),
@@ -820,6 +845,53 @@ impl SecurityRegistry {
     fn loan_debt(e: &Env, loan_id: u32) -> u128 {
         let money = Self::loan_money(e, loan_id);
         money.outstanding + money.accrued_interest
+    }
+}
+
+// ################## SOULBOUND TOKEN ##################
+
+// Read/query methods keep their `Base` defaults; `name`, `symbol` and
+// `token_uri` are overridden to need no stored metadata, and every
+// transfer/approval path is blocked.
+#[contractimpl(contracttrait)]
+impl NonFungibleToken for SecurityRegistry {
+    type ContractType = Base;
+
+    fn name(e: &Env) -> String {
+        String::from_str(e, NAME)
+    }
+
+    fn symbol(e: &Env) -> String {
+        String::from_str(e, SYMBOL)
+    }
+
+    /// Empty: the `record` view is the token's data.
+    fn token_uri(e: &Env, token_id: u32) -> String {
+        // Panics for a token that does not exist.
+        Base::owner_of(e, token_id);
+        String::from_str(e, "")
+    }
+
+    fn transfer(e: &Env, _from: Address, _to: Address, _token_id: u32) {
+        panic_with_error!(e, SecurityRegistryError::NonTransferable);
+    }
+
+    fn transfer_from(e: &Env, _spender: Address, _from: Address, _to: Address, _token_id: u32) {
+        panic_with_error!(e, SecurityRegistryError::NonTransferable);
+    }
+
+    fn approve(
+        e: &Env,
+        _approver: Address,
+        _approved: Address,
+        _token_id: u32,
+        _live_until_ledger: u32,
+    ) {
+        panic_with_error!(e, SecurityRegistryError::NonTransferable);
+    }
+
+    fn approve_for_all(e: &Env, _owner: Address, _operator: Address, _live_until_ledger: u32) {
+        panic_with_error!(e, SecurityRegistryError::NonTransferable);
     }
 }
 
