@@ -4,8 +4,10 @@
 //! ...), grouped into lots: one batch of goods, or the money that stands for
 //! it. Each record is a soulbound NFT (`token_id` = `record_id`) held by the
 //! holder of the loan's NFT and burned when the record ends; it carries no
-//! value. The registry computes each loan's value, LTV and margin-call state.
-//! It reads the loan registry and never writes to it.
+//! value. Inspection operators enter independent inspectors' certificates
+//! against goods records; the contract computes the variances and flags what is
+//! out of tolerance. The registry computes each loan's value, LTV and
+//! margin-call state. It reads the loan registry and never writes to it.
 use soroban_sdk::{
     contract, contractimpl, panic_with_error, vec, Address, BytesN, Env, IntoVal, String, Symbol,
     Vec,
@@ -25,8 +27,9 @@ mod types;
 
 pub use error::SecurityRegistryError;
 pub use types::{
-    Control, ControlKind, Doc, DocKind, Lot, Mark, NewRecord, PaymentTerm, Perfection, Protection,
-    Record, RecordStatus, Terms, Unit,
+    Control, ControlKind, CountedRecord, CoverageDetail, Doc, DocKind, FlagOutcome, Inspection,
+    InspectionKind, LatestInspection, Lot, Mark, NewInspection, NewRecord, PaymentTerm, Perfection,
+    Protection, Record, RecordStatus, Terms, Unit,
 };
 
 use storage as store;
@@ -51,6 +54,28 @@ const SYMBOL: &str = "PLSR";
 
 fn first_mark(v: &Vec<Mark>) -> Option<Mark> {
     v.get(0)
+}
+
+/// `(found - base) / base`, in bps, rounded half away from zero and saturating
+/// at `i32`. 0 for a base that is not positive: nothing to compare against.
+fn variance_bps(found: i128, base: i128) -> i32 {
+    if base <= 0 {
+        return 0;
+    }
+    let bps = found
+        .abs_diff(base)
+        .checked_mul(2 * BPS_ONE)
+        .and_then(|n| n.checked_add(base as u128))
+        .map(|n| n / (2 * base as u128));
+    let bps = match bps {
+        Some(bps) if bps <= i32::MAX as u128 => bps as i32,
+        _ => i32::MAX,
+    };
+    if found < base {
+        -bps
+    } else {
+        bps
+    }
 }
 
 #[contract]
@@ -328,6 +353,150 @@ impl SecurityRegistry {
         Self::update_margin_call(e, record.loan_id);
     }
 
+    // ################## INSPECTIONS (INSPECTION_OPERATOR) ##################
+    //
+    // Direct calls checked against the access-manager, so the contract sees
+    // the operators: the one approving may not be the one who entered.
+
+    /// Enters an inspector's certificate against a goods record that is
+    /// `PendingPerfection` or `Active`, up to 64 per record. The inspector must
+    /// be on the panel and `inspected_at` not in the future. It counts for
+    /// nothing until a second operator approves it. Returns the `inspection_id`.
+    #[when_not_paused]
+    pub fn record_inspection(
+        e: &Env,
+        caller: Address,
+        record_id: u32,
+        inspection: NewInspection,
+    ) -> u32 {
+        Self::ensure_can_call(e, &caller, "record_inspection");
+        extend_instance(e);
+        let record = store::get_record(e, record_id);
+        Self::ensure_can_inspect(e, &record, &inspection);
+
+        let NewInspection {
+            inspector,
+            kind,
+            inspected_at,
+            region,
+            site_hash,
+            quantity,
+            grade,
+            certificate_hash,
+            certificate_no,
+        } = inspection;
+        let inspection_id = store::next_inspection_id(e);
+        store::add_record_inspection(e, record_id, inspection_id);
+        store::set_inspection(
+            e,
+            &Inspection {
+                inspection_id,
+                record_id,
+                lot_id: record.lot_id,
+                inspector: inspector.clone(),
+                kind: kind.clone(),
+                inspected_at,
+                region,
+                site_hash,
+                quantity,
+                grade,
+                certificate_hash,
+                certificate_no,
+                entered_by: caller,
+                entered_at: e.ledger().timestamp(),
+                approved_by: None,
+                approved_at: 0,
+                variance_reference_bps: 0,
+                variance_previous_bps: 0,
+                variance_grade_bps: 0,
+            },
+        );
+
+        event::InspectionRecorded {
+            loan_id: record.loan_id,
+            record_id,
+            inspection_id,
+            lot_id: record.lot_id,
+            inspector,
+            kind,
+        }
+        .publish(e);
+        Self::update_margin_call(e, record.loan_id);
+        inspection_id
+    }
+
+    /// Approves an entered inspection. The caller may not be the operator who
+    /// entered it. Computes the variances, and flags the record when one is
+    /// above its tolerance; only `resolve_flag` clears a flag, and a later
+    /// breach takes it over. An inspection that measures quantity becomes the
+    /// lot's latest unless an approved one has a newer `inspected_at`, so
+    /// `variance_previous_bps` compares against the latest at approval.
+    #[when_not_paused]
+    pub fn approve_inspection(e: &Env, caller: Address, inspection_id: u32) {
+        Self::ensure_can_call(e, &caller, "approve_inspection");
+        extend_instance(e);
+        let mut inspection = store::get_inspection(e, inspection_id);
+        if inspection.approved_by.is_some() {
+            panic_with_error!(e, SecurityRegistryError::AlreadyApproved);
+        }
+        if inspection.entered_by == caller {
+            panic_with_error!(e, SecurityRegistryError::SameOperator);
+        }
+        let mut record = store::get_record(e, inspection.record_id);
+        let terms = Self::loan_terms(e, record.loan_id);
+        let latest = store::latest_inspection(e, inspection.lot_id);
+
+        if inspection.kind.measures_quantity() {
+            inspection.variance_reference_bps =
+                variance_bps(inspection.quantity, record.reference_quantity);
+            if let Some(previous) = &latest {
+                inspection.variance_previous_bps =
+                    variance_bps(inspection.quantity, previous.quantity);
+            }
+            if latest
+                .as_ref()
+                .is_none_or(|previous| inspection.inspected_at >= previous.inspected_at)
+            {
+                store::set_latest_inspection(
+                    e,
+                    inspection.lot_id,
+                    &LatestInspection {
+                        inspection_id,
+                        inspected_at: inspection.inspected_at,
+                        quantity: inspection.quantity,
+                    },
+                );
+            }
+        }
+        if inspection.grade != 0 && record.reference_grade != 0 {
+            inspection.variance_grade_bps = variance_bps(inspection.grade, record.reference_grade);
+        }
+        inspection.approved_by = Some(caller.clone());
+        inspection.approved_at = e.ledger().timestamp();
+        store::set_inspection(e, &inspection);
+
+        let flagged = inspection.variance_reference_bps.unsigned_abs() > terms.tolerance_bps
+            || inspection.variance_previous_bps.unsigned_abs() > terms.tolerance_bps
+            || inspection.variance_grade_bps.unsigned_abs() > terms.grade_tolerance_bps;
+        if flagged {
+            record.flagged_by = inspection_id;
+            store::set_record(e, &record);
+        }
+
+        event::InspectionApproved {
+            loan_id: record.loan_id,
+            record_id: record.record_id,
+            inspection_id,
+            approved_by: caller,
+            variance_reference_bps: inspection.variance_reference_bps,
+            variance_previous_bps: inspection.variance_previous_bps,
+            variance_grade_bps: inspection.variance_grade_bps,
+            flagged,
+        }
+        .publish(e);
+        Self::update_margin_call(e, record.loan_id);
+    }
+
     // ################## RISK COUNCIL ##################
 
     /// Releases an open record in any status, on the lenders' consent.
@@ -338,6 +507,81 @@ impl SecurityRegistry {
         let record = store::get_record(e, record_id);
         Self::ensure_open(e, &record);
         Self::release_record(e, record, consent_hash, true);
+    }
+
+    /// Settles a flagged record. `Accepted` makes what the flagging inspection
+    /// measured the record's reference and clears the flag. `TopUpRequired`
+    /// clears it and opens a margin call if LTV is above `advance_ratio_bps`,
+    /// stale price or not. `Escalated` leaves it in place.
+    #[only_owner]
+    #[when_not_paused]
+    pub fn resolve_flag(e: &Env, record_id: u32, outcome: FlagOutcome, reason_hash: BytesN<32>) {
+        extend_instance(e);
+        let mut record = store::get_record(e, record_id);
+        let inspection_id = record.flagged_by;
+        if inspection_id == 0 {
+            panic_with_error!(e, SecurityRegistryError::NotFlagged);
+        }
+
+        match outcome {
+            FlagOutcome::Accepted => {
+                Self::accept_inspection(e, &mut record, inspection_id);
+                record.flagged_by = 0;
+                store::set_record(e, &record);
+            }
+            FlagOutcome::TopUpRequired => {
+                record.flagged_by = 0;
+                store::set_record(e, &record);
+                Self::require_top_up(e, record.loan_id);
+            }
+            FlagOutcome::Escalated => {}
+        }
+
+        event::FlagResolved {
+            loan_id: record.loan_id,
+            record_id,
+            inspection_id,
+            outcome,
+            reason_hash,
+        }
+        .publish(e);
+        Self::update_margin_call(e, record.loan_id);
+    }
+
+    /// Sets the approved inspection companies. Applies to inspections entered
+    /// from now on.
+    #[only_owner]
+    #[when_not_paused]
+    pub fn set_inspectors(e: &Env, inspectors: Vec<Address>) {
+        extend_instance(e);
+        store::set_inspectors(e, &inspectors);
+        event::InspectorsSet { inspectors }.publish(e);
+    }
+
+    // ################## TRUSTEE ##################
+
+    /// Records the buyer's written consent to extend a loan that is not
+    /// `Closed`. The extension itself is the Risk Council's `amend_economics`
+    /// on the loan registry.
+    #[only_owner]
+    #[when_not_paused]
+    pub fn record_extension_consent(
+        e: &Env,
+        loan_id: u32,
+        new_maturity: u64,
+        consent_hash: BytesN<32>,
+    ) {
+        extend_instance(e);
+        Self::ensure_loan_not_closed(e, loan_id);
+        store::add_extension_consent(e, loan_id, &consent_hash);
+
+        event::ExtensionConsent {
+            loan_id,
+            new_maturity,
+            consent_hash,
+        }
+        .publish(e);
+        Self::update_margin_call(e, loan_id);
     }
 
     // ################## TERMS / VALUATION ##################
@@ -459,6 +703,29 @@ impl SecurityRegistry {
         Self::loan_terms(e, loan_id)
     }
 
+    pub fn inspection(e: &Env, inspection_id: u32) -> Inspection {
+        store::get_inspection(e, inspection_id)
+    }
+
+    /// The inspections entered against a record, oldest first.
+    pub fn inspections(e: &Env, record_id: u32) -> Vec<Inspection> {
+        let mut result = Vec::new(e);
+        for inspection_id in store::record_inspections(e, record_id).iter() {
+            result.push_back(store::get_inspection(e, inspection_id));
+        }
+        result
+    }
+
+    /// The approved inspection companies.
+    pub fn inspectors(e: &Env) -> Vec<Address> {
+        store::inspectors(e)
+    }
+
+    /// The buyer's extension consent hashes for a loan, oldest first.
+    pub fn extension_consents(e: &Env, loan_id: u32) -> Vec<BytesN<32>> {
+        store::extension_consents(e, loan_id)
+    }
+
     /// Sum, over the counted records, of the counted quantity times the mark
     /// for a goods record (zero while it has no mark) and the face amount for
     /// any other.
@@ -473,14 +740,65 @@ impl SecurityRegistry {
         if denominator == 0 {
             return u32::MAX;
         }
-        let value = Self::collateral_value(e, loan_id);
-        let value = if value < 0 { 0 } else { value as u128 };
-        match value
-            .checked_mul(BPS_ONE)
-            .and_then(|n| n.checked_div(denominator))
-        {
-            Some(bps) if bps <= u128::from(u32::MAX) => bps as u32,
-            _ => u32::MAX,
+        Self::coverage_bps(denominator, Self::collateral_value(e, loan_id))
+    }
+
+    /// The loan's value, LTV and margin-call state with what stands behind
+    /// them. Stale and flagged records count in `value` and are also shown
+    /// apart. Panics without terms: a loan without them has no records.
+    pub fn coverage_detail(e: &Env, loan_id: u32) -> CoverageDetail {
+        let terms = Self::loan_terms(e, loan_id);
+        let (mut value, mut stale_value, mut flagged_value) = (0, 0, 0);
+        let mut price_stale = false;
+        let mut records = Vec::new(e);
+        for record in Self::counted_records(e, loan_id).iter() {
+            let latest = Self::lot_latest(e, &record);
+            let counted_quantity = Self::counted_quantity(&record, &latest);
+            let (term, record_price_stale) =
+                Self::record_term(e, &record, counted_quantity, terms.price_stale_after);
+            let stale = Self::is_stale(e, &record, &terms, &latest);
+            let flagged = record.flagged_by != 0;
+
+            price_stale = price_stale || record_price_stale;
+            value = Self::add_term(e, value, term);
+            if stale {
+                stale_value = Self::add_term(e, stale_value, term);
+            }
+            if flagged {
+                flagged_value = Self::add_term(e, flagged_value, term);
+            }
+            let mark = first_mark(&record.mark);
+            records.push_back(CountedRecord {
+                record_id: record.record_id,
+                counted_quantity,
+                value_per_unit: mark.as_ref().map_or(0, |mark| mark.value_per_unit),
+                mark_at: mark.as_ref().map_or(0, |mark| mark.at),
+                stale,
+                flagged,
+            });
+        }
+
+        let value = value / UNIT;
+        let debt = Self::loan_debt(e, loan_id);
+        CoverageDetail {
+            value,
+            stale_value: stale_value / UNIT,
+            flagged_value: flagged_value / UNIT,
+            debt,
+            coverage_bps: if debt == 0 {
+                u32::MAX
+            } else {
+                Self::coverage_bps(debt, value)
+            },
+            ltv_bps: Self::ltv_bps(debt, value),
+            margin_call_at: terms.margin_call_at,
+            cure_by: if terms.margin_call_at == 0 {
+                0
+            } else {
+                terms.margin_call_at.saturating_add(terms.cure_period)
+            },
+            price_stale,
+            records,
         }
     }
 
@@ -526,38 +844,109 @@ impl SecurityRegistry {
         counted
     }
 
-    fn counted_quantity(record: &Record) -> i128 {
-        record.reference_quantity
+    /// The latest inspection of a goods record's lot. Other records are never
+    /// inspected and don't read it.
+    fn lot_latest(e: &Env, record: &Record) -> Option<LatestInspection> {
+        if record.protection.is_goods() {
+            store::latest_inspection(e, record.lot_id)
+        } else {
+            None
+        }
+    }
+
+    /// The smaller of what the paper says and what the latest check found.
+    fn counted_quantity(record: &Record, latest: &Option<LatestInspection>) -> i128 {
+        latest.as_ref().map_or(record.reference_quantity, |latest| {
+            latest.quantity.min(record.reference_quantity)
+        })
+    }
+
+    /// What a counted record adds to the value, before dividing by `UNIT`, and
+    /// whether its price is stale: a goods record with no mark, or (when
+    /// `price_stale_after` is not 0) a mark older than it. A goods record adds
+    /// nothing while it has no mark.
+    fn record_term(
+        e: &Env,
+        record: &Record,
+        counted_quantity: i128,
+        price_stale_after: u64,
+    ) -> (i128, bool) {
+        let (term, price_stale) = if record.protection.is_goods() {
+            let Some(mark) = first_mark(&record.mark) else {
+                return (0, true);
+            };
+            let age = e.ledger().timestamp().saturating_sub(mark.at);
+            (
+                counted_quantity.checked_mul(mark.value_per_unit),
+                price_stale_after != 0 && age > price_stale_after,
+            )
+        } else {
+            (counted_quantity.checked_mul(UNIT), false)
+        };
+        let term = term.unwrap_or_else(|| panic_with_error!(e, SecurityRegistryError::Overflow));
+        (term, price_stale)
+    }
+
+    fn add_term(e: &Env, sum: i128, term: i128) -> i128 {
+        sum.checked_add(term)
+            .unwrap_or_else(|| panic_with_error!(e, SecurityRegistryError::Overflow))
     }
 
     /// The counted records' value, leaving out `exclude` (0 = none), and
-    /// whether a counted goods record's price is stale: no mark, or (when
-    /// `price_stale_after` is not 0) a mark older than it.
+    /// whether a counted goods record's price is stale.
     fn valuation(e: &Env, loan_id: u32, exclude: u32, price_stale_after: u64) -> (i128, bool) {
-        let now = e.ledger().timestamp();
         let mut numerator: i128 = 0;
         let mut price_stale = false;
         for record in Self::counted_records(e, loan_id).iter() {
             if record.record_id == exclude {
                 continue;
             }
-            let term = if record.protection.is_goods() {
-                let Some(mark) = first_mark(&record.mark) else {
-                    price_stale = true;
-                    continue;
-                };
-                if price_stale_after != 0 && now.saturating_sub(mark.at) > price_stale_after {
-                    price_stale = true;
-                }
-                Self::counted_quantity(&record).checked_mul(mark.value_per_unit)
-            } else {
-                record.reference_quantity.checked_mul(UNIT)
-            };
-            numerator = term
-                .and_then(|term| numerator.checked_add(term))
-                .unwrap_or_else(|| panic_with_error!(e, SecurityRegistryError::Overflow));
+            let latest = Self::lot_latest(e, &record);
+            let counted_quantity = Self::counted_quantity(&record, &latest);
+            let (term, record_price_stale) =
+                Self::record_term(e, &record, counted_quantity, price_stale_after);
+            price_stale = price_stale || record_price_stale;
+            numerator = Self::add_term(e, numerator, term);
         }
         (numerator / UNIT, price_stale)
+    }
+
+    /// Whether an `Active` record has gone too long unchecked: no confirmation
+    /// from the agent within `attestation_interval`, or for goods in storage no
+    /// inspection (counting from `perfected_at` if none) within
+    /// `inspection_interval`. An interval of 0 is off.
+    fn is_stale(
+        e: &Env,
+        record: &Record,
+        terms: &Terms,
+        latest: &Option<LatestInspection>,
+    ) -> bool {
+        let now = e.ledger().timestamp();
+        if terms.attestation_interval != 0
+            && now.saturating_sub(record.attested_at) > terms.attestation_interval
+        {
+            return true;
+        }
+        let in_storage = matches!(
+            record.protection,
+            Protection::WarehousePledge | Protection::CollateralManagement
+        );
+        let checked_at = latest
+            .as_ref()
+            .map_or(record.perfected_at, |latest| latest.inspected_at);
+        in_storage
+            && terms.inspection_interval != 0
+            && now.saturating_sub(checked_at) > terms.inspection_interval
+    }
+
+    /// `value / debt`, in bps. `u32::MAX` when `debt` is zero or the ratio
+    /// overflows a `u32`.
+    fn coverage_bps(debt: u128, value: i128) -> u32 {
+        let value = if value < 0 { 0 } else { value as u128 };
+        match value.checked_mul(BPS_ONE).and_then(|n| n.checked_div(debt)) {
+            Some(bps) if bps <= u128::from(u32::MAX) => bps as u32,
+            _ => u32::MAX,
+        }
     }
 
     /// `debt / value`, in bps, rounded up. 0 without debt; `u32::MAX` when
@@ -594,20 +983,52 @@ impl SecurityRegistry {
                 .publish(e);
                 return;
             }
-            let now = e.ledger().timestamp();
-            terms.margin_call_at = now;
-            store::set_terms(e, loan_id, &terms);
-            event::MarginCall {
-                loan_id,
-                ltv_bps,
-                margin_call_ratio_bps: terms.margin_call_ratio_bps,
-                cure_by: now.saturating_add(terms.cure_period),
-            }
-            .publish(e);
+            Self::open_margin_call(e, loan_id, terms, ltv_bps);
         } else if ltv_bps <= terms.advance_ratio_bps {
             terms.margin_call_at = 0;
             store::set_terms(e, loan_id, &terms);
             event::MarginCallCured { loan_id, ltv_bps }.publish(e);
+        }
+    }
+
+    fn open_margin_call(e: &Env, loan_id: u32, mut terms: Terms, ltv_bps: u32) {
+        let now = e.ledger().timestamp();
+        terms.margin_call_at = now;
+        store::set_terms(e, loan_id, &terms);
+        event::MarginCall {
+            loan_id,
+            ltv_bps,
+            margin_call_ratio_bps: terms.margin_call_ratio_bps,
+            cure_by: now.saturating_add(terms.cure_period),
+        }
+        .publish(e);
+    }
+
+    /// Opens a margin call on a loan above its advance ratio, whatever its
+    /// margin-call ratio and the age of its prices.
+    fn require_top_up(e: &Env, loan_id: u32) {
+        let terms = Self::loan_terms(e, loan_id);
+        let (value, _) = Self::valuation(e, loan_id, 0, 0);
+        let ltv_bps = Self::ltv_bps(Self::loan_debt(e, loan_id), value);
+        if terms.margin_call_at == 0 && ltv_bps > terms.advance_ratio_bps {
+            Self::open_margin_call(e, loan_id, terms, ltv_bps);
+        }
+    }
+
+    /// What the flagging inspection measured becomes the record's reference:
+    /// its quantity unless it is an assay, its grade if it took one. A count of
+    /// nothing can't be accepted: a reference stays above zero, so the record is
+    /// released instead.
+    fn accept_inspection(e: &Env, record: &mut Record, inspection_id: u32) {
+        let inspection = store::get_inspection(e, inspection_id);
+        if inspection.kind.measures_quantity() {
+            if inspection.quantity <= 0 {
+                panic_with_error!(e, SecurityRegistryError::InvalidQuantity);
+            }
+            record.reference_quantity = inspection.quantity;
+        }
+        if inspection.grade != 0 {
+            record.reference_grade = inspection.grade;
         }
     }
 
@@ -720,6 +1141,30 @@ impl SecurityRegistry {
                 report_hash: BytesN::from_array(e, &[0u8; 32]),
             },
         ]
+    }
+
+    /// The checks on a new inspection: a goods record still open to inspection,
+    /// an inspector on the panel, a date not in the future, and no negative
+    /// quantity or grade.
+    fn ensure_can_inspect(e: &Env, record: &Record, inspection: &NewInspection) {
+        if !record.protection.is_goods() {
+            panic_with_error!(e, SecurityRegistryError::NotGoodsRecord);
+        }
+        if !matches!(
+            record.status,
+            RecordStatus::PendingPerfection | RecordStatus::Active
+        ) {
+            panic_with_error!(e, SecurityRegistryError::WrongRecordStatus);
+        }
+        if !store::inspectors(e).contains(&inspection.inspector) {
+            panic_with_error!(e, SecurityRegistryError::NotInspector);
+        }
+        if inspection.inspected_at > e.ledger().timestamp() {
+            panic_with_error!(e, SecurityRegistryError::InvalidInspectionDate);
+        }
+        if inspection.quantity < 0 || inspection.grade < 0 {
+            panic_with_error!(e, SecurityRegistryError::InvalidQuantity);
+        }
     }
 
     /// A counting record may not become `Active` beside another `Active`

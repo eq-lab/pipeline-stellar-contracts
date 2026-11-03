@@ -52,6 +52,22 @@
     "trustee": [{ "address": "", "delay": "0" }],
     "risk_council": [{ "address": "", "delay": "86400" }],
     "cash_reporter": [{ "address": "", "delay": "0" }],
+    "security_agent": [
+      {
+        "address": "",
+        "delay": "0"
+      }
+    ],
+    "inspection_operator": [
+      {
+        "address": "",
+        "delay": "0"
+      },
+      {
+        "address": "",
+        "delay": "0"
+      }
+    ],
     "guardian": [{ "address": "", "delay": "0" }],
     "pauser": [{ "address": "", "delay": "0" }],
     "upgrader": [{ "address": "", "delay": "0" }]
