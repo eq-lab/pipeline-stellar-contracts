@@ -60,6 +60,22 @@
         { "address": "GCOBEHPPNIX6CNQUUUJLDIBKL3CJTEWBMHGS3TDAAO4QCMQZJQ4X4RVE", "delay": "0" },
         { "address": "GAZFDDYKOOHWNMBAQWDURXBV3WNFQIT4UR2NWV5SGTKA4CCV7LIEZH6G", "delay": "0" }
     ],
+    "security_agent": [
+      {
+        "address": "",
+        "delay": "0"
+      }
+    ],
+    "inspection_operator": [
+      {
+        "address": "",
+        "delay": "0"
+      },
+      {
+        "address": "",
+        "delay": "0"
+      }
+    ],
     "guardian": [{ "address": "", "delay": "0" }],
     "pauser": [{ "address": "", "delay": "0" }],
     "upgrader": [{ "address": "", "delay": "0" }]

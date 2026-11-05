@@ -33,6 +33,9 @@ struct Setup<'a> {
     env: Env,
     admin: Address,
     agent: Address,
+    operator: Address,
+    second_operator: Address,
+    inspector: Address,
     access_manager: AccessManagerClient<'a>,
     loan_registry: LoanRegistryClient<'a>,
     registry: SecurityRegistryClient<'a>,
@@ -49,6 +52,8 @@ const AGENT_FUNCTIONS: [&str; 9] = [
     "start_enforcement",
     "mark_enforced",
 ];
+
+const OPERATOR_FUNCTIONS: [&str; 2] = ["record_inspection", "approve_inspection"];
 
 fn setup<'a>() -> Setup<'a> {
     let env = Env::default();
@@ -95,12 +100,35 @@ fn setup<'a>() -> Setup<'a> {
     access_manager.set_target_function_role(&registry_addr, &functions, &security_agent, &admin);
     access_manager.grant_role(&security_agent, &agent, &0, &admin);
 
+    let inspection_operator = Symbol::new(e, "INSPECTION_OPERATOR");
+    let mut functions = Vec::new(e);
+    for f in OPERATOR_FUNCTIONS {
+        functions.push_back(Symbol::new(e, f));
+    }
+    access_manager.set_target_function_role(
+        &registry_addr,
+        &functions,
+        &inspection_operator,
+        &admin,
+    );
+    let operator = Address::generate(e);
+    let second_operator = Address::generate(e);
+    access_manager.grant_role(&inspection_operator, &operator, &0, &admin);
+    access_manager.grant_role(&inspection_operator, &second_operator, &0, &admin);
+
+    let registry = SecurityRegistryClient::new(e, &registry_addr);
+    let inspector = Address::generate(e);
+    registry.set_inspectors(&vec![e, inspector.clone()]);
+
     Setup {
         loan_registry: LoanRegistryClient::new(e, &loan_registry_addr),
-        registry: SecurityRegistryClient::new(e, &registry_addr),
+        registry,
         env,
         admin,
         agent,
+        operator,
+        second_operator,
+        inspector,
         access_manager,
     }
 }
@@ -283,6 +311,39 @@ fn repay_all(s: &Setup, loan_id: u32) {
             oet_alloc: 0,
         },
     );
+}
+
+/// What the operator types in: `tenths` of a tonne found today, no grade.
+fn certificate(s: &Setup, kind: InspectionKind, tenths: i128) -> NewInspection {
+    let e = &s.env;
+    NewInspection {
+        inspector: s.inspector.clone(),
+        kind,
+        inspected_at: e.ledger().timestamp(),
+        region: String::from_str(e, "China"),
+        site_hash: h(e, 16),
+        quantity: tenths * UNIT / 10,
+        grade: 0,
+        certificate_hash: h(e, 17),
+        certificate_no: String::from_str(e, "QD-2027-0412"),
+    }
+}
+
+fn enter(s: &Setup, record_id: u32, inspection: &NewInspection) -> u32 {
+    s.registry
+        .record_inspection(&s.operator, &record_id, inspection)
+}
+
+fn approve(s: &Setup, inspection_id: u32) {
+    s.registry
+        .approve_inspection(&s.second_operator, &inspection_id);
+}
+
+/// Enters and approves an inspection.
+fn inspect(s: &Setup, record_id: u32, inspection: &NewInspection) -> u32 {
+    let inspection_id = enter(s, record_id, inspection);
+    approve(s, inspection_id);
+    inspection_id
 }
 
 /// `debt / value` in bps, rounded up, with the loan registry's debt now.
@@ -1553,6 +1614,13 @@ fn per_record_state_stays_out_of_instance_storage() {
     let loan_id = loan_with_terms(&s);
     let record_id = register(&s, loan_id, 0, &bl(e, 10));
     let lot_id = s.registry.record(&record_id).lot_id;
+    let inspection_id = inspect(
+        &s,
+        record_id,
+        &certificate(&s, InspectionKind::LoadingTally, 10),
+    );
+    s.registry
+        .record_extension_consent(&loan_id, &(START + DAY), &h(e, 18));
 
     // The instance is loaded on every call: per-record keys would grow it
     // without bound.
@@ -1562,9 +1630,1193 @@ fn per_record_state_stays_out_of_instance_storage() {
             storage::DataKey::SecurityLot(lot_id),
             storage::DataKey::OpenRecords(loan_id),
             storage::DataKey::LoanTerms(loan_id),
+            storage::DataKey::Inspection(inspection_id),
+            storage::DataKey::RecordInspections(record_id),
+            storage::DataKey::LotLatestInspection(lot_id),
+            storage::DataKey::ExtensionConsents(loan_id),
         ] {
             assert!(!e.storage().instance().has(&key));
             assert!(e.storage().persistent().has(&key));
         }
     });
+}
+
+// ################## INSPECTIONS ##################
+
+/// The doc's inspections 1 and 2: the loading check over the B/L, and the
+/// discharge survey the warehouse pledge then takes over from.
+#[test]
+fn the_example_deal_inspections() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = draw_loan(&s, false);
+    s.registry.set_terms(&loan_id, &copper_terms());
+    let bl_id = register(&s, loan_id, 0, &bl(e, 10_000));
+    let lot_id = s.registry.record(&bl_id).lot_id;
+
+    // Loading: SGS weighs 1,000.2 t. An inspection may come before perfection.
+    let input = certificate(&s, InspectionKind::LoadingTally, 10_002);
+    let loading = enter(&s, bl_id, &input);
+    assert_eq!(loading, 1);
+    assert!(emitted(
+        &s,
+        event::InspectionRecorded {
+            loan_id,
+            record_id: bl_id,
+            inspection_id: loading,
+            lot_id,
+            inspector: s.inspector.clone(),
+            kind: InspectionKind::LoadingTally,
+        }
+    ));
+    let entered = s.registry.inspection(&loading);
+    assert_eq!(
+        entered,
+        Inspection {
+            inspection_id: 1,
+            record_id: bl_id,
+            lot_id,
+            inspector: s.inspector.clone(),
+            kind: InspectionKind::LoadingTally,
+            inspected_at: START,
+            region: input.region,
+            site_hash: input.site_hash,
+            quantity: 10_002 * UNIT / 10,
+            grade: 0,
+            certificate_hash: input.certificate_hash,
+            certificate_no: input.certificate_no,
+            entered_by: s.operator.clone(),
+            entered_at: START,
+            approved_by: None,
+            approved_at: 0,
+            variance_reference_bps: 0,
+            variance_previous_bps: 0,
+            variance_grade_bps: 0,
+        }
+    );
+
+    e.ledger().set_timestamp(START + DAY);
+    approve(&s, loading);
+    assert!(emitted(
+        &s,
+        event::InspectionApproved {
+            loan_id,
+            record_id: bl_id,
+            inspection_id: loading,
+            approved_by: s.second_operator.clone(),
+            variance_reference_bps: 2,
+            variance_previous_bps: 0,
+            variance_grade_bps: 0,
+            flagged: false,
+        }
+    ));
+    let approved = s.registry.inspection(&loading);
+    assert_eq!(approved.approved_by, Some(s.second_operator.clone()));
+    assert_eq!(approved.approved_at, START + DAY);
+
+    // More found than the paper says: the paper counts.
+    s.loan_registry.disburse(&loan_id, &SENIOR);
+    perfect(&s, bl_id);
+    revalue(&s, bl_id, 10_000);
+    assert_eq!(s.registry.collateral_value(&loan_id), 10_000_000 * UNIT);
+
+    // Discharge: 998.4 t, -16 against the B/L, -18 against the loading check
+    // (-17.996, rounded), within the 0.5 % tolerance.
+    let discharge = inspect(
+        &s,
+        bl_id,
+        &certificate(&s, InspectionKind::DischargeSurvey, 9_984),
+    );
+    assert!(emitted(
+        &s,
+        event::InspectionApproved {
+            loan_id,
+            record_id: bl_id,
+            inspection_id: discharge,
+            approved_by: s.second_operator.clone(),
+            variance_reference_bps: -16,
+            variance_previous_bps: -18,
+            variance_grade_bps: 0,
+            flagged: false,
+        }
+    ));
+    assert_eq!(s.registry.record(&bl_id).flagged_by, 0);
+    assert_eq!(s.registry.collateral_value(&loan_id), 9_984_000 * UNIT);
+
+    // Handover 1 -> 3: the new paper carries what was found.
+    let warehouse = register(
+        &s,
+        loan_id,
+        lot_id,
+        &goods_record(e, Protection::WarehousePledge, 9_984),
+    );
+    handover(&s, bl_id, warehouse);
+    assert_eq!(s.registry.collateral_value(&loan_id), 9_984_000 * UNIT);
+
+    let entered = s.registry.inspections(&bl_id);
+    assert_eq!(
+        entered,
+        vec![
+            e,
+            s.registry.inspection(&loading),
+            s.registry.inspection(&discharge)
+        ]
+    );
+    assert_eq!(s.registry.inspections(&warehouse).len(), 0);
+}
+
+#[test]
+fn record_inspection_rejections() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let record_id = register(&s, loan_id, 0, &bl(e, 10_000));
+    let rejects = |record_id: u32, input: &NewInspection, error: SecurityRegistryError| {
+        assert_eq!(
+            s.registry
+                .try_record_inspection(&s.operator, &record_id, input),
+            Err(Ok(err(error)))
+        );
+    };
+    let valid = certificate(&s, InspectionKind::StockCount, 10_000);
+
+    rejects(99, &valid, SecurityRegistryError::NonExistentRecord);
+    let cash = active(&s, loan_id, &usd_record(e, Protection::CashCover, 1));
+    rejects(cash, &valid, SecurityRegistryError::NotGoodsRecord);
+    rejects(
+        record_id,
+        &NewInspection {
+            inspector: Address::generate(e),
+            ..valid.clone()
+        },
+        SecurityRegistryError::NotInspector,
+    );
+    rejects(
+        record_id,
+        &NewInspection {
+            inspected_at: START + 1,
+            ..valid.clone()
+        },
+        SecurityRegistryError::InvalidInspectionDate,
+    );
+    rejects(
+        record_id,
+        &NewInspection {
+            quantity: -1,
+            ..valid.clone()
+        },
+        SecurityRegistryError::InvalidQuantity,
+    );
+    rejects(
+        record_id,
+        &NewInspection {
+            grade: -1,
+            ..valid.clone()
+        },
+        SecurityRegistryError::InvalidQuantity,
+    );
+
+    // A record that has ended takes no more inspections.
+    let released = register(&s, loan_id, 0, &bl(e, 10));
+    release(&s, released);
+    rejects(released, &valid, SecurityRegistryError::WrongRecordStatus);
+}
+
+#[test]
+fn inspections_cap_at_sixty_four_per_record() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let record_id = register(&s, loan_id, 0, &bl(e, 10_000));
+    let input = certificate(&s, InspectionKind::StockCount, 10_000);
+    for _ in 0..64 {
+        enter(&s, record_id, &input);
+    }
+    assert_eq!(
+        s.registry
+            .try_record_inspection(&s.operator, &record_id, &input),
+        Err(Ok(err(SecurityRegistryError::TooManyInspections)))
+    );
+    assert_eq!(s.registry.inspections(&record_id).len(), 64);
+}
+
+#[test]
+fn approval_needs_a_second_operator_and_happens_once() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let record_id = active(&s, loan_id, &bl(e, 10_000));
+    revalue(&s, record_id, 10_000);
+    let inspection_id = enter(
+        &s,
+        record_id,
+        &certificate(&s, InspectionKind::StockCount, 9_000),
+    );
+
+    // Unapproved, it neither counts nor flags.
+    assert_eq!(s.registry.collateral_value(&loan_id), 10_000_000 * UNIT);
+    assert_eq!(s.registry.record(&record_id).flagged_by, 0);
+
+    assert_eq!(
+        s.registry
+            .try_approve_inspection(&s.operator, &inspection_id),
+        Err(Ok(err(SecurityRegistryError::SameOperator)))
+    );
+    assert_eq!(
+        s.registry.try_approve_inspection(&s.second_operator, &99),
+        Err(Ok(err(SecurityRegistryError::NonExistentInspection)))
+    );
+    approve(&s, inspection_id);
+    assert_eq!(s.registry.collateral_value(&loan_id), 9_000_000 * UNIT);
+    assert_eq!(
+        s.registry
+            .try_approve_inspection(&s.second_operator, &inspection_id),
+        Err(Ok(err(SecurityRegistryError::AlreadyApproved)))
+    );
+    assert_eq!(
+        s.registry.try_inspection(&99),
+        Err(Ok(err(SecurityRegistryError::NonExistentInspection)))
+    );
+}
+
+#[test]
+fn operator_calls_need_the_role_without_delay() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let record_id = register(&s, loan_id, 0, &bl(e, 10));
+    let input = certificate(&s, InspectionKind::LoadingTally, 10);
+    let inspection_id = enter(&s, record_id, &input);
+
+    let stranger = Address::generate(e);
+    let delayed = Address::generate(e);
+    s.access_manager.grant_role(
+        &Symbol::new(e, "INSPECTION_OPERATOR"),
+        &delayed,
+        &DAY,
+        &s.admin,
+    );
+    // An agent never writes inspections.
+    let unauthorized = Some(Ok(err(SecurityRegistryError::Unauthorized)));
+    for caller in [&stranger, &delayed, &s.agent] {
+        assert_eq!(
+            s.registry
+                .try_record_inspection(caller, &record_id, &input)
+                .err(),
+            unauthorized
+        );
+        assert_eq!(
+            s.registry
+                .try_approve_inspection(caller, &inspection_id)
+                .err(),
+            unauthorized
+        );
+    }
+
+    // And an operator never writes records.
+    assert_eq!(
+        s.registry
+            .try_register(&s.operator, &loan_id, &0, &bl(e, 10))
+            .err(),
+        unauthorized
+    );
+
+    s.env.mock_auths(&[]);
+    assert!(s
+        .registry
+        .try_record_inspection(&s.operator, &record_id, &input)
+        .is_err());
+}
+
+#[test]
+fn variances_round_half_away_from_zero_and_saturate() {
+    // The doc's -17.996.
+    assert_eq!(variance_bps(9_984, 10_002), -18);
+    assert_eq!(variance_bps(9_984, 10_000), -16);
+    assert_eq!(variance_bps(10_000, 10_000), 0);
+    // Exactly half a bp, both ways.
+    assert_eq!(variance_bps(20_001, 20_000), 1);
+    assert_eq!(variance_bps(19_999, 20_000), -1);
+    // Just under half.
+    assert_eq!(variance_bps(200_009, 200_000), 0);
+    assert_eq!(variance_bps(0, 1_000), -10_000);
+    // Nothing to compare against, and too much to fit.
+    assert_eq!(variance_bps(5, 0), 0);
+    assert_eq!(variance_bps(i128::MAX, 1), i32::MAX);
+}
+
+/// The doc's warehouse count: 970 t instead of 998.4 t, -2.8 % against a 0.5 %
+/// limit.
+#[test]
+fn a_shortfall_flags_the_record_and_counts_at_once() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let warehouse = active(
+        &s,
+        loan_id,
+        &goods_record(e, Protection::WarehousePledge, 9_984),
+    );
+    revalue(&s, warehouse, 10_000);
+    let lot_id = s.registry.record(&warehouse).lot_id;
+    let count = inspect(
+        &s,
+        warehouse,
+        &certificate(&s, InspectionKind::StockCount, 9_700),
+    );
+    assert!(emitted(
+        &s,
+        event::InspectionApproved {
+            loan_id,
+            record_id: warehouse,
+            inspection_id: count,
+            approved_by: s.second_operator.clone(),
+            variance_reference_bps: -284,
+            variance_previous_bps: 0,
+            variance_grade_bps: 0,
+            flagged: true,
+        }
+    ));
+    assert_eq!(s.registry.record(&warehouse).flagged_by, count);
+    assert_eq!(s.registry.collateral_value(&loan_id), 9_700_000 * UNIT);
+
+    // A flagged record can't be handed over.
+    let receivable = register(
+        &s,
+        loan_id,
+        lot_id,
+        &usd_record(e, Protection::AssignedReceivable, 10_500_000),
+    );
+    assert_eq!(
+        s.registry
+            .try_handover(&s.agent, &warehouse, &receivable, &h(e, 12)),
+        Err(Ok(err(SecurityRegistryError::Flagged)))
+    );
+
+    // A later breach takes the flag over.
+    let lower = inspect(
+        &s,
+        warehouse,
+        &certificate(&s, InspectionKind::StockCount, 9_000),
+    );
+    assert_eq!(s.registry.record(&warehouse).flagged_by, lower);
+}
+
+#[test]
+fn tolerances_flag_above_their_limit_in_either_direction() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let flags_on = |tenths: i128| {
+        let record_id = register(&s, loan_id, 0, &bl(e, 10_000));
+        inspect(
+            &s,
+            record_id,
+            &certificate(&s, InspectionKind::LoadingTally, tenths),
+        );
+        s.registry.record(&record_id).flagged_by != 0
+    };
+    assert!(!flags_on(10_050));
+    assert!(flags_on(10_051));
+    assert!(!flags_on(9_950));
+    assert!(flags_on(9_949));
+
+    // Each step within tolerance of the paper, too far from the last count.
+    let record_id = register(&s, loan_id, 0, &bl(e, 10_000));
+    let count = |tenths: i128| {
+        inspect(
+            &s,
+            record_id,
+            &certificate(&s, InspectionKind::StockCount, tenths),
+        )
+    };
+    count(9_950);
+    assert_eq!(s.registry.record(&record_id).flagged_by, 0);
+    let second = count(10_049);
+    let inspection = s.registry.inspection(&second);
+    assert_eq!(inspection.variance_reference_bps, 49);
+    assert_eq!(inspection.variance_previous_bps, 99);
+    assert_eq!(s.registry.record(&record_id).flagged_by, second);
+}
+
+#[test]
+fn an_assay_measures_grade_only() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let record_id = active(&s, loan_id, &bl(e, 10_000));
+    revalue(&s, record_id, 10_000);
+    inspect(
+        &s,
+        record_id,
+        &certificate(&s, InspectionKind::StockCount, 9_990),
+    );
+
+    // Grade within tolerance, and a quantity nobody reads.
+    let assay = inspect(
+        &s,
+        record_id,
+        &NewInspection {
+            grade: 995_000_000,
+            ..certificate(&s, InspectionKind::SamplingAssay, 1)
+        },
+    );
+    let inspection = s.registry.inspection(&assay);
+    assert_eq!(inspection.variance_reference_bps, 0);
+    assert_eq!(inspection.variance_previous_bps, 0);
+    assert_eq!(inspection.variance_grade_bps, -49);
+    assert_eq!(s.registry.record(&record_id).flagged_by, 0);
+    assert_eq!(s.registry.collateral_value(&loan_id), 9_990_000 * UNIT);
+
+    // The next count still compares against the count, not the assay.
+    let next = inspect(
+        &s,
+        record_id,
+        &certificate(&s, InspectionKind::StockCount, 9_990),
+    );
+    assert_eq!(s.registry.inspection(&next).variance_previous_bps, 0);
+
+    // Out of grade: flags, and the value stays quantity times price.
+    let low_grade = inspect(
+        &s,
+        record_id,
+        &NewInspection {
+            grade: 980_000_000,
+            ..certificate(&s, InspectionKind::SamplingAssay, 0)
+        },
+    );
+    assert_eq!(s.registry.inspection(&low_grade).variance_grade_bps, -199);
+    assert_eq!(s.registry.record(&record_id).flagged_by, low_grade);
+    assert_eq!(s.registry.collateral_value(&loan_id), 9_990_000 * UNIT);
+
+    // A clean count doesn't clear the flag: only `resolve_flag` does.
+    inspect(
+        &s,
+        record_id,
+        &certificate(&s, InspectionKind::StockCount, 9_990),
+    );
+    assert_eq!(s.registry.record(&record_id).flagged_by, low_grade);
+
+    // No grade on the record, or none measured: no grade variance.
+    let ungraded = active(
+        &s,
+        loan_id,
+        &NewRecord {
+            reference_grade: 0,
+            ..bl(e, 10)
+        },
+    );
+    let assay = inspect(
+        &s,
+        ungraded,
+        &NewInspection {
+            grade: 980_000_000,
+            ..certificate(&s, InspectionKind::SamplingAssay, 0)
+        },
+    );
+    assert_eq!(s.registry.inspection(&assay).variance_grade_bps, 0);
+    assert_eq!(s.registry.record(&ungraded).flagged_by, 0);
+}
+
+#[test]
+fn the_latest_inspection_is_the_newest_by_date() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let record_id = active(&s, loan_id, &bl(e, 10_000));
+    revalue(&s, record_id, 10_000);
+
+    e.ledger().set_timestamp(START + DAY);
+    let newer = certificate(&s, InspectionKind::StockCount, 9_500);
+    let older = NewInspection {
+        inspected_at: START,
+        ..certificate(&s, InspectionKind::StockCount, 9_000)
+    };
+    let (newer_id, older_id) = (enter(&s, record_id, &newer), enter(&s, record_id, &older));
+
+    // Approved out of order: the older one doesn't take over, and compares
+    // against what was the latest when it was approved.
+    approve(&s, newer_id);
+    approve(&s, older_id);
+    assert_eq!(s.registry.collateral_value(&loan_id), 9_500_000 * UNIT);
+    let inspection = s.registry.inspection(&older_id);
+    assert_eq!(inspection.variance_reference_bps, -1_000);
+    assert_eq!(inspection.variance_previous_bps, -526);
+    assert_eq!(s.registry.record(&record_id).flagged_by, older_id);
+}
+
+#[test]
+fn a_lots_latest_inspection_counts_for_its_goods_records_only() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let bl_id = active(&s, loan_id, &bl(e, 10_000));
+    revalue(&s, bl_id, 10_000);
+    let lot_id = s.registry.record(&bl_id).lot_id;
+    let elsewhere = active(&s, loan_id, &bl(e, 10_000));
+    revalue(&s, elsewhere, 10_000);
+    inspect(
+        &s,
+        bl_id,
+        &certificate(&s, InspectionKind::DischargeSurvey, 9_000),
+    );
+    // The other lot is untouched.
+    assert_eq!(s.registry.collateral_value(&loan_id), 19_000_000 * UNIT);
+    s.registry
+        .resolve_flag(&bl_id, &FlagOutcome::TopUpRequired, &h(e, 19));
+
+    // The paper that takes over can't count more than was found.
+    let warehouse = register(
+        &s,
+        loan_id,
+        lot_id,
+        &goods_record(e, Protection::WarehousePledge, 10_000),
+    );
+    handover(&s, bl_id, warehouse);
+    assert_eq!(s.registry.collateral_value(&loan_id), 19_000_000 * UNIT);
+
+    // The receivable that takes over the lot stands at face.
+    let receivable = register(
+        &s,
+        loan_id,
+        lot_id,
+        &usd_record(e, Protection::AssignedReceivable, 10_500_000),
+    );
+    handover(&s, warehouse, receivable);
+    assert_eq!(s.registry.collateral_value(&loan_id), 20_500_000 * UNIT);
+}
+
+#[test]
+fn a_shortfall_can_open_a_margin_call_and_block_a_release() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let warehouse = active(
+        &s,
+        loan_id,
+        &goods_record(e, Protection::WarehousePledge, 10_000),
+    );
+    revalue(&s, warehouse, 8_000);
+    let cash = active(&s, loan_id, &usd_record(e, Protection::CashCover, 500_000));
+    assert_eq!(margin_call_at(&s, loan_id), 0);
+
+    // A count of 850 t: $7,300,000 with the cash, 82.2 %, below the call ratio.
+    // Without the cash it would be 88.2 %, so the agent can't release it.
+    inspect(
+        &s,
+        warehouse,
+        &certificate(&s, InspectionKind::StockCount, 8_500),
+    );
+    assert_eq!(margin_call_at(&s, loan_id), 0);
+    assert_eq!(
+        s.registry.try_release(&s.agent, &cash, &h(e, 10)),
+        Err(Ok(err(SecurityRegistryError::LtvTooHigh)))
+    );
+
+    // A count of 800 t: $6,900,000, 87 %: the approval itself opens the call.
+    let ltv_bps = expected_ltv(&s, loan_id, 6_900_000 * UNIT);
+    let count = inspect(
+        &s,
+        warehouse,
+        &certificate(&s, InspectionKind::StockCount, 8_000),
+    );
+    assert!(emitted(
+        &s,
+        event::MarginCall {
+            loan_id,
+            ltv_bps,
+            margin_call_ratio_bps: 8_500,
+            cure_by: START + 7 * DAY,
+        }
+    ));
+    assert_eq!(margin_call_at(&s, loan_id), START);
+    assert_eq!(s.registry.record(&warehouse).flagged_by, count);
+}
+
+// ################## resolve_flag ##################
+
+/// A flagged record: 1,000 t at $8,000 ($8,000,000 against $6,000,000 owed),
+/// counted at `tenths` by the returned inspection.
+fn flagged_record(s: &Setup, loan_id: u32, tenths: i128) -> (u32, u32) {
+    let e = &s.env;
+    let record_id = active(s, loan_id, &bl(e, 10_000));
+    revalue(s, record_id, 8_000);
+    let inspection_id = inspect(
+        s,
+        record_id,
+        &certificate(s, InspectionKind::StockCount, tenths),
+    );
+    (record_id, inspection_id)
+}
+
+#[test]
+fn accepting_a_flag_updates_the_reference() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let (record_id, inspection_id) = flagged_record(&s, loan_id, 9_000);
+    assert_eq!(s.registry.collateral_value(&loan_id), 7_200_000 * UNIT);
+
+    s.registry
+        .resolve_flag(&record_id, &FlagOutcome::Accepted, &h(e, 19));
+    assert!(emitted(
+        &s,
+        event::FlagResolved {
+            loan_id,
+            record_id,
+            inspection_id,
+            outcome: FlagOutcome::Accepted,
+            reason_hash: h(e, 19),
+        }
+    ));
+    let record = s.registry.record(&record_id);
+    assert_eq!(record.flagged_by, 0);
+    assert_eq!(record.reference_quantity, 900 * UNIT);
+    // Grade unmeasured: the reference stays.
+    assert_eq!(record.reference_grade, 999_900_000);
+    assert_eq!(s.registry.collateral_value(&loan_id), 7_200_000 * UNIT);
+
+    // The next count measures against the new reference.
+    let next = inspect(
+        &s,
+        record_id,
+        &certificate(&s, InspectionKind::StockCount, 9_000),
+    );
+    assert_eq!(s.registry.inspection(&next).variance_reference_bps, 0);
+    assert_eq!(s.registry.record(&record_id).flagged_by, 0);
+
+    // Nothing left to resolve.
+    assert_eq!(
+        s.registry
+            .try_resolve_flag(&record_id, &FlagOutcome::Accepted, &h(e, 19)),
+        Err(Ok(err(SecurityRegistryError::NotFlagged)))
+    );
+}
+
+#[test]
+fn accepting_an_assay_updates_the_grade_only() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let record_id = active(&s, loan_id, &bl(e, 10_000));
+    inspect(
+        &s,
+        record_id,
+        &NewInspection {
+            grade: 980_000_000,
+            ..certificate(&s, InspectionKind::SamplingAssay, 1)
+        },
+    );
+    s.registry
+        .resolve_flag(&record_id, &FlagOutcome::Accepted, &h(e, 19));
+    let record = s.registry.record(&record_id);
+    assert_eq!(record.reference_grade, 980_000_000);
+    assert_eq!(record.reference_quantity, 1_000 * UNIT);
+    assert_eq!(record.flagged_by, 0);
+}
+
+#[test]
+fn a_count_of_nothing_cant_be_accepted() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let (record_id, _) = flagged_record(&s, loan_id, 0);
+    assert_eq!(
+        s.registry
+            .try_resolve_flag(&record_id, &FlagOutcome::Accepted, &h(e, 19)),
+        Err(Ok(err(SecurityRegistryError::InvalidQuantity)))
+    );
+    s.registry
+        .resolve_flag(&record_id, &FlagOutcome::Escalated, &h(e, 19));
+    assert_ne!(s.registry.record(&record_id).flagged_by, 0);
+}
+
+#[test]
+fn top_up_required_opens_a_margin_call_above_the_advance_ratio() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    // 900 t x $8,000 = $7,200,000: 83.3 %, between the two ratios.
+    let (record_id, inspection_id) = flagged_record(&s, loan_id, 9_000);
+    assert_eq!(margin_call_at(&s, loan_id), 0);
+
+    e.ledger().set_timestamp(START + 3 * DAY);
+    let ltv_bps = expected_ltv(&s, loan_id, 7_200_000 * UNIT);
+    s.registry
+        .resolve_flag(&record_id, &FlagOutcome::TopUpRequired, &h(e, 19));
+    assert!(emitted(
+        &s,
+        event::MarginCall {
+            loan_id,
+            ltv_bps,
+            margin_call_ratio_bps: 8_500,
+            cure_by: START + 10 * DAY,
+        }
+    ));
+    assert!(emitted(
+        &s,
+        event::FlagResolved {
+            loan_id,
+            record_id,
+            inspection_id,
+            outcome: FlagOutcome::TopUpRequired,
+            reason_hash: h(e, 19),
+        }
+    ));
+    assert_eq!(margin_call_at(&s, loan_id), START + 3 * DAY);
+    let record = s.registry.record(&record_id);
+    assert_eq!(record.flagged_by, 0);
+    // The reference stays: the top-up covers the shortfall.
+    assert_eq!(record.reference_quantity, 1_000 * UNIT);
+}
+
+#[test]
+fn top_up_required_opens_nothing_at_or_below_the_advance_ratio() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    // 990 t x $8,000 = $7,920,000: 75.8 %.
+    let (record_id, _) = flagged_record(&s, loan_id, 9_900);
+    s.registry
+        .resolve_flag(&record_id, &FlagOutcome::TopUpRequired, &h(e, 19));
+    assert_eq!(margin_call_at(&s, loan_id), 0);
+    assert_eq!(s.registry.record(&record_id).flagged_by, 0);
+}
+
+#[test]
+fn top_up_required_keeps_an_open_margin_call() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    // 800 t x $8,000 = $6,400,000: 93.8 %: the approval opened the call.
+    let (record_id, _) = flagged_record(&s, loan_id, 8_000);
+    assert_eq!(margin_call_at(&s, loan_id), START);
+
+    e.ledger().set_timestamp(START + DAY);
+    s.registry
+        .resolve_flag(&record_id, &FlagOutcome::TopUpRequired, &h(e, 19));
+    assert_eq!(margin_call_at(&s, loan_id), START);
+}
+
+#[test]
+fn top_up_required_doesnt_wait_for_a_fresh_price() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let (record_id, _) = flagged_record(&s, loan_id, 9_000);
+
+    // The price is older than its two-day limit.
+    let day_3 = START + 3 * DAY;
+    e.ledger().set_timestamp(day_3);
+    assert!(s.registry.coverage_detail(&loan_id).price_stale);
+    s.registry
+        .resolve_flag(&record_id, &FlagOutcome::TopUpRequired, &h(e, 19));
+    assert_eq!(margin_call_at(&s, loan_id), day_3);
+}
+
+#[test]
+fn escalating_keeps_the_flag() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let (record_id, inspection_id) = flagged_record(&s, loan_id, 9_000);
+
+    s.registry
+        .resolve_flag(&record_id, &FlagOutcome::Escalated, &h(e, 19));
+    assert!(emitted(
+        &s,
+        event::FlagResolved {
+            loan_id,
+            record_id,
+            inspection_id,
+            outcome: FlagOutcome::Escalated,
+            reason_hash: h(e, 19),
+        }
+    ));
+    let record = s.registry.record(&record_id);
+    assert_eq!(record.flagged_by, inspection_id);
+    assert_eq!(record.reference_quantity, 1_000 * UNIT);
+}
+
+#[test]
+fn resolve_flag_needs_the_owner_and_an_existing_record() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let (record_id, _) = flagged_record(&s, loan_id, 9_000);
+    assert_eq!(
+        s.registry
+            .try_resolve_flag(&99, &FlagOutcome::Accepted, &h(e, 19)),
+        Err(Ok(err(SecurityRegistryError::NonExistentRecord)))
+    );
+    s.env.mock_auths(&[]);
+    assert!(s
+        .registry
+        .try_resolve_flag(&record_id, &FlagOutcome::Accepted, &h(e, 19))
+        .is_err());
+}
+
+// ################## PANEL / CONSENTS ##################
+
+#[test]
+fn the_inspector_panel_applies_to_new_entries() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let record_id = register(&s, loan_id, 0, &bl(e, 10));
+    assert_eq!(s.registry.inspectors(), vec![e, s.inspector.clone()]);
+    let input = certificate(&s, InspectionKind::StockCount, 10);
+    let entered = enter(&s, record_id, &input);
+
+    let replacement = Address::generate(e);
+    let panel = vec![e, replacement.clone()];
+    s.registry.set_inspectors(&panel);
+    assert!(emitted(
+        &s,
+        event::InspectorsSet {
+            inspectors: panel.clone(),
+        }
+    ));
+    assert_eq!(s.registry.inspectors(), panel);
+
+    assert_eq!(
+        s.registry
+            .try_record_inspection(&s.operator, &record_id, &input),
+        Err(Ok(err(SecurityRegistryError::NotInspector)))
+    );
+    enter(
+        &s,
+        record_id,
+        &NewInspection {
+            inspector: replacement,
+            ..input
+        },
+    );
+    // What was entered before the change can still be approved.
+    approve(&s, entered);
+
+    s.env.mock_auths(&[]);
+    assert!(s.registry.try_set_inspectors(&panel).is_err());
+}
+
+#[test]
+fn extension_consents_are_kept_per_loan() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let other_loan = loan_with_terms(&s);
+    assert_eq!(s.registry.extension_consents(&loan_id).len(), 0);
+
+    let new_maturity = START + 120 * DAY;
+    s.registry
+        .record_extension_consent(&loan_id, &new_maturity, &h(e, 18));
+    assert!(emitted(
+        &s,
+        event::ExtensionConsent {
+            loan_id,
+            new_maturity,
+            consent_hash: h(e, 18),
+        }
+    ));
+    s.registry
+        .record_extension_consent(&loan_id, &(START + 150 * DAY), &h(e, 20));
+    assert_eq!(
+        s.registry.extension_consents(&loan_id),
+        vec![e, h(e, 18), h(e, 20)]
+    );
+    assert_eq!(s.registry.extension_consents(&other_loan).len(), 0);
+
+    // The consent changes nothing on the loan: `amend_economics` does.
+    assert_eq!(s.loan_registry.outstanding(&loan_id), SENIOR,);
+
+    assert!(s
+        .registry
+        .try_record_extension_consent(&99, &new_maturity, &h(e, 18))
+        .is_err());
+    let closed = draw_loan(&s, false);
+    loan_call(
+        &s,
+        "close_loan",
+        vec![
+            e,
+            closed.into_val(e),
+            loan_registry::ClosureReason::Cancelled.into_val(e),
+        ],
+    );
+    assert_eq!(
+        s.registry
+            .try_record_extension_consent(&closed, &new_maturity, &h(e, 18)),
+        Err(Ok(err(SecurityRegistryError::LoanClosed)))
+    );
+
+    s.env.mock_auths(&[]);
+    assert!(s
+        .registry
+        .try_record_extension_consent(&loan_id, &new_maturity, &h(e, 18))
+        .is_err());
+}
+
+// ################## coverage_detail ##################
+
+#[test]
+fn coverage_detail_shows_what_stands_behind_the_value() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = draw_loan(&s, true);
+    assert_eq!(
+        s.registry.try_coverage_detail(&loan_id),
+        Err(Ok(err(SecurityRegistryError::NoTerms)))
+    );
+    s.registry.set_terms(&loan_id, &copper_terms());
+    assert_eq!(margin_call_at(&s, loan_id), START);
+
+    let goods = active(&s, loan_id, &bl(e, 10_000));
+    revalue(&s, goods, 8_000);
+    let cash = active(
+        &s,
+        loan_id,
+        &usd_record(e, Protection::CashCover, 1_000_000),
+    );
+    // Insurance and pending records stay out of it.
+    active(
+        &s,
+        loan_id,
+        &usd_record(e, Protection::InsuranceLossPayee, 10_000_000),
+    );
+    register(&s, loan_id, 0, &bl(e, 10));
+
+    let debt = 6_000_000 * UNIT as u128;
+    assert_eq!(
+        s.registry.coverage_detail(&loan_id),
+        CoverageDetail {
+            value: 9_000_000 * UNIT,
+            stale_value: 0,
+            flagged_value: 0,
+            debt,
+            coverage_bps: 15_000,
+            ltv_bps: 6_667,
+            margin_call_at: 0,
+            cure_by: 0,
+            price_stale: false,
+            records: vec![
+                e,
+                CountedRecord {
+                    record_id: goods,
+                    counted_quantity: 1_000 * UNIT,
+                    value_per_unit: 8_000 * UNIT,
+                    mark_at: START,
+                    stale: false,
+                    flagged: false,
+                },
+                CountedRecord {
+                    record_id: cash,
+                    counted_quantity: 1_000_000 * UNIT,
+                    value_per_unit: PAR_VALUE,
+                    mark_at: START,
+                    stale: false,
+                    flagged: false,
+                },
+            ],
+        }
+    );
+    assert_eq!(
+        s.registry.coverage_detail(&loan_id).coverage_bps,
+        s.registry.coverage(&loan_id)
+    );
+
+    // A flagged record counts at what was found, in `value` and apart.
+    let count = inspect(
+        &s,
+        goods,
+        &certificate(&s, InspectionKind::StockCount, 9_000),
+    );
+    let detail = s.registry.coverage_detail(&loan_id);
+    assert_eq!(s.registry.record(&goods).flagged_by, count);
+    assert_eq!(detail.value, 8_200_000 * UNIT);
+    assert_eq!(detail.flagged_value, 7_200_000 * UNIT);
+    assert_eq!(detail.stale_value, 0);
+    let first = detail.records.get(0).unwrap();
+    assert_eq!(first.counted_quantity, 900 * UNIT);
+    assert!(first.flagged);
+}
+
+#[test]
+fn coverage_detail_shows_an_open_margin_call_and_a_stale_price() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+
+    // No security yet: the call opened with the terms, 7 days to cure.
+    let detail = s.registry.coverage_detail(&loan_id);
+    assert_eq!(detail.margin_call_at, START);
+    assert_eq!(detail.cure_by, START + 7 * DAY);
+    assert_eq!(detail.ltv_bps, u32::MAX);
+    assert_eq!(detail.value, 0);
+    assert_eq!(detail.records.len(), 0);
+
+    // A goods record without a mark: counted, worth nothing, price stale.
+    let goods = active(&s, loan_id, &bl(e, 10_000));
+    let detail = s.registry.coverage_detail(&loan_id);
+    assert!(detail.price_stale);
+    assert_eq!(detail.value, 0);
+    let record = detail.records.get(0).unwrap();
+    assert_eq!(record.record_id, goods);
+    assert_eq!(record.counted_quantity, 1_000 * UNIT);
+    assert_eq!(record.value_per_unit, 0);
+    assert_eq!(record.mark_at, 0);
+
+    // Marked, it cures; two days later the price is still fresh, then not.
+    revalue(&s, goods, 10_000);
+    let detail = s.registry.coverage_detail(&loan_id);
+    assert!(!detail.price_stale);
+    assert_eq!((detail.margin_call_at, detail.cure_by), (0, 0));
+    e.ledger().set_timestamp(START + 2 * DAY);
+    assert!(!s.registry.coverage_detail(&loan_id).price_stale);
+    e.ledger().set_timestamp(START + 2 * DAY + 1);
+    assert!(s.registry.coverage_detail(&loan_id).price_stale);
+}
+
+#[test]
+fn coverage_detail_without_debt_has_max_coverage_and_no_ltv() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = draw_loan(&s, false);
+    s.registry.set_terms(&loan_id, &copper_terms());
+    active(&s, loan_id, &usd_record(e, Protection::CashCover, 1_000));
+    let detail = s.registry.coverage_detail(&loan_id);
+    assert_eq!(detail.debt, 0);
+    assert_eq!(detail.coverage_bps, u32::MAX);
+    assert_eq!(detail.ltv_bps, 0);
+    assert_eq!(detail.value, 1_000 * UNIT);
+}
+
+#[test]
+fn records_go_stale_without_attestation_or_inspection() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let bl_id = active(&s, loan_id, &bl(e, 5_000));
+    revalue(&s, bl_id, 10_000);
+    let warehouse = active(
+        &s,
+        loan_id,
+        &goods_record(e, Protection::WarehousePledge, 5_000),
+    );
+    revalue(&s, warehouse, 10_000);
+    let cash = active(&s, loan_id, &usd_record(e, Protection::CashCover, 1_000));
+    let attest_all = || {
+        for record_id in [bl_id, warehouse, cash] {
+            s.registry.attest(&s.agent, &record_id);
+        }
+    };
+    let stale_value = || s.registry.coverage_detail(&loan_id).stale_value;
+    let total = 10_001_000 * UNIT;
+
+    // At the limit a confirmation is still good; past it every record is stale.
+    e.ledger().set_timestamp(START + 7 * DAY);
+    assert_eq!(stale_value(), 0);
+    e.ledger().set_timestamp(START + 7 * DAY + 1);
+    assert_eq!(stale_value(), total);
+    assert_eq!(s.registry.coverage_detail(&loan_id).value, total);
+
+    // Confirmed again; 30 days from perfection only the warehouse needs a count.
+    attest_all();
+    assert_eq!(stale_value(), 0);
+    e.ledger().set_timestamp(START + 14 * DAY);
+    attest_all();
+    e.ledger().set_timestamp(START + 21 * DAY);
+    attest_all();
+    e.ledger().set_timestamp(START + 28 * DAY);
+    attest_all();
+    e.ledger().set_timestamp(START + 30 * DAY);
+    assert_eq!(stale_value(), 0);
+    e.ledger().set_timestamp(START + 30 * DAY + 1);
+    assert_eq!(stale_value(), 5_000_000 * UNIT);
+    let records = s.registry.coverage_detail(&loan_id).records;
+    assert!(!records.get(0).unwrap().stale);
+    assert!(records.get(1).unwrap().stale);
+    assert!(!records.get(2).unwrap().stale);
+
+    // A count dated today resets it. The date counts, not the entry.
+    let count = certificate(&s, InspectionKind::StockCount, 5_000);
+    let inspection_id = enter(&s, warehouse, &count);
+    assert_eq!(stale_value(), 5_000_000 * UNIT);
+    approve(&s, inspection_id);
+    assert_eq!(stale_value(), 0);
+
+    // An assay is no count.
+    attest_all();
+    e.ledger().set_timestamp(START + 61 * DAY + 2);
+    attest_all();
+    assert_eq!(stale_value(), 5_000_000 * UNIT);
+    inspect(
+        &s,
+        warehouse,
+        &NewInspection {
+            grade: 999_900_000,
+            ..certificate(&s, InspectionKind::SamplingAssay, 0)
+        },
+    );
+    assert_eq!(stale_value(), 5_000_000 * UNIT);
+
+    // An interval of 0 is off.
+    s.registry.set_terms(
+        &loan_id,
+        &Terms {
+            attestation_interval: 0,
+            inspection_interval: 0,
+            ..copper_terms()
+        },
+    );
+    e.ledger().set_timestamp(START + 1_000 * DAY);
+    assert_eq!(stale_value(), 0);
+}
+
+#[test]
+fn inspection_writes_stop_while_paused() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let record_id = active(&s, loan_id, &bl(e, 10_000));
+    revalue(&s, record_id, 8_000);
+    let input = certificate(&s, InspectionKind::StockCount, 9_000);
+    let inspection_id = enter(&s, record_id, &input);
+    let flagged = inspect(&s, record_id, &input);
+    assert_eq!(s.registry.record(&record_id).flagged_by, flagged);
+
+    s.registry.pause(&s.admin);
+    let paused = Some(Ok(PausableError::EnforcedPause.into()));
+    assert_eq!(
+        s.registry
+            .try_record_inspection(&s.operator, &record_id, &input)
+            .err(),
+        paused
+    );
+    assert_eq!(
+        s.registry
+            .try_approve_inspection(&s.second_operator, &inspection_id)
+            .err(),
+        paused
+    );
+    assert_eq!(
+        s.registry
+            .try_resolve_flag(&record_id, &FlagOutcome::Escalated, &h(e, 19))
+            .err(),
+        paused
+    );
+    assert_eq!(
+        s.registry
+            .try_set_inspectors(&vec![e, s.inspector.clone()])
+            .err(),
+        paused
+    );
+    assert_eq!(
+        s.registry
+            .try_record_extension_consent(&loan_id, &START, &h(e, 18))
+            .err(),
+        paused
+    );
+    // Reads go on.
+    assert_eq!(s.registry.inspections(&record_id).len(), 2);
+    assert_eq!(s.registry.coverage_detail(&loan_id).value, 7_200_000 * UNIT);
 }

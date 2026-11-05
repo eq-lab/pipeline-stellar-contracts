@@ -1,6 +1,6 @@
-use soroban_sdk::{contractevent, Address, BytesN};
+use soroban_sdk::{contractevent, Address, BytesN, Vec};
 
-use crate::types::{DocKind, Protection, Terms};
+use crate::types::{DocKind, FlagOutcome, InspectionKind, Protection, Terms};
 
 /// * topics - `["record_registered", loan_id: u32, record_id: u32]`
 /// * data - `[lot_id: u32, protection: Protection]`
@@ -185,6 +185,81 @@ pub struct MarginCallCured {
     #[topic]
     pub loan_id: u32,
     pub ltv_bps: u32,
+}
+
+/// * topics - `["inspection_recorded", loan_id: u32, record_id: u32, inspection_id: u32]`
+/// * data - `[lot_id: u32, inspector: Address, kind: InspectionKind]`
+#[contractevent]
+#[derive(Clone)]
+pub struct InspectionRecorded {
+    #[topic]
+    pub loan_id: u32,
+    #[topic]
+    pub record_id: u32,
+    #[topic]
+    pub inspection_id: u32,
+    pub lot_id: u32,
+    pub inspector: Address,
+    pub kind: InspectionKind,
+}
+
+/// `flagged` marks a variance above its tolerance: the record is flagged.
+///
+/// * topics - `["inspection_approved", loan_id: u32, record_id: u32, inspection_id: u32]`
+/// * data - `[approved_by: Address, variance_reference_bps: i32, variance_previous_bps: i32, variance_grade_bps: i32, flagged: bool]`
+#[contractevent]
+#[derive(Clone)]
+pub struct InspectionApproved {
+    #[topic]
+    pub loan_id: u32,
+    #[topic]
+    pub record_id: u32,
+    #[topic]
+    pub inspection_id: u32,
+    pub approved_by: Address,
+    pub variance_reference_bps: i32,
+    pub variance_previous_bps: i32,
+    pub variance_grade_bps: i32,
+    pub flagged: bool,
+}
+
+/// `inspection_id` is the inspection that flagged the record.
+///
+/// * topics - `["flag_resolved", loan_id: u32, record_id: u32]`
+/// * data - `[inspection_id: u32, outcome: FlagOutcome, reason_hash: BytesN<32>]`
+#[contractevent]
+#[derive(Clone)]
+pub struct FlagResolved {
+    #[topic]
+    pub loan_id: u32,
+    #[topic]
+    pub record_id: u32,
+    pub inspection_id: u32,
+    pub outcome: FlagOutcome,
+    pub reason_hash: BytesN<32>,
+}
+
+/// The buyer agreed in writing to extend the loan to `new_maturity`. The
+/// extension itself is the Risk Council's `amend_economics` on the loan
+/// registry.
+///
+/// * topics - `["extension_consent", loan_id: u32]`
+/// * data - `[new_maturity: u64, consent_hash: BytesN<32>]`
+#[contractevent]
+#[derive(Clone)]
+pub struct ExtensionConsent {
+    #[topic]
+    pub loan_id: u32,
+    pub new_maturity: u64,
+    pub consent_hash: BytesN<32>,
+}
+
+/// * topics - `["inspectors_set"]`
+/// * data - `[inspectors: Vec<Address>]`
+#[contractevent]
+#[derive(Clone)]
+pub struct InspectorsSet {
+    pub inspectors: Vec<Address>,
 }
 
 /// * topics - `["loan_registry_set"]`

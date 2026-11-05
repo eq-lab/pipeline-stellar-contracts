@@ -717,8 +717,15 @@ setup-access:
     map_role "$registry"   '["draw_loan","update_mutable","rollover","close_loan"]'                TRUSTEE
     map_role "$registry"   '["amend_economics","set_default","write_down","adjust_interest","cure","close_defaulted"]' RISK_COUNCIL
 
-    map_role "$security"   '["pledge","revalue","set_stage","set_control","add_doc","adjust_quantity","release"]' TRUSTEE
-    map_role "$security"   '["set_haircut","set_floor","liquidate"]'                               RISK_COUNCIL
+    # SECURITY_AGENT and INSPECTION_OPERATOR methods check `can_call` themselves
+    # and require immediate execution, so their holders must have delay 0.
+    map_role "$security"   '["register","perfect","handover","attest","add_doc","release","report_mandate_breach","start_enforcement","mark_enforced"]' SECURITY_AGENT
+    map_role "$security"   '["record_inspection","approve_inspection"]'                            INSPECTION_OPERATOR
+    map_role "$security"   '["set_terms","resolve_flag","release_with_consent","set_inspectors"]'  RISK_COUNCIL
+    # The access-manager keeps one role per function, so revalue can't be both
+    # TRUSTEE and RISK_COUNCIL: the price feed needs it without delay. An account
+    # setting a manual price holds TRUSTEE too.
+    map_role "$security"   '["revalue","record_extension_consent"]'                                TRUSTEE
 
     map_role "$factory"    '["register_deal"]'                                                     TRUSTEE
 
@@ -752,15 +759,17 @@ setup-access:
     grant MINTER          "$deposit_manager"     # deposit-manager relays PLUSD mint on claim
     grant MINTER          "$minter"              # minter relays PLUSD mint for wires in / yield
     grant_all WHITELIST_ADMIN whitelist_admin    # whitelists PLUSD holders
-    grant_all TRUSTEE trustee                    # loan origination + servicing, deal tokens, security records, cash ops
+    grant_all TRUSTEE trustee                    # loan origination + servicing, deal tokens, prices, extension consents, cash ops
     grant_all RISK_COUNCIL risk_council          # risk actions + reversals, time-locked
     grant_all CASH_REPORTER cash_reporter        # books wires in, repayments, income on the minter
+    grant_all SECURITY_AGENT security_agent      # writes and attests security records
+    grant_all INSPECTION_OPERATOR inspection_operator  # enters and approves inspections, at least two members
     grant_all PAUSER pauser                      # emergency pause
     grant_all UPGRADER upgrader                  # contract upgrades
 
     echo "Granting GUARDIAN and setting it as guardian of the operational roles"
     grant_all GUARDIAN guardian
-    for r in MINTER WHITELIST_ADMIN TRUSTEE RISK_COUNCIL CASH_REPORTER PAUSER UPGRADER; do guard "$r"; done
+    for r in MINTER WHITELIST_ADMIN TRUSTEE RISK_COUNCIL CASH_REPORTER SECURITY_AGENT INSPECTION_OPERATOR PAUSER UPGRADER; do guard "$r"; done
 
     echo; echo "setup-access complete on $NETWORK."
 

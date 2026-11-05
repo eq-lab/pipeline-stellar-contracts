@@ -53,4 +53,20 @@ pub enum SecurityRegistryError {
     Unauthorized = 23,
     /// Record NFTs are soulbound: no transfers or approvals.
     NonTransferable = 24,
+    /// No inspection carries this `inspection_id`.
+    NonExistentInspection = 25,
+    /// Only goods records are inspected.
+    NotGoodsRecord = 26,
+    /// The inspector is not on the approved panel.
+    NotInspector = 27,
+    /// An inspection date must not be in the future.
+    InvalidInspectionDate = 28,
+    /// A record already carries 64 inspections.
+    TooManyInspections = 29,
+    /// The inspection has already been approved.
+    AlreadyApproved = 30,
+    /// The operator who entered an inspection may not approve it.
+    SameOperator = 31,
+    /// The record has no flag to resolve.
+    NotFlagged = 32,
 }

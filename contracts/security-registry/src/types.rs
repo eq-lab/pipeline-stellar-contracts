@@ -246,3 +246,130 @@ pub struct Terms {
     /// When the open margin call opened; 0 = none.
     pub margin_call_at: u64,
 }
+
+/// What an inspection checks. Only `SamplingAssay` leaves quantity out: it
+/// measures grade and never becomes a lot's latest inspection.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InspectionKind {
+    LoadingTally,
+    DraftSurvey,
+    SamplingAssay,
+    DischargeSurvey,
+    StockCount,
+}
+
+impl InspectionKind {
+    pub fn measures_quantity(&self) -> bool {
+        *self != InspectionKind::SamplingAssay
+    }
+}
+
+/// An inspector's certificate, keyed by `inspection_id`, entered against a goods
+/// record. Append-only: approval fills `approved_by`, `approved_at` and the
+/// variances, and nothing changes after that.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Inspection {
+    pub inspection_id: u32,
+    pub record_id: u32,
+    pub lot_id: u32,
+    pub inspector: Address,
+    pub kind: InspectionKind,
+    /// The inspection date, not the entry time.
+    pub inspected_at: u64,
+    /// Public. Where the inspection took place.
+    pub region: String,
+    /// Salted sha256 of the vessel IMO or the warehouse.
+    pub site_hash: BytesN<32>,
+    /// Quantity found, in the record's unit, 7dp. Ignored for `SamplingAssay`.
+    pub quantity: i128,
+    /// Grade found, 7dp. 0 = not measured.
+    pub grade: i128,
+    /// Salted sha256 of the certificate as received.
+    pub certificate_hash: BytesN<32>,
+    /// The inspector's own certificate number.
+    pub certificate_no: String,
+    pub entered_by: Address,
+    pub entered_at: u64,
+    pub approved_by: Option<Address>,
+    pub approved_at: u64,
+    /// Against the record's `reference_quantity`, in bps.
+    pub variance_reference_bps: i32,
+    /// Against the lot's latest inspection at approval, in bps; 0 if none.
+    pub variance_previous_bps: i32,
+    /// Against the record's `reference_grade`, in bps; 0 when either grade is 0.
+    pub variance_grade_bps: i32,
+}
+
+/// Caller-supplied fields for a new inspection; `record_inspection` sets the
+/// rest.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewInspection {
+    pub inspector: Address,
+    pub kind: InspectionKind,
+    pub inspected_at: u64,
+    pub region: String,
+    pub site_hash: BytesN<32>,
+    pub quantity: i128,
+    pub grade: i128,
+    pub certificate_hash: BytesN<32>,
+    pub certificate_no: String,
+}
+
+/// What coverage and staleness need from a lot's latest inspection, so they
+/// never loop over inspections.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LatestInspection {
+    pub inspection_id: u32,
+    pub inspected_at: u64,
+    pub quantity: i128,
+}
+
+/// How the Risk Council settles a flag.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FlagOutcome {
+    /// The variance is explained: the flagging inspection's measured quantity
+    /// and grade become the record's reference. Clears the flag.
+    Accepted,
+    /// The shortfall needs covering: opens a margin call if LTV is above
+    /// `advance_ratio_bps`. Clears the flag.
+    TopUpRequired,
+    /// Suspected fraud or missing goods. The flag stays.
+    Escalated,
+}
+
+/// One counted record in [`CoverageDetail`].
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CountedRecord {
+    pub record_id: u32,
+    pub counted_quantity: i128,
+    /// The record's mark; 0 while it has none. A USD record's is data only.
+    pub value_per_unit: i128,
+    /// When the record was marked; 0 while it has no mark.
+    pub mark_at: u64,
+    pub stale: bool,
+    pub flagged: bool,
+}
+
+/// A loan's coverage with what stands behind it. Stale and flagged records
+/// count in `value` and are also shown apart.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoverageDetail {
+    pub value: i128,
+    pub stale_value: i128,
+    pub flagged_value: i128,
+    pub debt: u128,
+    pub coverage_bps: u32,
+    pub ltv_bps: u32,
+    pub margin_call_at: u64,
+    /// `margin_call_at + cure_period`; 0 with no open margin call.
+    pub cure_by: u64,
+    pub price_stale: bool,
+    pub records: Vec<CountedRecord>,
+}
