@@ -4,7 +4,7 @@ use soroban_sdk::{
 use ttl::extend_persistent;
 
 use crate::error::MinterError;
-use crate::types::{CashEntry, Ramp, Repayment, WireIn, WireOut};
+use crate::types::{CashEntry, Ramp, Repayment, WireIn, WireOut, YieldSchedule};
 
 #[contracttype]
 pub enum DataKey {
@@ -35,6 +35,9 @@ pub enum DataKey {
     CashEntry(u32),
     Repayment(u32, u32),
     RefHash(BytesN<32>),
+    YieldSchedule,
+    /// The epoch a repayment's interest was booked in as vault yield.
+    YieldEpoch(u32, u32),
 }
 
 // ################## GENERIC HELPERS ##################
@@ -199,6 +202,37 @@ pub fn current_window_cumulative_mint(e: &Env) -> i128 {
     } else {
         0
     }
+}
+
+// ################## YIELD ##################
+
+pub fn yield_schedule(e: &Env) -> YieldSchedule {
+    e.storage()
+        .instance()
+        .get(&DataKey::YieldSchedule)
+        .unwrap_or(YieldSchedule {
+            epoch: 0,
+            accruing: 0,
+            vesting: 0,
+            released: 0,
+        })
+}
+pub fn set_yield_schedule(e: &Env, v: &YieldSchedule) {
+    instance_set(e, &DataKey::YieldSchedule, v);
+}
+
+/// `None` for a repayment whose interest was not booked as vault yield: a
+/// carved-out loan's, or one recorded before vesting existed (minted to the
+/// vault in full at once).
+pub fn yield_epoch(e: &Env, loan_id: u32, repayment_id: u32) -> Option<u64> {
+    let key = DataKey::YieldEpoch(loan_id, repayment_id);
+    e.storage()
+        .persistent()
+        .get(&key)
+        .inspect(|_| extend_persistent(e, &key))
+}
+pub fn set_yield_epoch(e: &Env, loan_id: u32, repayment_id: u32, epoch: u64) {
+    persistent_set(e, &DataKey::YieldEpoch(loan_id, repayment_id), &epoch);
 }
 
 // ################## RECORDS ##################

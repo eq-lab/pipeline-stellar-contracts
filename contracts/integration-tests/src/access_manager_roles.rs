@@ -279,6 +279,7 @@ fn setup<'a>() -> Setup<'a> {
             into_symbol(&env, "record_expense"),
             into_symbol(&env, "record_correction"),
             into_symbol(&env, "correct_vault_mint"),
+            into_symbol(&env, "cancel_yield"),
             into_symbol(&env, "set_treasury"),
             into_symbol(&env, "set_custodians"),
             into_symbol(&env, "increase_tx_limit"),

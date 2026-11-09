@@ -21,7 +21,7 @@ pub use error::MinterError;
 pub use interface::RepaymentData;
 pub use types::{
     AddressesConfig, CashEntry, CashReason, PoolState, Ramp, RampDirection, RateLimitConfig,
-    Repayment, WireIn, WireInStatus, WireOut, WireOutStatus,
+    Repayment, WireIn, WireInStatus, WireOut, WireOutStatus, YieldSchedule,
 };
 
 use external as ext;
@@ -29,6 +29,17 @@ use storage as store;
 
 #[cfg(test)]
 mod test;
+
+/// Yield for the vault booked during one epoch is minted into it linearly
+/// over the next, so the share price never jumps. Epoch `n` is
+/// `[n × YIELD_EPOCH, (n + 1) × YIELD_EPOCH)` in ledger time. Fixed for good:
+/// changing it renumbers the epochs under a live schedule.
+pub const YIELD_EPOCH: u64 = 30 * 86_400;
+
+/// The part of an epoch's `vesting` minted `elapsed` seconds into it.
+fn vested(vesting: i128, elapsed: u64) -> i128 {
+    vesting * i128::from(elapsed) / i128::from(YIELD_EPOCH)
+}
 
 fn to_i128(e: &Env, amount: u128) -> i128 {
     i128::try_from(amount).unwrap_or_else(|_| panic_with_error!(e, MinterError::AmountOverflow))
@@ -279,10 +290,10 @@ impl Minter {
         .publish(e);
     }
 
-    /// Books a loan repayment: the cash, the registry record, and the PLUSD
-    /// for the interest (to the vault, or to the Pocket for a carved-out loan)
-    /// and for the fees (staked into the vault for the treasury). Returns the
-    /// registry's repayment id.
+    /// Books a loan repayment: the cash, the registry record, the interest
+    /// (yield vesting into the vault over the next epoch, or PLUSD minted to
+    /// the Pocket for a carved-out loan) and the PLUSD for the fees (staked
+    /// into the vault for the treasury). Returns the registry's repayment id.
     #[when_not_paused]
     pub fn repay(
         e: &Env,
@@ -320,7 +331,8 @@ impl Minter {
             ext::pocket_release(e, loan_id, principal, interest)
         } else {
             if interest > 0 {
-                ext::plusd_mint(e, &store::staked_plusd(e), interest);
+                let epoch = Self::book_yield(e, interest);
+                store::set_yield_epoch(e, loan_id, repayment_id, epoch);
             }
             principal
         };
@@ -362,7 +374,8 @@ impl Minter {
     }
 
     /// Undoes a `repay`: the cash, the registry record, the treasury's fee
-    /// shares, and the interest PLUSD.
+    /// shares, and the interest (the part still vesting is dropped, only what
+    /// reached the vault is pulled back).
     #[only_owner]
     pub fn reverse_repay(e: &Env, loan_id: u32, repayment_id: u32, ref_hash: BytesN<32>) {
         extend_instance(e);
@@ -375,6 +388,7 @@ impl Minter {
         let repayment = ext::registry_unrecord_payment(e, loan_id, repayment_id);
 
         if rec.fee_shares > 0 {
+            Self::release(e);
             let assets = ext::vault_burn_shares(e, &store::treasury(e), rec.fee_shares);
             if assets > 0 {
                 ext::plusd_burn(e, assets);
@@ -391,7 +405,12 @@ impl Minter {
         if rec.carved_out {
             ext::pocket_unrelease(e, loan_id, rec.principal, rec.interest_minted);
         } else {
-            Self::absorb(e, rec.interest_minted);
+            let minted = match store::yield_epoch(e, loan_id, repayment_id) {
+                Some(epoch) => Self::unbook_yield(e, rec.interest_minted, epoch),
+                // Recorded before vesting: minted into the vault in full.
+                None => rec.interest_minted,
+            };
+            Self::absorb(e, minted);
         }
         ext::factory_sync_debt(e, loan_id);
 
@@ -573,7 +592,8 @@ impl Minter {
 
     // ################## CASH ##################
 
-    /// Bank interest: books `delta` and mints it into the vault.
+    /// Bank interest: books `delta` as cash and as yield vesting into the
+    /// vault over the next epoch.
     #[when_not_paused]
     pub fn record_income(
         e: &Env,
@@ -588,7 +608,7 @@ impl Minter {
         Self::consume_mint_ref(e, &ref_hash);
         Self::apply_budget(e, delta);
         Self::add_bank_cash(e, delta);
-        ext::plusd_mint(e, &store::staked_plusd(e), delta);
+        Self::book_yield(e, delta);
         Self::record_cash(e, CashReason::Income, delta, value_date, ref_hash);
     }
 
@@ -644,6 +664,36 @@ impl Minter {
         Self::consume_ref(e, &ref_hash);
         Self::absorb(e, amount);
         event::MintCorrected { amount, ref_hash }.publish(e);
+    }
+
+    // ################## YIELD ##################
+
+    /// Mints into the vault the yield vested since the last release. Callable
+    /// by anyone. Returns what was minted.
+    #[when_not_paused]
+    pub fn release_yield(e: &Env) -> i128 {
+        extend_instance(e);
+        Self::release(e)
+    }
+
+    /// Takes back `amount` of yield booked in `epoch` (a mistaken
+    /// `record_income`): the part not minted yet is dropped, the part minted
+    /// is pulled from the vault and burned. `bank_cash` is left to
+    /// `record_correction`.
+    #[only_owner]
+    pub fn cancel_yield(e: &Env, amount: i128, epoch: u64, ref_hash: BytesN<32>) {
+        extend_instance(e);
+        require_positive(e, amount);
+        Self::consume_ref(e, &ref_hash);
+        let minted = Self::unbook_yield(e, amount, epoch);
+        Self::absorb(e, minted);
+        event::YieldCancelled {
+            epoch,
+            amount,
+            minted,
+            ref_hash,
+        }
+        .publish(e);
     }
 
     // ################## ADMIN ##################
@@ -783,6 +833,28 @@ impl Minter {
         store::ref_seen(e, &ref_hash)
     }
 
+    /// The yield schedule as `release_yield` would leave it now.
+    pub fn yield_schedule(e: &Env) -> YieldSchedule {
+        Self::yield_now(e).0
+    }
+
+    /// What `release_yield` would mint now.
+    pub fn releasable_yield(e: &Env) -> i128 {
+        Self::yield_now(e).1
+    }
+
+    /// Yield booked (and in `bank_cash`) but not minted into the vault yet.
+    pub fn pending_yield(e: &Env) -> i128 {
+        let (schedule, due) = Self::yield_now(e);
+        schedule.accruing + schedule.vesting - schedule.released + due
+    }
+
+    /// The epoch a repayment's interest was booked in as vault yield; `None`
+    /// if it wasn't (carved out, or recorded before vesting).
+    pub fn repayment_yield_epoch(e: &Env, loan_id: u32, repayment_id: u32) -> Option<u64> {
+        store::yield_epoch(e, loan_id, repayment_id)
+    }
+
     /// Custodian USDC (a failed read counts 0) + `bank_cash` + `in_flight` +
     /// the registry's outstanding.
     pub fn total_assets(e: &Env) -> i128 {
@@ -802,6 +874,7 @@ impl Minter {
             outstanding_total,
             unabsorbed_total: store::unabsorbed_total(e)
                 + to_i128(e, ext::registry_unabsorbed_total(e)),
+            pending_yield: Self::pending_yield(e),
             total_assets: custody_total + bank_cash + in_flight + outstanding_total,
         }
     }
@@ -862,6 +935,7 @@ impl Minter {
     }
 
     /// Counts `amount` of newly minted PLUSD against the tx / window budget.
+    /// Vault yield counts when booked, not as `release` mints it.
     fn apply_budget(e: &Env, amount: i128) {
         if store::tx_limit(e) < amount {
             panic_with_error!(e, MinterError::ExceedsTxLimit);
@@ -880,20 +954,23 @@ impl Minter {
     }
 
     /// The receiver must hold an authorized PLUSD trustline; then stakes
-    /// `amount` of this contract's PLUSD for it. Returns the shares.
+    /// `amount` of this contract's PLUSD for it, after the vested yield (so
+    /// the new shares don't share in it). Returns the shares.
     fn stake_for(e: &Env, receiver: &Address, amount: i128) -> i128 {
         if !ext::plusd_authorized(e, receiver) {
             panic_with_error!(e, MinterError::ReceiverNotAuthorized);
         }
+        Self::release(e);
         ext::vault_deposit(e, amount, receiver)
     }
 
-    /// Pulls up to `amount` from the vault and burns it; what the vault
-    /// couldn't cover is counted in `unabsorbed_total`.
+    /// Pulls up to `amount` from the vault (after the vested yield) and burns
+    /// it; what the vault couldn't cover is counted in `unabsorbed_total`.
     fn absorb(e: &Env, amount: i128) {
         if amount <= 0 {
             return;
         }
+        Self::release(e);
         let pulled = ext::vault_pull(e, amount);
         if !(0..=amount).contains(&pulled) {
             panic_with_error!(e, MinterError::PulledMoreThanRequested);
@@ -907,6 +984,98 @@ impl Minter {
             pulled,
         }
         .publish(e);
+    }
+
+    /// The current epoch, and the seconds elapsed in it.
+    fn epoch_now(e: &Env) -> (u64, u64) {
+        let now = e.ledger().timestamp();
+        (now / YIELD_EPOCH, now % YIELD_EPOCH)
+    }
+
+    /// The yield schedule brought up to now, and what that makes due for
+    /// minting into the vault. Stores nothing: `release` does.
+    fn yield_now(e: &Env) -> (YieldSchedule, i128) {
+        let (epoch, elapsed) = Self::epoch_now(e);
+        let mut schedule = store::yield_schedule(e);
+        let mut due = 0;
+        if epoch > schedule.epoch {
+            // What was vesting has finished. What was accruing vests now, or
+            // has finished too if a whole epoch passed since. Nothing was
+            // booked after `schedule.epoch`: `book_yield` releases first, so
+            // a booking would have brought the schedule up to its own epoch.
+            due += schedule.vesting - schedule.released;
+            if epoch == schedule.epoch + 1 {
+                schedule.vesting = schedule.accruing;
+            } else {
+                due += schedule.accruing;
+                schedule.vesting = 0;
+            }
+            schedule.accruing = 0;
+            schedule.released = 0;
+            schedule.epoch = epoch;
+        }
+        let released = vested(schedule.vesting, elapsed);
+        due += released - schedule.released;
+        schedule.released = released;
+        (schedule, due)
+    }
+
+    /// Mints into the vault the yield vested since the last release. Runs
+    /// before anything that prices vault shares or takes from the vault.
+    /// Returns what it minted.
+    fn release(e: &Env) -> i128 {
+        let (schedule, due) = Self::yield_now(e);
+        store::set_yield_schedule(e, &schedule);
+        if due > 0 {
+            ext::plusd_mint(e, &store::staked_plusd(e), due);
+            event::YieldReleased { amount: due }.publish(e);
+        }
+        due
+    }
+
+    /// Books `amount` (already counted against the mint budget) as yield to
+    /// mint into the vault over the next epoch. Returns the epoch it was
+    /// booked in. Releases first, so `accruing` only ever holds yield booked
+    /// in `schedule.epoch`.
+    fn book_yield(e: &Env, amount: i128) -> u64 {
+        Self::release(e);
+        let mut schedule = store::yield_schedule(e);
+        schedule.accruing += amount;
+        store::set_yield_schedule(e, &schedule);
+        event::YieldBooked {
+            epoch: schedule.epoch,
+            amount,
+        }
+        .publish(e);
+        schedule.epoch
+    }
+
+    /// Takes `amount` booked in epoch `booked` back out of the schedule.
+    /// Returns the part of it already minted into the vault, for the caller
+    /// to `absorb`.
+    fn unbook_yield(e: &Env, amount: i128, booked: u64) -> i128 {
+        Self::release(e);
+        let (_, elapsed) = Self::epoch_now(e);
+        let mut schedule = store::yield_schedule(e);
+        let minted = match schedule.epoch.checked_sub(booked) {
+            Some(0) if amount <= schedule.accruing => {
+                schedule.accruing -= amount;
+                0
+            }
+            Some(1) if amount <= schedule.vesting => {
+                // Every amount in an epoch has vested the same fraction.
+                schedule.vesting -= amount;
+                let released = vested(schedule.vesting, elapsed);
+                let minted = schedule.released - released;
+                schedule.released = released;
+                minted
+            }
+            // Fully minted.
+            Some(2..) => amount,
+            _ => panic_with_error!(e, MinterError::ExceedsBookedYield),
+        };
+        store::set_yield_schedule(e, &schedule);
+        minted
     }
 
     fn custody(e: &Env) -> (Vec<(Address, i128)>, bool) {

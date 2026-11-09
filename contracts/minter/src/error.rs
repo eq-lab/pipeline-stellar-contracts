@@ -53,4 +53,7 @@ pub enum MinterError {
     /// A call that mints PLUSD was given the zero `ref_hash`, which would
     /// skip the replay check.
     MissingRef = 28,
+    /// More yield taken back from an epoch than was booked in it (or the
+    /// epoch is still to come).
+    ExceedsBookedYield = 29,
 }

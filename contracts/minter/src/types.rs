@@ -132,7 +132,8 @@ pub struct Repayment {
     pub cash: i128,
     /// Principal repaid; for a carved-out loan, what the Pocket released.
     pub principal: i128,
-    /// Senior interest minted (to the vault, or to the Pocket if carved out).
+    /// Senior interest: minted to the Pocket if carved out, else booked as
+    /// yield for the vault (in the epoch kept under `YieldEpoch`).
     pub interest_minted: i128,
     /// Vault shares minted to the treasury for the fees.
     pub fee_shares: i128,
@@ -140,6 +141,22 @@ pub struct Repayment {
     /// Zero = not a sale.
     pub sale_id: u32,
     pub reversed: bool,
+}
+
+/// Yield for the vault that is booked but not yet fully minted into it. What
+/// is booked during an epoch (see `YIELD_EPOCH`) is minted into the vault
+/// linearly over the next one.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct YieldSchedule {
+    /// The epoch the fields below are as of.
+    pub epoch: u64,
+    /// Booked during `epoch`; vests over `epoch + 1`.
+    pub accruing: i128,
+    /// Booked during `epoch - 1`; vesting over `epoch`.
+    pub vesting: i128,
+    /// The part of `vesting` already minted.
+    pub released: i128,
 }
 
 #[contracttype]
@@ -152,5 +169,8 @@ pub struct PoolState {
     pub outstanding_total: i128,
     /// The loan registry's plus this contract's.
     pub unabsorbed_total: i128,
+    /// Yield in `bank_cash` not minted into the vault yet: PLUSD supply plus
+    /// this is `total_assets`.
+    pub pending_yield: i128,
     pub total_assets: i128,
 }
