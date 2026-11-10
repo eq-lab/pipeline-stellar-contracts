@@ -486,6 +486,11 @@ fn carve_out(s: &Setup, loan_id: u32) {
     assert!(s.registry.loan_money(&loan_id).carved_out);
 }
 
+/// Moves the ledger to `elapsed` seconds into yield epoch `epoch`.
+fn at_epoch(s: &Setup, epoch: u64, elapsed: u64) {
+    s.env.ledger().set_timestamp(epoch * YIELD_EPOCH + elapsed);
+}
+
 fn do_repay(s: &Setup, loan_id: u32, ref_n: u8) -> u32 {
     s.minter.repay(
         &s.mint_caller,
@@ -960,7 +965,7 @@ fn reverse_disburse_reverses_that_entry_on_the_registry_not_the_latest() {
 }
 
 #[test]
-fn repay_a_live_loan_mints_interest_to_the_vault_and_fee_shares_to_treasury() {
+fn repay_a_live_loan_books_interest_as_yield_and_stakes_fee_shares_for_treasury() {
     let s = setup();
     let loan_id = loan_ready_to_repay(&s);
     let vault_before = s.plusd.balance(&s.vault_addr);
@@ -969,8 +974,14 @@ fn repay_a_live_loan_mints_interest_to_the_vault_and_fee_shares_to_treasury() {
     let repayment_id = do_repay(&s, loan_id, 3);
 
     assert_eq!(s.minter.bank_cash(), bank_before + 100_000_000);
-    // 50M interest donated to the vault, 6M fees staked for the treasury.
-    assert_eq!(s.plusd.balance(&s.vault_addr), vault_before + 56_000_000);
+    // 6M fees staked for the treasury now; the 50M interest vests into the
+    // vault over the next epoch.
+    assert_eq!(s.plusd.balance(&s.vault_addr), vault_before + 6_000_000);
+    assert_eq!(s.minter.pending_yield(), 50_000_000);
+    assert_eq!(
+        s.minter.repayment_yield_epoch(&loan_id, &repayment_id),
+        Some(YEAR / YIELD_EPOCH)
+    );
     assert_eq!(s.vault.shares(&s.treasury), 6_000_000);
     assert_eq!(s.plusd.balance(&s.minter.address), 0);
     assert_eq!(
@@ -988,6 +999,12 @@ fn repay_a_live_loan_mints_interest_to_the_vault_and_fee_shares_to_treasury() {
         ),
         (100_000_000, 50_000_000, 6_000_000, false)
     );
+
+    // Two epochs on, all of it has reached the vault.
+    s.env.ledger().set_timestamp(YEAR + 2 * YIELD_EPOCH);
+    assert_eq!(s.minter.release_yield(), 50_000_000);
+    assert_eq!(s.plusd.balance(&s.vault_addr), vault_before + 56_000_000);
+    assert_eq!(s.minter.pending_yield(), 0);
 }
 
 #[test]
@@ -997,11 +1014,16 @@ fn repay_a_carved_out_loan_mints_interest_to_the_pocket() {
     carve_out(&s, loan_id);
     let vault_before = s.plusd.balance(&s.vault_addr);
 
-    do_repay(&s, loan_id, 3);
+    let repayment_id = do_repay(&s, loan_id, 3);
 
     assert_eq!(s.plusd.balance(&s.pocket.address), 50_000_000);
     assert_eq!(s.pocket.released(&loan_id), Some((44_000_000, 50_000_000)));
     assert_eq!(s.plusd.balance(&s.vault_addr), vault_before + 6_000_000);
+    assert_eq!(s.minter.pending_yield(), 0);
+    assert_eq!(
+        s.minter.repayment_yield_epoch(&loan_id, &repayment_id),
+        None
+    );
 }
 
 #[test]
@@ -1144,7 +1166,10 @@ fn reverse_repay_counts_what_the_vault_could_not_cover() {
     let s = setup();
     let loan_id = loan_ready_to_repay(&s);
     let repayment_id = do_repay(&s, loan_id, 3);
-    // The vault pays out everything but 20M before the reversal.
+    // The interest has all reached the vault...
+    s.env.ledger().set_timestamp(YEAR + 2 * YIELD_EPOCH);
+    s.minter.release_yield();
+    // ...which pays out everything but 20M before the reversal.
     let vault_balance = s.plusd.balance(&s.vault_addr);
     s.minter
         .correct_vault_mint(&(vault_balance - 20_000_000), &h(&s.env, 6));
@@ -1386,12 +1411,13 @@ fn close_ramp_rejects_more_than_the_ramp_amount() {
 // ################## CASH ##################
 
 #[test]
-fn record_income_mints_into_the_vault() {
+fn record_income_books_yield_for_the_vault() {
     let s = setup();
     s.minter
         .record_income(&s.mint_caller, &700, &0, &h(&s.env, 1));
     assert_eq!(s.minter.bank_cash(), 700);
-    assert_eq!(s.plusd.balance(&s.vault_addr), 700);
+    assert_eq!(s.plusd.balance(&s.vault_addr), 0);
+    assert_eq!(s.minter.pending_yield(), 700);
     assert_eq!(s.minter.cash_entry(&0).reason, CashReason::Income);
 }
 
@@ -1419,6 +1445,8 @@ fn absorbing_more_than_the_vault_holds_is_tracked_as_unabsorbed() {
     wire_in_lp(&s, 100, 1);
     s.minter
         .record_income(&s.mint_caller, &100, &0, &h(&s.env, 2));
+    at_epoch(&s, 2, 0);
+    s.minter.release_yield();
     // 200 of bank cash, 200 in the vault; pretend the vault lost 150.
     s.minter.correct_vault_mint(&150, &h(&s.env, 3));
     ops(
@@ -1504,6 +1532,162 @@ fn correct_vault_mint_pulls_and_burns() {
     assert_eq!(s.minter.bank_cash(), 500);
 }
 
+// ################## YIELD ##################
+
+#[test]
+fn yield_booked_in_an_epoch_vests_over_the_next() {
+    let s = setup();
+    let income = |amount: i128, ref_n: u8| {
+        s.minter
+            .record_income(&s.mint_caller, &amount, &0, &h(&s.env, ref_n));
+    };
+    let vault = || s.plusd.balance(&s.vault_addr);
+
+    // Epoch 0 books 300 and 600: none of it reaches the vault during it.
+    s.env.ledger().set_timestamp(5 * DAY);
+    income(300, 1);
+    s.env.ledger().set_timestamp(20 * DAY);
+    income(600, 2);
+    at_epoch(&s, 0, YIELD_EPOCH - 1);
+    assert_eq!(s.minter.release_yield(), 0);
+    assert_eq!(s.minter.pending_yield(), 900);
+    assert_eq!(s.minter.pool_state().pending_yield, 900);
+
+    // Epoch 1 mints both at 30 a day, and books another 900 for epoch 2
+    // (releasing what is due first).
+    s.env.ledger().set_timestamp(40 * DAY);
+    assert_eq!(s.minter.releasable_yield(), 300);
+    income(900, 3);
+    assert_eq!(vault(), 300);
+    s.env.ledger().set_timestamp(45 * DAY);
+    assert_eq!(s.minter.release_yield(), 150);
+    assert_eq!(vault(), 450);
+    assert_eq!(
+        s.minter.yield_schedule(),
+        YieldSchedule {
+            epoch: 1,
+            accruing: 900,
+            vesting: 900,
+            released: 450,
+        }
+    );
+
+    // Epoch 2 finishes the first 900, then mints the next.
+    s.env.ledger().set_timestamp(75 * DAY);
+    s.minter.release_yield();
+    assert_eq!(vault(), 1_350);
+    s.env.ledger().set_timestamp(90 * DAY);
+    s.minter.release_yield();
+    assert_eq!(vault(), 1_800);
+    assert_eq!(s.minter.pending_yield(), 0);
+    assert_eq!(s.minter.bank_cash(), 1_800);
+}
+
+#[test]
+fn release_yield_catches_up_after_a_gap() {
+    let s = setup();
+    s.minter
+        .record_income(&s.mint_caller, &300, &0, &h(&s.env, 1));
+    at_epoch(&s, 1, DAY);
+    // Booking releases the 10 due first.
+    s.minter
+        .record_income(&s.mint_caller, &600, &0, &h(&s.env, 2));
+    assert_eq!(s.plusd.balance(&s.vault_addr), 10);
+
+    // Nobody releases for two epochs: one call mints the rest of both.
+    at_epoch(&s, 3, 0);
+    assert_eq!(s.minter.releasable_yield(), 890);
+    assert_eq!(s.minter.release_yield(), 890);
+    assert_eq!(s.plusd.balance(&s.vault_addr), 900);
+    assert_eq!(s.minter.release_yield(), 0);
+}
+
+#[test]
+fn new_shares_are_priced_after_the_vested_yield() {
+    let s = setup_inner(true);
+    let vault = staked_pipeline_usd::StakedPipelineUSDClient::new(&s.env, &s.vault_addr);
+    let (first, _) = wire_in_lp(&s, 1_000, 1);
+    s.minter
+        .record_income(&s.mint_caller, &1_000, &0, &h(&s.env, 2));
+
+    // Half of the income is due: it goes in before the new LP's deposit, so
+    // the 1_500 buys 1_000 shares (1_500 × 1_001 / 1_501), not 1_500.
+    at_epoch(&s, 1, YIELD_EPOCH / 2);
+    let (second, _) = wire_in_lp(&s, 1_500, 3);
+    assert_eq!(vault.balance(&first), 1_000);
+    assert_eq!(vault.balance(&second), 1_000);
+    assert_eq!(s.plusd.balance(&s.vault_addr), 3_000);
+    assert_eq!(s.minter.releasable_yield(), 0);
+}
+
+#[test]
+fn reverse_repay_mid_vesting_pulls_back_only_what_was_minted() {
+    let s = setup();
+    let loan_id = loan_ready_to_repay(&s);
+    let vault_before = s.plusd.balance(&s.vault_addr);
+    // 50M of interest and 10M of income, booked in the same epoch.
+    let repayment_id = do_repay(&s, loan_id, 3);
+    s.minter
+        .record_income(&s.mint_caller, &10_000_000, &0, &h(&s.env, 4));
+    let epoch = YEAR / YIELD_EPOCH;
+    at_epoch(&s, epoch + 1, YIELD_EPOCH / 2);
+    assert_eq!(s.minter.release_yield(), 30_000_000);
+
+    ops(
+        &s,
+        "reverse_repay",
+        vec![
+            &s.env,
+            loan_id.into_val(&s.env),
+            repayment_id.into_val(&s.env),
+            h(&s.env, 5).into_val(&s.env),
+        ],
+    );
+
+    // The 25M of the interest in the vault is pulled back (with the 6M of
+    // fees), the other 25M is dropped; the income keeps vesting.
+    assert_eq!(s.plusd.balance(&s.vault_addr), vault_before + 5_000_000);
+    assert_eq!(s.minter.pending_yield(), 5_000_000);
+    assert_eq!(s.minter.unabsorbed_total(), 0);
+    at_epoch(&s, epoch + 2, 0);
+    s.minter.release_yield();
+    assert_eq!(s.plusd.balance(&s.vault_addr), vault_before + 10_000_000);
+}
+
+#[test]
+fn cancel_yield_takes_back_a_mistaken_income() {
+    let s = setup();
+    s.minter
+        .record_income(&s.mint_caller, &700, &0, &h(&s.env, 1));
+    s.minter
+        .record_income(&s.mint_caller, &300, &0, &h(&s.env, 2));
+    // More than epoch 0 booked, or an epoch still to come, is refused.
+    assert_eq!(
+        s.minter.try_cancel_yield(&1_001, &0, &h(&s.env, 3)),
+        Err(Ok(MinterError::ExceedsBookedYield.into()))
+    );
+    assert_eq!(
+        s.minter.try_cancel_yield(&1, &1, &h(&s.env, 3)),
+        Err(Ok(MinterError::ExceedsBookedYield.into()))
+    );
+
+    // Halfway through vesting: 350 of the 700 is in the vault and is burned,
+    // the other 350 is dropped. The 300 keeps vesting.
+    at_epoch(&s, 1, YIELD_EPOCH / 2);
+    s.minter.cancel_yield(&700, &0, &h(&s.env, 3));
+    assert_eq!(s.plusd.balance(&s.vault_addr), 150);
+    assert_eq!(s.minter.pending_yield(), 150);
+    // Cash is left to `record_correction`.
+    assert_eq!(s.minter.bank_cash(), 1_000);
+
+    // Once fully minted, cancelling pulls all of it from the vault.
+    at_epoch(&s, 3, 0);
+    s.minter.cancel_yield(&300, &0, &h(&s.env, 4));
+    assert_eq!(s.plusd.balance(&s.vault_addr), 0);
+    assert_eq!(s.minter.pending_yield(), 0);
+    assert_eq!(s.minter.unabsorbed_total(), 0);
+}
+
 // ################## VIEWS / PAUSE ##################
 
 #[test]
@@ -1565,6 +1749,10 @@ fn paused_minter_blocks_intake_but_not_reversals() {
     assert_eq!(
         s.minter
             .try_record_income(&s.mint_caller, &1, &0, &h(&s.env, 3)),
+        Err(Ok(PausableError::EnforcedPause.into()))
+    );
+    assert_eq!(
+        s.minter.try_release_yield(),
         Err(Ok(PausableError::EnforcedPause.into()))
     );
     ops(

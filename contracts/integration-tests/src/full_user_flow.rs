@@ -1,6 +1,7 @@
 //! End-to-end happy path: deposit USDC, claim PLUSD, stake, accrue yield,
 //! redeem, then withdraw back to USDC. Once each step settles, PLUSD supply
-//! equals the minter's `total_assets` (custody USDC + bank cash).
+//! plus the yield not yet minted equals the minter's `total_assets` (custody
+//! USDC + bank cash).
 
 use access_manager::{AccessManager, AccessManagerClient};
 use deposit_manager::{
@@ -8,13 +9,13 @@ use deposit_manager::{
 };
 use ed25519_dalek::{Signer, SigningKey};
 use loan_registry::LoanRegistry;
-use minter::{Minter, MinterClient, RateLimitConfig as MinterRateLimitConfig};
+use minter::{Minter, MinterClient, RateLimitConfig as MinterRateLimitConfig, YIELD_EPOCH};
 use staked_pipeline_usd::{StakedPipelineUSD, StakedPipelineUSDClient};
 use withdrawal_queue::{WithdrawalQueue, WithdrawalQueueClient};
 
 use soroban_sdk::{
     symbol_short,
-    testutils::{Address as _, IssuerFlags},
+    testutils::{Address as _, IssuerFlags, Ledger as _},
     token::{StellarAssetClient, TokenClient},
     vec, Address, BytesN, Env, IntoVal, String, Symbol,
 };
@@ -274,11 +275,14 @@ impl Setup<'_> {
         .iter()
         .map(|who| self.plusd_token.balance(who))
         .sum();
-        assert_eq!(supply, self.minter.total_assets());
+        assert_eq!(
+            supply + self.minter.pending_yield(),
+            self.minter.total_assets()
+        );
     }
 
-    /// Accrues `amount` of PLUSD yield onto the vault: the minter books it as
-    /// bank income and mints it into the vault.
+    /// Books `amount` of PLUSD yield for the vault as bank income; the minter
+    /// mints it into the vault over the next epoch.
     fn add_yield(&self, amount: i128) {
         let hash = BytesN::from_array(&self.env, &[1u8; 32]);
         self.minter.record_income(
@@ -324,6 +328,14 @@ fn full_user_flow() {
 
     let yield_amount = DEPOSIT / 2;
     s.add_yield(yield_amount);
+    assert_eq!(s.s_plusd.total_assets(), DEPOSIT);
+    s.assert_invariant();
+
+    // Two epochs on, all of it has vested into the vault.
+    s.env
+        .ledger()
+        .set_timestamp(s.env.ledger().timestamp() + 2 * YIELD_EPOCH);
+    assert_eq!(s.minter.release_yield(), yield_amount);
     let bumped_assets = DEPOSIT + yield_amount;
     assert_eq!(s.s_plusd.total_assets(), bumped_assets);
     assert_eq!(s.s_plusd.total_supply(), shares);
