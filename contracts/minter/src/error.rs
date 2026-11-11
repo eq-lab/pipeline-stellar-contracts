@@ -56,4 +56,12 @@ pub enum MinterError {
     /// More yield taken back from an epoch than was booked in it (or the
     /// epoch is still to come).
     ExceedsBookedYield = 29,
+    /// The repayment has no pending fee: it had none, or it was staked or
+    /// reversed.
+    NoPendingFee = 30,
+    /// The fee's `FEE_DELAY` hasn't passed yet.
+    FeeLocked = 31,
+    /// The repayment's fees are past `FEE_DELAY` (stakeable, or staked for
+    /// the treasury): it can no longer be reversed.
+    ReversalWindowClosed = 32,
 }

@@ -84,20 +84,6 @@ impl MockVault {
     pub fn carve_out(_e: &Env, _caller: Address, _loan_id: u32, amount: i128) -> i128 {
         amount
     }
-    pub fn burn_shares(e: &Env, _caller: Address, owner: Address, shares: i128) -> i128 {
-        let plusd = Self::query_asset(e);
-        let minter: Address = e
-            .storage()
-            .instance()
-            .get(&symbol_short!("minter"))
-            .unwrap();
-        let left = Self::shares(e, owner.clone()) - shares;
-        e.storage()
-            .persistent()
-            .set(&(symbol_short!("sh"), owner), &left);
-        TokenClient::new(e, &plusd).transfer(&e.current_contract_address(), &minter, &shares);
-        shares
-    }
 }
 
 #[contract]
@@ -449,6 +435,17 @@ fn repayment() -> RepaymentData {
         mgmt_fee: 1_000_000,
         perf_fee: 2_000_000,
         oet_alloc: 3_000_000,
+    }
+}
+
+/// `repayment()` without its 6M of fees.
+fn repayment_without_fees() -> RepaymentData {
+    RepaymentData {
+        offtaker_received: 94_000_000,
+        mgmt_fee: 0,
+        perf_fee: 0,
+        oet_alloc: 0,
+        ..repayment()
     }
 }
 
@@ -965,7 +962,7 @@ fn reverse_disburse_reverses_that_entry_on_the_registry_not_the_latest() {
 }
 
 #[test]
-fn repay_a_live_loan_books_interest_as_yield_and_stakes_fee_shares_for_treasury() {
+fn repay_a_live_loan_books_interest_as_yield_and_fees_as_pending() {
     let s = setup();
     let loan_id = loan_ready_to_repay(&s);
     let vault_before = s.plusd.balance(&s.vault_addr);
@@ -974,15 +971,24 @@ fn repay_a_live_loan_books_interest_as_yield_and_stakes_fee_shares_for_treasury(
     let repayment_id = do_repay(&s, loan_id, 3);
 
     assert_eq!(s.minter.bank_cash(), bank_before + 100_000_000);
-    // 6M fees staked for the treasury now; the 50M interest vests into the
-    // vault over the next epoch.
-    assert_eq!(s.plusd.balance(&s.vault_addr), vault_before + 6_000_000);
+    // Nothing reaches the vault yet: the 50M interest vests into it over the
+    // next epoch, the 6M fees wait `FEE_DELAY` to be staked for the treasury.
+    assert_eq!(s.plusd.balance(&s.vault_addr), vault_before);
     assert_eq!(s.minter.pending_yield(), 50_000_000);
     assert_eq!(
         s.minter.repayment_yield_epoch(&loan_id, &repayment_id),
         Some(YEAR / YIELD_EPOCH)
     );
-    assert_eq!(s.vault.shares(&s.treasury), 6_000_000);
+    assert_eq!(
+        s.minter.pending_fee(&loan_id, &repayment_id),
+        Some(PendingFee {
+            amount: 6_000_000,
+            unlocks_at: YEAR + FEE_DELAY
+        })
+    );
+    assert_eq!(s.minter.pending_fees(), 6_000_000);
+    assert_eq!(s.minter.pool_state().pending_fees, 6_000_000);
+    assert_eq!(s.vault.shares(&s.treasury), 0);
     assert_eq!(s.plusd.balance(&s.minter.address), 0);
     assert_eq!(
         s.registry.outstanding(&loan_id),
@@ -997,13 +1003,13 @@ fn repay_a_live_loan_books_interest_as_yield_and_stakes_fee_shares_for_treasury(
             rec.fee_shares,
             rec.carved_out
         ),
-        (100_000_000, 50_000_000, 6_000_000, false)
+        (100_000_000, 50_000_000, 0, false)
     );
 
-    // Two epochs on, all of it has reached the vault.
+    // Two epochs on, all of the interest has reached the vault.
     s.env.ledger().set_timestamp(YEAR + 2 * YIELD_EPOCH);
     assert_eq!(s.minter.release_yield(), 50_000_000);
-    assert_eq!(s.plusd.balance(&s.vault_addr), vault_before + 56_000_000);
+    assert_eq!(s.plusd.balance(&s.vault_addr), vault_before + 50_000_000);
     assert_eq!(s.minter.pending_yield(), 0);
 }
 
@@ -1018,7 +1024,8 @@ fn repay_a_carved_out_loan_mints_interest_to_the_pocket() {
 
     assert_eq!(s.plusd.balance(&s.pocket.address), 50_000_000);
     assert_eq!(s.pocket.released(&loan_id), Some((44_000_000, 50_000_000)));
-    assert_eq!(s.plusd.balance(&s.vault_addr), vault_before + 6_000_000);
+    assert_eq!(s.plusd.balance(&s.vault_addr), vault_before);
+    assert_eq!(s.minter.pending_fees(), 6_000_000);
     assert_eq!(s.minter.pending_yield(), 0);
     assert_eq!(
         s.minter.repayment_yield_epoch(&loan_id, &repayment_id),
@@ -1061,7 +1068,7 @@ fn repay_requires_the_mint_caller_role() {
 }
 
 #[test]
-fn reverse_repay_undoes_cash_interest_and_fees() {
+fn reverse_repay_undoes_cash_interest_and_pending_fees() {
     let s = setup();
     let loan_id = loan_ready_to_repay(&s);
     let vault_before = s.plusd.balance(&s.vault_addr);
@@ -1076,15 +1083,27 @@ fn reverse_repay_undoes_cash_interest_and_fees() {
             h(&s.env, 4).into_val(&s.env),
         ]
     };
+    // The last second of `FEE_DELAY`: some interest is in the vault by now,
+    // the fees are still pending.
+    s.env.ledger().set_timestamp(YEAR + FEE_DELAY - 1);
+    assert!(s.minter.release_yield() > 0);
     ops(&s, "reverse_repay", args());
 
     assert_eq!(s.minter.bank_cash(), bank_before);
     assert_eq!(s.plusd.balance(&s.vault_addr), vault_before);
     assert_eq!(s.vault.shares(&s.treasury), 0);
+    assert_eq!(s.minter.pending_fee(&loan_id, &repayment_id), None);
+    assert_eq!(s.minter.pending_fees(), 0);
+    assert_eq!(s.minter.pending_yield(), 0);
     assert_eq!(s.plusd.balance(&s.minter.address), 0);
     assert_eq!(s.registry.outstanding(&loan_id), SENIOR_TRANCHE);
     assert!(s.minter.repayment(&loan_id, &repayment_id).reversed);
     assert_eq!(s.minter.unabsorbed_total(), 0);
+    s.env.ledger().set_timestamp(YEAR + FEE_DELAY);
+    assert_eq!(
+        s.minter.try_stake_fee(&loan_id, &repayment_id),
+        Err(Ok(MinterError::NoPendingFee.into()))
+    );
     assert_eq!(
         ops_err(
             &s,
@@ -1101,42 +1120,106 @@ fn reverse_repay_undoes_cash_interest_and_fees() {
 }
 
 #[test]
-fn reverse_repay_against_the_real_vault() {
-    let s = setup_inner(true);
-    s.am.execute(
-        &s.vault_addr,
-        &Symbol::new(&s.env, "set_reporters"),
-        &vec![
-            &s.env,
-            s.registry.address.into_val(&s.env),
-            s.minter.address.into_val(&s.env),
-            s.pocket.address.into_val(&s.env),
-        ],
-        &s.admin,
+fn stake_fee_waits_for_the_delay_then_stakes_for_the_treasury() {
+    let s = setup();
+    let loan_id = loan_ready_to_repay(&s);
+    let repayment_id = do_repay(&s, loan_id, 3);
+
+    s.env.ledger().set_timestamp(YEAR + FEE_DELAY - 1);
+    assert_eq!(
+        s.minter.try_stake_fee(&loan_id, &repayment_id),
+        Err(Ok(MinterError::FeeLocked.into()))
     );
+
+    s.env.ledger().set_timestamp(YEAR + FEE_DELAY);
+    // What the vault holds once the interest vested so far is in.
+    let vault_before = s.plusd.balance(&s.vault_addr) + s.minter.releasable_yield();
+    assert_eq!(s.minter.stake_fee(&loan_id, &repayment_id), 6_000_000);
+    assert_eq!(s.plusd.balance(&s.vault_addr), vault_before + 6_000_000);
+    assert_eq!(s.vault.shares(&s.treasury), 6_000_000);
+    assert_eq!(
+        s.minter.repayment(&loan_id, &repayment_id).fee_shares,
+        6_000_000
+    );
+    assert_eq!(s.minter.pending_fee(&loan_id, &repayment_id), None);
+    assert_eq!(s.minter.pending_fees(), 0);
+    assert_eq!(s.plusd.balance(&s.minter.address), 0);
+    assert_eq!(
+        s.minter.try_stake_fee(&loan_id, &repayment_id),
+        Err(Ok(MinterError::NoPendingFee.into()))
+    );
+}
+
+#[test]
+fn stake_fee_against_the_real_vault() {
+    let s = setup_inner(true);
     let vault = staked_pipeline_usd::StakedPipelineUSDClient::new(&s.env, &s.vault_addr);
     let loan_id = loan_ready_to_repay(&s);
-    let vault_before = s.plusd.balance(&s.vault_addr);
-    let supply_before = vault.total_supply();
     let repayment_id = do_repay(&s, loan_id, 3);
-    assert!(vault.balance(&s.treasury) > 0);
-
-    ops(
-        &s,
-        "reverse_repay",
-        vec![
-            &s.env,
-            loan_id.into_val(&s.env),
-            repayment_id.into_val(&s.env),
-            h(&s.env, 4).into_val(&s.env),
-        ],
-    );
-
     assert_eq!(vault.balance(&s.treasury), 0);
-    assert_eq!(vault.total_supply(), supply_before);
-    assert_eq!(s.plusd.balance(&s.vault_addr), vault_before);
+
+    s.env.ledger().set_timestamp(YEAR + FEE_DELAY);
+    // Priced after the 8.75M of interest vested by then (5.25 days into its
+    // epoch): 6M × 1_000M / 1_008.75M.
+    let shares = s.minter.stake_fee(&loan_id, &repayment_id);
+    assert_eq!(shares, 5_947_955);
+    assert_eq!(vault.balance(&s.treasury), shares);
+    assert_eq!(
+        s.minter.repayment(&loan_id, &repayment_id).fee_shares,
+        shares
+    );
     assert_eq!(s.plusd.balance(&s.minter.address), 0);
-    assert_eq!(s.minter.unabsorbed_total(), 0);
+}
+
+#[test]
+fn reverse_repay_is_refused_once_the_fee_delay_passed() {
+    let s = setup();
+    let loan_id = loan_ready_to_repay(&s);
+    let repayment_id = do_repay(&s, loan_id, 3);
+    let reverse = || {
+        ops_err(
+            &s,
+            "reverse_repay",
+            vec![
+                &s.env,
+                loan_id.into_val(&s.env),
+                repayment_id.into_val(&s.env),
+                h(&s.env, 4).into_val(&s.env),
+            ],
+        )
+    };
+
+    // Refused as soon as the fee could be staked, whether or not it was.
+    s.env.ledger().set_timestamp(YEAR + FEE_DELAY);
+    assert_eq!(reverse(), err(MinterError::ReversalWindowClosed));
+    s.minter.stake_fee(&loan_id, &repayment_id);
+    assert_eq!(reverse(), err(MinterError::ReversalWindowClosed));
+    assert!(!s.minter.repayment(&loan_id, &repayment_id).reversed);
+}
+
+#[test]
+fn reverse_repay_refuses_fees_staked_before_the_delay_existed() {
+    let s = setup();
+    let loan_id = loan_ready_to_repay(&s);
+    let repayment_id = do_repay(&s, loan_id, 3);
+    // Such a repayment has fees on the registry and no pending fee.
+    s.env.as_contract(&s.minter.address, || {
+        crate::storage::remove_pending_fee(&s.env, loan_id, repayment_id)
+    });
+
+    assert_eq!(
+        ops_err(
+            &s,
+            "reverse_repay",
+            vec![
+                &s.env,
+                loan_id.into_val(&s.env),
+                repayment_id.into_val(&s.env),
+                h(&s.env, 4).into_val(&s.env),
+            ],
+        ),
+        err(MinterError::ReversalWindowClosed)
+    );
 }
 
 #[test]
@@ -1165,7 +1248,15 @@ fn reverse_repay_of_a_carved_out_loan_unreleases_the_pocket() {
 fn reverse_repay_counts_what_the_vault_could_not_cover() {
     let s = setup();
     let loan_id = loan_ready_to_repay(&s);
-    let repayment_id = do_repay(&s, loan_id, 3);
+    // Without fees: this reversal comes past `FEE_DELAY`.
+    let repayment_id = s.minter.repay(
+        &s.mint_caller,
+        &loan_id,
+        &repayment_without_fees(),
+        &0,
+        &h(&s.env, 3),
+        &0,
+    );
     // The interest has all reached the vault...
     s.env.ledger().set_timestamp(YEAR + 2 * YIELD_EPOCH);
     s.minter.release_yield();
@@ -1184,9 +1275,8 @@ fn reverse_repay_counts_what_the_vault_could_not_cover() {
             h(&s.env, 4).into_val(&s.env),
         ],
     );
-    // 6M of fee shares are burned first (20M left), then 50M interest is
-    // pulled from 14M: 36M unabsorbed.
-    assert_eq!(s.minter.unabsorbed_total() - before, 36_000_000);
+    // 50M of interest pulled from 20M: 30M unabsorbed.
+    assert_eq!(s.minter.unabsorbed_total() - before, 30_000_000);
 }
 
 // ################## WIRES OUT ##################
@@ -1625,8 +1715,16 @@ fn reverse_repay_mid_vesting_pulls_back_only_what_was_minted() {
     let s = setup();
     let loan_id = loan_ready_to_repay(&s);
     let vault_before = s.plusd.balance(&s.vault_addr);
-    // 50M of interest and 10M of income, booked in the same epoch.
-    let repayment_id = do_repay(&s, loan_id, 3);
+    // 50M of interest and 10M of income, booked in the same epoch. Without
+    // fees: this reversal comes past `FEE_DELAY`.
+    let repayment_id = s.minter.repay(
+        &s.mint_caller,
+        &loan_id,
+        &repayment_without_fees(),
+        &0,
+        &h(&s.env, 3),
+        &0,
+    );
     s.minter
         .record_income(&s.mint_caller, &10_000_000, &0, &h(&s.env, 4));
     let epoch = YEAR / YIELD_EPOCH;
@@ -1644,8 +1742,8 @@ fn reverse_repay_mid_vesting_pulls_back_only_what_was_minted() {
         ],
     );
 
-    // The 25M of the interest in the vault is pulled back (with the 6M of
-    // fees), the other 25M is dropped; the income keeps vesting.
+    // The 25M of the interest in the vault is pulled back, the other 25M is
+    // dropped; the income keeps vesting.
     assert_eq!(s.plusd.balance(&s.vault_addr), vault_before + 5_000_000);
     assert_eq!(s.minter.pending_yield(), 5_000_000);
     assert_eq!(s.minter.unabsorbed_total(), 0);
@@ -1753,6 +1851,10 @@ fn paused_minter_blocks_intake_but_not_reversals() {
     );
     assert_eq!(
         s.minter.try_release_yield(),
+        Err(Ok(PausableError::EnforcedPause.into()))
+    );
+    assert_eq!(
+        s.minter.try_stake_fee(&0, &0),
         Err(Ok(PausableError::EnforcedPause.into()))
     );
     ops(

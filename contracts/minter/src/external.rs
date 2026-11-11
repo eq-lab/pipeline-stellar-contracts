@@ -122,21 +122,6 @@ pub fn vault_pull(e: &Env, amount: i128) -> i128 {
     )
 }
 
-/// `sPLUSD.burn_shares(caller, owner, shares) -> assets`. Burns `owner`'s
-/// shares and moves the PLUSD they were worth to this contract.
-pub fn vault_burn_shares(e: &Env, owner: &Address, shares: i128) -> i128 {
-    e.invoke_contract(
-        &store::staked_plusd(e),
-        &Symbol::new(e, "burn_shares"),
-        vec![
-            e,
-            e.current_contract_address().into_val(e),
-            owner.into_val(e),
-            shares.into_val(e),
-        ],
-    )
-}
-
 // ################## LOAN REGISTRY ##################
 
 pub fn registry_disburse(e: &Env, loan_id: u32, amount: u128) {

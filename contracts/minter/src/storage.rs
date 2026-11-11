@@ -4,7 +4,7 @@ use soroban_sdk::{
 use ttl::extend_persistent;
 
 use crate::error::MinterError;
-use crate::types::{CashEntry, Ramp, Repayment, WireIn, WireOut, YieldSchedule};
+use crate::types::{CashEntry, PendingFee, Ramp, Repayment, WireIn, WireOut, YieldSchedule};
 
 #[contracttype]
 pub enum DataKey {
@@ -38,6 +38,10 @@ pub enum DataKey {
     YieldSchedule,
     /// The epoch a repayment's interest was booked in as vault yield.
     YieldEpoch(u32, u32),
+    /// Fees booked but not minted yet, over all repayments.
+    PendingFees,
+    /// A repayment's fees not minted yet.
+    PendingFee(u32, u32),
 }
 
 // ################## GENERIC HELPERS ##################
@@ -233,6 +237,33 @@ pub fn yield_epoch(e: &Env, loan_id: u32, repayment_id: u32) -> Option<u64> {
 }
 pub fn set_yield_epoch(e: &Env, loan_id: u32, repayment_id: u32, epoch: u64) {
     persistent_set(e, &DataKey::YieldEpoch(loan_id, repayment_id), &epoch);
+}
+
+// ################## FEES ##################
+
+pub fn pending_fees(e: &Env) -> i128 {
+    i128_or_zero(e, &DataKey::PendingFees)
+}
+pub fn set_pending_fees(e: &Env, v: i128) {
+    instance_set(e, &DataKey::PendingFees, &v);
+}
+
+/// `None` once staked or reversed, for a repayment without fees, and for one
+/// recorded before fees were delayed (staked at once).
+pub fn pending_fee(e: &Env, loan_id: u32, repayment_id: u32) -> Option<PendingFee> {
+    let key = DataKey::PendingFee(loan_id, repayment_id);
+    e.storage()
+        .persistent()
+        .get(&key)
+        .inspect(|_| extend_persistent(e, &key))
+}
+pub fn set_pending_fee(e: &Env, loan_id: u32, repayment_id: u32, v: &PendingFee) {
+    persistent_set(e, &DataKey::PendingFee(loan_id, repayment_id), v);
+}
+pub fn remove_pending_fee(e: &Env, loan_id: u32, repayment_id: u32) {
+    e.storage()
+        .persistent()
+        .remove(&DataKey::PendingFee(loan_id, repayment_id));
 }
 
 // ################## RECORDS ##################
