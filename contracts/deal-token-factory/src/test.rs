@@ -5,7 +5,7 @@ use access_manager::{AccessManager, AccessManagerClient};
 use loan_registry::{ImmutableLoanData, LoanRegistry, LoanRegistryClient, RepaymentData};
 use soroban_sdk::{
     contracttype,
-    testutils::{Address as _, IssuerFlags},
+    testutils::{Address as _, AuthorizedFunction, AuthorizedInvocation, IssuerFlags},
     token::TokenClient,
     vec, BytesN, IntoVal, MuxedAddress, String, TryFromVal,
 };
@@ -67,6 +67,16 @@ fn setup<'a>() -> Setup<'a> {
         DealTokenFactory,
         (am_addr.clone(), registry_addr.clone(), debt_issuer.clone()),
     );
+    // As `setup-access` wires it: `register_deal` is a TRUSTEE function, and
+    // the issuer, whose signature hands each SAC's admin over, is a trustee.
+    let trustee = Symbol::new(e, "TRUSTEE");
+    am.set_target_function_role(
+        &factory_addr,
+        &vec![e, Symbol::new(e, "register_deal")],
+        &trustee,
+        &admin,
+    );
+    am.grant_role(&trustee, &debt_issuer, &0, &admin);
 
     Setup {
         registry: LoanRegistryClient::new(e, &registry_addr),
@@ -121,21 +131,32 @@ fn deploy_debt_sac(s: &Setup, loan_id: u32) -> Address {
         .deploy()
 }
 
-/// What `new-deal` does off-chain: deploys the DEBT SAC and has the issuer
-/// hand its admin to the factory.
+/// Deploys the DEBT SAC and has the issuer hand its admin to the factory
+/// ahead of `register_deal`, in its own transaction.
 fn deploy_deal_asset(s: &Setup, loan_id: u32) {
     StellarAssetClient::new(&s.env, &deploy_debt_sac(s, loan_id)).set_admin(&s.factory.address);
 }
 
-fn register(s: &Setup, loan_id: u32) -> Deal {
+/// `register_deal` through the access-manager, called by `caller`.
+fn register_as(s: &Setup, loan_id: u32, caller: &Address) -> Deal {
     let e = &s.env;
-    Deal::try_from_val(e, &exec(s, "register_deal", vec![e, loan_id.into_val(e)])).unwrap()
+    let ret = s.am.execute(
+        &s.factory.address,
+        &Symbol::new(e, "register_deal"),
+        &vec![e, loan_id.into_val(e)],
+        caller,
+    );
+    Deal::try_from_val(e, &ret).unwrap()
+}
+
+/// `register_deal` called by the issuer, as `new-deal` does.
+fn register(s: &Setup, loan_id: u32) -> Deal {
+    register_as(s, loan_id, &s.debt_issuer)
 }
 
 /// A drawn loan with its deal registered.
 fn registered_loan(s: &Setup) -> (u32, Deal) {
     let loan_id = draw_loan(s);
-    deploy_deal_asset(s, loan_id);
     (loan_id, register(s, loan_id))
 }
 
@@ -175,7 +196,7 @@ fn codes_are_padded_to_four_digits_and_grow_past_them() {
         (10_000, "DEBT10000"),
         (MAX_LOAN_ID, "DEBT9999999"),
     ] {
-        deploy_deal_asset(&s, loan_id);
+        deploy_debt_sac(&s, loan_id);
         assert_eq!(
             TokenClient::new(e, &s.factory.debt_address(&loan_id)).symbol(),
             String::from_str(e, debt)
@@ -184,20 +205,100 @@ fn codes_are_padded_to_four_digits_and_grow_past_them() {
 }
 
 #[test]
-fn register_deal_rejections() {
+fn register_deal_deploys_the_sac_and_takes_its_admin() {
     let s = setup();
     let e = &s.env;
-    let try_register = |loan_id: u32| {
-        s.am.try_execute(
+    let loan_id = draw_loan(&s);
+    let debt = s.factory.debt_address(&loan_id);
+    assert!(!debt.exists());
+
+    let deal = register(&s, loan_id);
+    // One issuer signature, on the access-manager call, covers the handover.
+    let args: soroban_sdk::Vec<soroban_sdk::Val> = vec![e, loan_id.into_val(e)];
+    assert_eq!(
+        e.auths(),
+        std::vec![(
+            s.debt_issuer.clone(),
+            AuthorizedInvocation {
+                function: AuthorizedFunction::Contract((
+                    s.am.address.clone(),
+                    Symbol::new(e, "execute"),
+                    (
+                        s.factory.address.clone(),
+                        Symbol::new(e, "register_deal"),
+                        args,
+                        s.debt_issuer.clone(),
+                    )
+                        .into_val(e),
+                )),
+                sub_invocations: std::vec![AuthorizedInvocation {
+                    function: AuthorizedFunction::Contract((
+                        debt.clone(),
+                        Symbol::new(e, "set_admin"),
+                        (s.factory.address.clone(),).into_val(e),
+                    )),
+                    sub_invocations: std::vec![],
+                }],
+            },
+        )]
+    );
+    assert_eq!(deal.debt, debt);
+    assert_eq!(StellarAssetClient::new(e, &debt).admin(), s.factory.address);
+}
+
+/// Deployment is permissionless: a SAC someone deployed first is adopted.
+#[test]
+fn register_deal_adopts_a_deployed_sac() {
+    let s = setup();
+    let loan_id = draw_loan(&s);
+    let sac = deploy_debt_sac(&s, loan_id);
+
+    assert_eq!(register(&s, loan_id).debt, sac);
+    assert_eq!(
+        StellarAssetClient::new(&s.env, &sac).admin(),
+        s.factory.address
+    );
+}
+
+/// Another trustee needs the issuer's own signature on a fresh SAC's
+/// handover, and none for a SAC the issuer already handed over.
+#[test]
+fn register_deal_by_another_trustee() {
+    let s = setup();
+    let e = &s.env;
+    let trustee = Address::generate(e);
+    s.am.grant_role(&Symbol::new(e, "TRUSTEE"), &trustee, &0, &s.admin);
+
+    let loan_id = draw_loan(&s);
+    assert!(s
+        .am
+        .try_execute(
             &s.factory.address,
             &Symbol::new(e, "register_deal"),
             &vec![e, loan_id.into_val(e)],
-            &s.admin,
+            &trustee,
         )
-    };
+        .is_err());
+    assert!(!s.factory.debt_address(&loan_id).exists());
+    deploy_deal_asset(&s, loan_id);
+    register_as(&s, loan_id, &trustee);
 
-    // The loan must exist, even with its SACs in place.
-    deploy_deal_asset(&s, 0);
+    // The issuer signs the nested `set_admin` separately.
+    e.mock_all_auths_allowing_non_root_auth();
+    let loan_id = draw_loan(&s);
+    register_as(&s, loan_id, &trustee);
+    assert_eq!(
+        StellarAssetClient::new(e, &s.factory.debt_address(&loan_id)).admin(),
+        s.factory.address
+    );
+}
+
+#[test]
+fn register_deal_rejections() {
+    let s = setup();
+    let e = &s.env;
+
+    // The loan must exist.
     assert_eq!(
         s.factory.try_register_deal(&0).err(),
         Some(Ok(
@@ -205,18 +306,16 @@ fn register_deal_rejections() {
         ))
     );
 
-    // SAC not deployed / admin not handed over yet (loan 0 has its SAC).
-    draw_loan(&s);
+    // The issuer handed the SAC's admin elsewhere.
     let loan_id = draw_loan(&s);
-    assert!(try_register(loan_id).is_err());
-    let sac = deploy_debt_sac(&s, loan_id);
+    StellarAssetClient::new(e, &deploy_debt_sac(&s, loan_id)).set_admin(&Address::generate(e));
     assert_eq!(
         s.factory.try_register_deal(&loan_id),
         Err(Ok(DealTokenFactoryError::AdminNotFactory.into()))
     );
-    StellarAssetClient::new(e, &sac).set_admin(&s.factory.address);
-    register(&s, loan_id);
 
+    let loan_id = draw_loan(&s);
+    register(&s, loan_id);
     assert_eq!(
         s.factory.try_register_deal(&loan_id),
         Err(Ok(DealTokenFactoryError::AlreadyRegistered.into()))
@@ -241,7 +340,6 @@ fn register_deal_ignores_a_cargo_era_deal() {
     let s = setup();
     let e = &s.env;
     let loan_id = draw_loan(&s);
-    deploy_deal_asset(&s, loan_id);
     let old = CargoEraDeal {
         debt: s.factory.debt_address(&loan_id),
         cargo: Address::generate(e),
@@ -264,7 +362,6 @@ fn register_deal_ignores_a_cargo_era_deal() {
 fn register_deal_is_owner_only() {
     let s = setup();
     let loan_id = draw_loan(&s);
-    deploy_deal_asset(&s, loan_id);
     s.env.mock_auths(&[]);
     assert!(s.factory.try_register_deal(&loan_id).is_err());
 }

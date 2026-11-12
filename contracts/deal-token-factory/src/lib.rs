@@ -4,11 +4,14 @@
 //! (1 token = 1 USD of principal outstanding) is held by the loan's NFT owner,
 //! the capital wallet, frozen between syncs.
 //!
-//! The SAC is deployed off-chain (`new-deal`), and the issuer signs
-//! `set_admin(factory)` before `register_deal`.
+//! `register_deal` deploys the SAC (or adopts it: deployment is
+//! permissionless) and takes its admin from the issuer, who authorizes that
+//! `set_admin` as the access-manager caller.
 use soroban_sdk::{
     address_payload::AddressPayload,
-    contract, contractimpl, panic_with_error,
+    contract, contractimpl,
+    deploy::DeployerWithAsset,
+    panic_with_error,
     token::{StellarAssetClient, TokenClient},
     vec, Address, Bytes, BytesN, Env, IntoVal, Symbol,
 };
@@ -93,8 +96,11 @@ impl DealTokenFactory {
         store::set_debt_issuer(e, &debt_issuer);
     }
 
-    /// Registers the deal for `loan_id`: its `DEBT<nnnn>` SAC must already be
-    /// deployed with this contract as admin. The loan must exist. The capital
+    /// Registers the deal for `loan_id`. The loan must exist. Deploys its
+    /// `DEBT<nnnn>` SAC, or adopts it if already deployed (anyone can deploy
+    /// it first), and takes its admin from the issuer: the issuer authorizes
+    /// that `set_admin`, so it must be the access-manager caller. A SAC
+    /// already handed to this contract needs no issuer signature. The capital
     /// wallet's DEBT trustline is not needed yet (`sync_debt` fails until it
     /// exists).
     #[only_owner]
@@ -105,10 +111,20 @@ impl DealTokenFactory {
         if store::has_deal(e, loan_id) {
             panic_with_error!(e, DealTokenFactoryError::AlreadyRegistered);
         }
+        let issuer = store::debt_issuer(e);
+        let deployer = Self::debt_deployer(e, &issuer, loan_id);
         let deal = Deal {
-            debt: Self::debt_address(e, loan_id),
+            debt: deployer.deployed_address(),
         };
-        if StellarAssetClient::new(e, &deal.debt).admin() != e.current_contract_address() {
+        if !deal.debt.exists() {
+            deployer.deploy();
+        }
+        let sac = StellarAssetClient::new(e, &deal.debt);
+        let this = e.current_contract_address();
+        let admin = sac.admin();
+        if admin == issuer {
+            sac.set_admin(&this);
+        } else if admin != this {
             panic_with_error!(e, DealTokenFactoryError::AdminNotFactory);
         }
         store::set_deal(e, loan_id, &deal);
@@ -184,9 +200,7 @@ impl DealTokenFactory {
     /// The `DEBT<nnnn>` SAC address for `loan_id` under the current issuer,
     /// computable before it is deployed.
     pub fn debt_address(e: &Env, loan_id: u32) -> Address {
-        e.deployer()
-            .with_stellar_asset(asset_xdr(e, b"DEBT", &store::debt_issuer(e), loan_id))
-            .deployed_address()
+        Self::debt_deployer(e, &store::debt_issuer(e), loan_id).deployed_address()
     }
 
     pub fn deal(e: &Env, loan_id: u32) -> Deal {
@@ -202,6 +216,12 @@ impl DealTokenFactory {
     }
 
     // ################## INTERNAL ##################
+
+    /// The `DEBT<nnnn>` SAC deployer for `loan_id` under `issuer`.
+    fn debt_deployer(e: &Env, issuer: &Address, loan_id: u32) -> DeployerWithAsset {
+        e.deployer()
+            .with_stellar_asset(asset_xdr(e, b"DEBT", issuer, loan_id))
+    }
 
     /// The loan's outstanding, per the registry (which rejects unknown loans).
     fn outstanding(e: &Env, loan_id: u32) -> i128 {
