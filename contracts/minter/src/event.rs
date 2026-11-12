@@ -155,7 +155,8 @@ pub struct MintCorrected {
     pub ref_hash: BytesN<32>,
 }
 
-/// Yield booked to be minted into the vault over epoch `epoch + 1`.
+/// Yield booked and minted to the minter, to be released into the vault over
+/// epoch `epoch + 1`.
 ///
 /// * topics - `["yield_booked", epoch: u64]`
 #[contractevent]
@@ -166,7 +167,7 @@ pub struct YieldBooked {
     pub amount: i128,
 }
 
-/// Vested yield minted into the vault.
+/// Vested yield moved from the minter into the vault.
 ///
 /// * topics - `["yield_released"]`
 #[contractevent]
@@ -176,7 +177,7 @@ pub struct YieldReleased {
 }
 
 /// Yield booked in `epoch` taken back; `minted` of it had reached the vault
-/// and is absorbed.
+/// and is absorbed, the rest is burned from the minter.
 ///
 /// * topics - `["yield_cancelled", epoch: u64]`
 #[contractevent]
@@ -185,6 +186,8 @@ pub struct YieldCancelled {
     #[topic]
     pub epoch: u64,
     pub amount: i128,
+    /// The part already released into the vault. All of `amount` was minted
+    /// when booked; the name predates that.
     pub minted: i128,
     pub ref_hash: BytesN<32>,
 }

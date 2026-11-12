@@ -1,7 +1,6 @@
 //! End-to-end happy path: deposit USDC, claim PLUSD, stake, accrue yield,
 //! redeem, then withdraw back to USDC. Once each step settles, PLUSD supply
-//! plus the yield not yet minted equals the minter's `total_assets` (custody
-//! USDC + bank cash).
+//! equals the minter's `total_assets` (custody USDC + bank cash).
 
 use access_manager::{AccessManager, AccessManagerClient};
 use deposit_manager::{
@@ -236,6 +235,8 @@ fn setup<'a>() -> Setup<'a> {
         &0,
         &access_manager_admin,
     );
+    // The minter holds booked yield until it is released into the vault.
+    whitelist(&env, &access_manager, &plusd, &executor, &minter.address);
     // The custodian's USDC counts toward the minter's `total_assets`.
     access_manager.execute(
         &minter.address,
@@ -265,24 +266,26 @@ fn setup<'a>() -> Setup<'a> {
 }
 
 impl Setup<'_> {
-    /// Rule 1. Every PLUSD holder in this flow: the user, the vault, the queue.
+    /// Rule 1. Every PLUSD holder in this flow: the user, the vault, the
+    /// queue, and the minter (holding the yield not released yet).
     fn assert_invariant(&self) {
         let supply: i128 = [
             &self.user,
             &self.s_plusd.address,
             &self.withdrawal_queue.address,
+            &self.minter.address,
         ]
         .iter()
         .map(|who| self.plusd_token.balance(who))
         .sum();
         assert_eq!(
-            supply + self.minter.pending_yield() + self.minter.pending_fees(),
+            supply + self.minter.pending_fees(),
             self.minter.total_assets()
         );
     }
 
     /// Books `amount` of PLUSD yield for the vault as bank income; the minter
-    /// mints it into the vault over the next epoch.
+    /// releases it into the vault over the next epoch.
     fn add_yield(&self, amount: i128) {
         let hash = BytesN::from_array(&self.env, &[1u8; 32]);
         self.minter.record_income(

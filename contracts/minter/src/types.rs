@@ -144,9 +144,9 @@ pub struct Repayment {
     pub reversed: bool,
 }
 
-/// Yield for the vault that is booked but not yet fully minted into it. What
-/// is booked during an epoch (see `YIELD_EPOCH`) is minted into the vault
-/// linearly over the next one.
+/// Yield for the vault that is booked but not yet fully released into it.
+/// What is booked during an epoch (see `YIELD_EPOCH`) is minted to the minter
+/// then and released into the vault linearly over the next one.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct YieldSchedule {
@@ -156,7 +156,7 @@ pub struct YieldSchedule {
     pub accruing: i128,
     /// Booked during `epoch - 1`; vesting over `epoch`.
     pub vesting: i128,
-    /// The part of `vesting` already minted.
+    /// The part of `vesting` already released.
     pub released: i128,
 }
 
@@ -180,10 +180,11 @@ pub struct PoolState {
     pub outstanding_total: i128,
     /// The loan registry's plus this contract's.
     pub unabsorbed_total: i128,
-    /// Yield in `bank_cash` not minted into the vault yet.
+    /// Yield in `bank_cash` not released into the vault yet; minted already
+    /// and held by the minter.
     pub pending_yield: i128,
     /// Fees in `bank_cash` not minted yet (see `stake_fee`): PLUSD supply
-    /// plus this and `pending_yield` is `total_assets`.
+    /// plus this is `total_assets`.
     pub pending_fees: i128,
     pub total_assets: i128,
 }

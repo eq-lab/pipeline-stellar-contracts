@@ -733,7 +733,7 @@ setup-access:
     # require immediate execution, so CASH_REPORTER holders must have delay 0.
     map_role "$minter"     '["record_wire_in","repay","record_income"]'                            CASH_REPORTER
     map_role "$minter"     '["assign_wire_in","return_wire_in","disburse","settle_wire_out","cancel_wire_out","open_ramp","close_ramp","record_expense"]' TRUSTEE
-    map_role "$minter"     '["reverse_disburse","reverse_repay","record_correction","correct_vault_mint"]' RISK_COUNCIL
+    map_role "$minter"     '["reverse_disburse","reverse_repay","record_correction","correct_vault_mint","cancel_yield"]' RISK_COUNCIL
 
     # Already the AM's implicit default for an unmapped function (ADMIN is the
     # fallback role), but mapped explicitly so the access spec is legible from
