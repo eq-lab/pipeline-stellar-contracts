@@ -40,7 +40,7 @@ pub const YIELD_EPOCH: u64 = 30 * 86_400;
 /// be reversed; then `stake_fee` mints and stakes them for the treasury and
 /// the repayment is final. Staked fee shares can sit in a Pocket's default
 /// snapshot, where burning them would not take back their claim.
-pub const FEE_DELAY: u64 = 30 * 86_400;
+pub const FEE_DELAY: u64 = 14 * 86_400;
 
 /// The part of an epoch's `vesting` minted `elapsed` seconds into it.
 fn vested(vesting: i128, elapsed: u64) -> i128 {

@@ -1083,10 +1083,10 @@ fn reverse_repay_undoes_cash_interest_and_pending_fees() {
             h(&s.env, 4).into_val(&s.env),
         ]
     };
-    // The last second of `FEE_DELAY`: some interest is in the vault by now,
-    // the fees are still pending.
+    // The last second of `FEE_DELAY`: the fees are still pending, and the
+    // interest's epoch (24.75 days after the repayment) hasn't begun.
     s.env.ledger().set_timestamp(YEAR + FEE_DELAY - 1);
-    assert!(s.minter.release_yield() > 0);
+    assert_eq!(s.minter.releasable_yield(), 0);
     ops(&s, "reverse_repay", args());
 
     assert_eq!(s.minter.bank_cash(), bank_before);
@@ -1158,9 +1158,10 @@ fn stake_fee_against_the_real_vault() {
     let repayment_id = do_repay(&s, loan_id, 3);
     assert_eq!(vault.balance(&s.treasury), 0);
 
-    s.env.ledger().set_timestamp(YEAR + FEE_DELAY);
-    // Priced after the 8.75M of interest vested by then (5.25 days into its
-    // epoch): 6M × 1_000M / 1_008.75M.
+    // Staked late, 30 days after the repayment: priced after the 8.75M of
+    // interest vested by then (5.25 days into its epoch): 6M × 1_000M /
+    // 1_008.75M.
+    s.env.ledger().set_timestamp(YEAR + 30 * 86_400);
     let shares = s.minter.stake_fee(&loan_id, &repayment_id);
     assert_eq!(shares, 5_947_955);
     assert_eq!(vault.balance(&s.treasury), shares);
