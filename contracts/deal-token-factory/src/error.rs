@@ -14,8 +14,8 @@ pub enum DealTokenFactoryError {
     AlreadyRegistered = 3,
     /// The loan has no registered deal.
     NotRegistered = 4,
-    /// The DEBT SAC's admin is not this contract: the issuer has not signed
-    /// `set_admin(factory)` yet.
+    /// The DEBT SAC's admin is neither this contract nor the issuer: the
+    /// issuer handed it elsewhere, so this contract cannot take it.
     AdminNotFactory = 5,
     /// A mirrored amount did not fit in an `i128`.
     AmountOverflow = 6,

@@ -7,7 +7,7 @@
 //! `DEBT<nnnn>` follows the loan's outstanding through the minter's syncs.
 
 use access_manager::{AccessManager, AccessManagerClient};
-use deal_token_factory::{asset_xdr, DealTokenFactory, DealTokenFactoryClient};
+use deal_token_factory::{DealTokenFactory, DealTokenFactoryClient};
 use loan_registry::{
     ClosureReason, ImmutableLoanData, LoanRegistry, LoanRegistryClient, LoanStatus,
 };
@@ -215,6 +215,17 @@ fn setup<'a>() -> Setup<'a> {
     let admin_role: Symbol = s.am.admin_role();
     s.am.grant_role(&admin_role, &minter_addr, &0, &s.admin);
 
+    // `register_deal` is a TRUSTEE function; the DEBT issuer, which signs each
+    // SAC's admin handover, is a trustee.
+    let trustee = Symbol::new(e, "TRUSTEE");
+    s.am.set_target_function_role(
+        &factory_addr,
+        &vec![e, Symbol::new(e, "register_deal")],
+        &trustee,
+        &s.admin,
+    );
+    s.am.grant_role(&trustee, &s.debt_issuer, &0, &s.admin);
+
     s.exec(
         &pocket_addr,
         "set_reporters",
@@ -275,16 +286,12 @@ fn draw_and_disburse(s: &Setup, amount: i128) -> u32 {
         ),
     )
     .unwrap();
-    // `new-deal`: deploy DEBT, hand its admin to the factory, register.
-    let sac = e
-        .deployer()
-        .with_stellar_asset(asset_xdr(e, b"DEBT", &s.debt_issuer, loan_id))
-        .deploy();
-    StellarAssetClient::new(e, &sac).set_admin(&s.factory.address);
-    s.exec(
+    // `new-deal`: the issuer registers; the factory deploys DEBT and takes it.
+    s.am.execute(
         &s.factory.address,
-        "register_deal",
-        vec![e, loan_id.into_val(e)],
+        &Symbol::new(e, "register_deal"),
+        &vec![e, loan_id.into_val(e)],
+        &s.debt_issuer,
     );
     s.exec(
         &s.minter.address,

@@ -446,12 +446,12 @@ init-deal-issuers:
     submit stellar tx new set-options --set-required --set-revocable --set-clawback-enabled \
         --source-account "$key" --network "$NETWORK"
 
-# Create the deal token for a drawn loan: deploy the DEBT<nnnn> SAC (id
-# zero-padded to 4 digits), hand its admin to the factory, then
-# factory.register_deal (via AM). Each step is skipped if already done.
-# A trustee job: the DEBT issuer signs the admin handover and register_deal as AM
-# caller, so it must hold TRUSTEE. The issuer must be a local key name; otherwise
-# its holder runs this.
+# Create the deal token for a drawn loan: factory.register_deal (via AM) deploys
+# the DEBT<nnnn> SAC (id zero-padded to 4 digits) unless already deployed and
+# takes its admin from the issuer. Skipped if already registered.
+# A trustee job: the DEBT issuer is the AM caller, so its one signature covers
+# the SAC's set_admin, and it must hold TRUSTEE. The issuer must be a local key
+# name; otherwise its holder runs this.
 # Before the loan's first minter.disburse, the capital wallet (the loan NFT
 # holder) needs a DEBT<nnnn> trustline if it is a G-account: disburse calls
 # factory.sync_debt, which mints DEBT to it.
@@ -463,35 +463,21 @@ new-deal loan_id:
     account=$(cfg account)
     factory=$(addr deal_token_factory)
     [ -n "$factory" ] || { echo "ERROR: no deal-token-factory. Run deploy-deal-token-factory first"; exit 1; }
-    sac_admin() { stellar contract invoke --id "$1" --source-account "$account" --network "$NETWORK" --send=no -- admin 2>/dev/null | tr -d '"'; }
     key=$(cfg deal_tokens.debt_issuer)
     [ -n "$key" ] || { echo "ERROR: set deal_tokens.debt_issuer in config.json"; exit 1; }
     is_account "$key" && { echo "ERROR: deal_tokens.debt_issuer is $key, not a local key; its holder must run new-deal"; exit 1; }
     issuer=$(stellar keys address "$key")
-    code=$(printf 'DEBT%04d' {{ loan_id }})
-    sac=$(stellar contract id asset --asset "$code:$issuer" --network "$NETWORK")
-    current_admin=$(sac_admin "$sac" || true)
-    if [ -z "$current_admin" ]; then
-        echo "Deploying $code SAC ($sac)  issuer=$issuer"
-        submit stellar contract asset deploy --asset "$code:$issuer" --source-account "$account" --network "$NETWORK"
-        current_admin=$issuer
-    fi
-    if [ "$current_admin" != "$factory" ]; then
-        echo "Transferring $code admin -> deal-token-factory ($factory)"
-        submit stellar contract invoke --id "$sac" --source-account "$key" --network "$NETWORK" \
-            -- set_admin --new_admin "$factory"
-    else
-        echo "$code ($sac): admin already the factory"
-    fi
     if stellar contract invoke --id "$factory" --source-account "$account" --network "$NETWORK" --send=no \
         -- deal --loan_id {{ loan_id }} >/dev/null 2>&1; then
         echo "deal {{ loan_id }} already registered on the factory"
-    else
-        access_manager=$(addr access_manager); [ -z "$access_manager" ] && access_manager=access-manager
-        echo "  exec register_deal on $factory  via AM ($access_manager)  caller=$issuer (TRUSTEE)"
-        submit stellar contract invoke --id "$access_manager" --source-account "$key" --network "$NETWORK" \
-            -- execute --target "$factory" --function register_deal --args "[{\"u32\":{{ loan_id }}}]" --caller "$issuer"
+        exit 0
     fi
+    code=$(printf 'DEBT%04d' {{ loan_id }})
+    sac=$(stellar contract id asset --asset "$code:$issuer" --network "$NETWORK")
+    access_manager=$(addr access_manager); [ -z "$access_manager" ] && access_manager=access-manager
+    echo "  exec register_deal on $factory  via AM ($access_manager)  caller=$issuer (TRUSTEE)  $code=$sac"
+    submit stellar contract invoke --id "$access_manager" --source-account "$key" --network "$NETWORK" \
+        -- execute --target "$factory" --function register_deal --args "[{\"u32\":{{ loan_id }}}]" --caller "$issuer"
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Wiring — runtime permissions that make the full scenario work
