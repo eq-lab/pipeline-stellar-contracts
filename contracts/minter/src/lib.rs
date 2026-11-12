@@ -30,8 +30,9 @@ use storage as store;
 #[cfg(test)]
 mod test;
 
-/// Yield for the vault booked during one epoch is minted into it linearly
-/// over the next, so the share price never jumps. Epoch `n` is
+/// Yield for the vault booked during one epoch is minted to this contract
+/// then and released into the vault linearly over the next, so the share
+/// price never jumps. Epoch `n` is
 /// `[n × YIELD_EPOCH, (n + 1) × YIELD_EPOCH)` in ledger time. Fixed for good:
 /// changing it renumbers the epochs under a live schedule.
 pub const YIELD_EPOCH: u64 = 30 * 86_400;
@@ -42,7 +43,7 @@ pub const YIELD_EPOCH: u64 = 30 * 86_400;
 /// snapshot, where burning them would not take back their claim.
 pub const FEE_DELAY: u64 = 14 * 86_400;
 
-/// The part of an epoch's `vesting` minted `elapsed` seconds into it.
+/// The part of an epoch's `vesting` released `elapsed` seconds into it.
 fn vested(vesting: i128, elapsed: u64) -> i128 {
     vesting * i128::from(elapsed) / i128::from(YIELD_EPOCH)
 }
@@ -378,8 +379,9 @@ impl Minter {
     }
 
     /// Undoes a `repay`: the cash, the registry record, the pending fees, and
-    /// the interest (the part still vesting is dropped, only what reached the
-    /// vault is pulled back). Refused once the fees are past `FEE_DELAY`.
+    /// the interest (the part not released yet is burned from this contract,
+    /// only what reached the vault is pulled back). Refused once the fees are
+    /// past `FEE_DELAY`.
     #[only_owner]
     pub fn reverse_repay(e: &Env, loan_id: u32, repayment_id: u32, ref_hash: BytesN<32>) {
         extend_instance(e);
@@ -407,12 +409,12 @@ impl Minter {
         if rec.carved_out {
             ext::pocket_unrelease(e, loan_id, rec.principal, rec.interest_minted);
         } else {
-            let minted = match store::yield_epoch(e, loan_id, repayment_id) {
+            let released = match store::yield_epoch(e, loan_id, repayment_id) {
                 Some(epoch) => Self::unbook_yield(e, rec.interest_minted, epoch),
                 // Recorded before vesting: minted into the vault in full.
                 None => rec.interest_minted,
             };
-            Self::absorb(e, minted);
+            Self::absorb(e, released);
         }
         ext::factory_sync_debt(e, loan_id);
 
@@ -670,8 +672,8 @@ impl Minter {
 
     // ################## YIELD ##################
 
-    /// Mints into the vault the yield vested since the last release. Callable
-    /// by anyone. Returns what was minted.
+    /// Moves into the vault the yield vested since the last release. Callable
+    /// by anyone. Returns what was released.
     #[when_not_paused]
     pub fn release_yield(e: &Env) -> i128 {
         extend_instance(e);
@@ -679,20 +681,20 @@ impl Minter {
     }
 
     /// Takes back `amount` of yield booked in `epoch` (a mistaken
-    /// `record_income`): the part not minted yet is dropped, the part minted
-    /// is pulled from the vault and burned. `bank_cash` is left to
-    /// `record_correction`.
+    /// `record_income`): the part not released yet is burned from this
+    /// contract, the part released is pulled from the vault and burned.
+    /// `bank_cash` is left to `record_correction`.
     #[only_owner]
     pub fn cancel_yield(e: &Env, amount: i128, epoch: u64, ref_hash: BytesN<32>) {
         extend_instance(e);
         require_positive(e, amount);
         Self::consume_ref(e, &ref_hash);
-        let minted = Self::unbook_yield(e, amount, epoch);
-        Self::absorb(e, minted);
+        let released = Self::unbook_yield(e, amount, epoch);
+        Self::absorb(e, released);
         event::YieldCancelled {
             epoch,
             amount,
-            minted,
+            minted: released,
             ref_hash,
         }
         .publish(e);
@@ -870,12 +872,13 @@ impl Minter {
         Self::yield_now(e).0
     }
 
-    /// What `release_yield` would mint now.
+    /// What `release_yield` would move into the vault now.
     pub fn releasable_yield(e: &Env) -> i128 {
         Self::yield_now(e).1
     }
 
-    /// Yield booked (and in `bank_cash`) but not minted into the vault yet.
+    /// Yield booked (and in `bank_cash`) but not released into the vault
+    /// yet: PLUSD this contract holds for it.
     pub fn pending_yield(e: &Env) -> i128 {
         let (schedule, due) = Self::yield_now(e);
         schedule.accruing + schedule.vesting - schedule.released + due
@@ -979,7 +982,7 @@ impl Minter {
     }
 
     /// Counts `amount` of newly minted PLUSD against the tx / window budget.
-    /// Vault yield and fees count when booked, not when minted.
+    /// Fees count when booked, not when `stake_fee` mints them.
     fn apply_budget(e: &Env, amount: i128) {
         if store::tx_limit(e) < amount {
             panic_with_error!(e, MinterError::ExceedsTxLimit);
@@ -1037,7 +1040,7 @@ impl Minter {
     }
 
     /// The yield schedule brought up to now, and what that makes due for
-    /// minting into the vault. Stores nothing: `release` does.
+    /// release into the vault. Stores nothing: `release` does.
     fn yield_now(e: &Env) -> (YieldSchedule, i128) {
         let (epoch, elapsed) = Self::epoch_now(e);
         let mut schedule = store::yield_schedule(e);
@@ -1064,25 +1067,35 @@ impl Minter {
         (schedule, due)
     }
 
-    /// Mints into the vault the yield vested since the last release. Runs
+    /// Moves into the vault the yield vested since the last release. Runs
     /// before anything that prices vault shares or takes from the vault.
-    /// Returns what it minted.
+    /// Returns what it moved.
+    ///
+    /// A transfer of PLUSD `book_yield` minted, not a mint: minting goes
+    /// through `AccessManager::execute`, and the owner-gated calls that reach
+    /// here already run inside it (Soroban forbids re-entry).
     fn release(e: &Env) -> i128 {
         let (schedule, due) = Self::yield_now(e);
         store::set_yield_schedule(e, &schedule);
         if due > 0 {
-            ext::plusd_mint(e, &store::staked_plusd(e), due);
+            ext::plusd_transfer(
+                e,
+                &e.current_contract_address(),
+                &store::staked_plusd(e),
+                due,
+            );
             event::YieldReleased { amount: due }.publish(e);
         }
         due
     }
 
     /// Books `amount` (already counted against the mint budget) as yield to
-    /// mint into the vault over the next epoch. Returns the epoch it was
-    /// booked in. Releases first, so `accruing` only ever holds yield booked
-    /// in `schedule.epoch`.
+    /// release into the vault over the next epoch, and mints it to this
+    /// contract until then. Returns the epoch it was booked in. Releases
+    /// first, so `accruing` only ever holds yield booked in `schedule.epoch`.
     fn book_yield(e: &Env, amount: i128) -> u64 {
         Self::release(e);
+        ext::plusd_mint(e, &e.current_contract_address(), amount);
         let mut schedule = store::yield_schedule(e);
         schedule.accruing += amount;
         store::set_yield_schedule(e, &schedule);
@@ -1094,14 +1107,14 @@ impl Minter {
         schedule.epoch
     }
 
-    /// Takes `amount` booked in epoch `booked` back out of the schedule.
-    /// Returns the part of it already minted into the vault, for the caller
-    /// to `absorb`.
+    /// Takes `amount` booked in epoch `booked` back out of the schedule and
+    /// burns the part of it this contract still holds. Returns the part
+    /// already released into the vault, for the caller to `absorb`.
     fn unbook_yield(e: &Env, amount: i128, booked: u64) -> i128 {
         Self::release(e);
         let (_, elapsed) = Self::epoch_now(e);
         let mut schedule = store::yield_schedule(e);
-        let minted = match schedule.epoch.checked_sub(booked) {
+        let released = match schedule.epoch.checked_sub(booked) {
             Some(0) if amount <= schedule.accruing => {
                 schedule.accruing -= amount;
                 0
@@ -1109,17 +1122,20 @@ impl Minter {
             Some(1) if amount <= schedule.vesting => {
                 // Every amount in an epoch has vested the same fraction.
                 schedule.vesting -= amount;
-                let released = vested(schedule.vesting, elapsed);
-                let minted = schedule.released - released;
-                schedule.released = released;
-                minted
+                let left = vested(schedule.vesting, elapsed);
+                let released = schedule.released - left;
+                schedule.released = left;
+                released
             }
-            // Fully minted.
+            // Fully released.
             Some(2..) => amount,
             _ => panic_with_error!(e, MinterError::ExceedsBookedYield),
         };
         store::set_yield_schedule(e, &schedule);
-        minted
+        if amount > released {
+            ext::plusd_burn(e, amount - released);
+        }
+        released
     }
 
     /// Books a repayment's `fees` (already counted against the mint budget)

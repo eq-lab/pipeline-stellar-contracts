@@ -75,8 +75,6 @@ impl<'a> Setup<'a> {
             .record_wire_in(&self.admin, lp, &amount, &0, &h(&self.env, ref_n));
     }
 
-    /// PLUSD supply (the sum over every holder) plus the yield and fees not
-    /// yet minted must equal the minter's `total_assets`: rule 1.
     /// The capital wallet's DEBT for the loan equals its outstanding.
     fn assert_debt_mirrors(&self, loan_id: u32) {
         let debt = TokenClient::new(&self.env, &self.factory.deal(&loan_id).debt);
@@ -86,10 +84,13 @@ impl<'a> Setup<'a> {
         );
     }
 
+    /// PLUSD supply (the sum over every holder, the minter's pending yield
+    /// included) plus the fees not yet minted must equal the minter's
+    /// `total_assets`: rule 1.
     fn assert_invariant(&self) {
         let supply: i128 = self.holders.iter().map(|a| self.plusd.balance(a)).sum();
         assert_eq!(
-            supply + self.minter.pending_yield() + self.minter.pending_fees(),
+            supply + self.minter.pending_fees(),
             self.minter.total_assets()
         );
     }
