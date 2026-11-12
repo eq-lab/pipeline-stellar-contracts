@@ -67,7 +67,8 @@ pub struct CashRepaid {
     pub sale_id: u32,
     pub cash: i128,
     pub interest_minted: i128,
-    pub fee_shares: i128,
+    /// Booked as pending: minted and staked by `stake_fee` after `FEE_DELAY`.
+    pub fees: i128,
     pub value_date: u64,
     pub ref_hash: BytesN<32>,
 }
@@ -186,6 +187,19 @@ pub struct YieldCancelled {
     pub amount: i128,
     pub minted: i128,
     pub ref_hash: BytesN<32>,
+}
+
+/// A repayment's pending fees minted and staked for the treasury.
+///
+/// * topics - `["fee_staked", loan_id: u32]`
+#[contractevent]
+#[derive(Clone)]
+pub struct FeeStaked {
+    #[topic]
+    pub loan_id: u32,
+    pub repayment_id: u32,
+    pub amount: i128,
+    pub shares: i128,
 }
 
 /// Emitted whenever a loss is pulled from the vault and burned.

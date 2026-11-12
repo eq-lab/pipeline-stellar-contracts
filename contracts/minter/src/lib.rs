@@ -20,8 +20,8 @@ mod types;
 pub use error::MinterError;
 pub use interface::RepaymentData;
 pub use types::{
-    AddressesConfig, CashEntry, CashReason, PoolState, Ramp, RampDirection, RateLimitConfig,
-    Repayment, WireIn, WireInStatus, WireOut, WireOutStatus, YieldSchedule,
+    AddressesConfig, CashEntry, CashReason, PendingFee, PoolState, Ramp, RampDirection,
+    RateLimitConfig, Repayment, WireIn, WireInStatus, WireOut, WireOutStatus, YieldSchedule,
 };
 
 use external as ext;
@@ -35,6 +35,12 @@ mod test;
 /// `[n × YIELD_EPOCH, (n + 1) × YIELD_EPOCH)` in ledger time. Fixed for good:
 /// changing it renumbers the epochs under a live schedule.
 pub const YIELD_EPOCH: u64 = 30 * 86_400;
+
+/// A repayment's fees stay unminted this long, while the repayment can still
+/// be reversed; then `stake_fee` mints and stakes them for the treasury and
+/// the repayment is final. Staked fee shares can sit in a Pocket's default
+/// snapshot, where burning them would not take back their claim.
+pub const FEE_DELAY: u64 = 14 * 86_400;
 
 /// The part of an epoch's `vesting` minted `elapsed` seconds into it.
 fn vested(vesting: i128, elapsed: u64) -> i128 {
@@ -292,8 +298,9 @@ impl Minter {
 
     /// Books a loan repayment: the cash, the registry record, the interest
     /// (yield vesting into the vault over the next epoch, or PLUSD minted to
-    /// the Pocket for a carved-out loan) and the PLUSD for the fees (staked
-    /// into the vault for the treasury). Returns the registry's repayment id.
+    /// the Pocket for a carved-out loan) and the fees (pending for
+    /// `FEE_DELAY`, then minted and staked for the treasury by `stake_fee`).
+    /// Returns the registry's repayment id.
     #[when_not_paused]
     pub fn repay(
         e: &Env,
@@ -337,12 +344,9 @@ impl Minter {
             principal
         };
 
-        let fee_shares = if fees > 0 {
-            ext::plusd_mint(e, &e.current_contract_address(), fees);
-            Self::stake_for(e, &store::treasury(e), fees)
-        } else {
-            0
-        };
+        if fees > 0 {
+            Self::book_fee(e, loan_id, repayment_id, fees);
+        }
         ext::factory_sync_debt(e, loan_id);
 
         store::set_repayment(
@@ -353,7 +357,7 @@ impl Minter {
                 cash,
                 principal,
                 interest_minted: interest,
-                fee_shares,
+                fee_shares: 0,
                 carved_out,
                 sale_id,
                 reversed: false,
@@ -365,7 +369,7 @@ impl Minter {
             sale_id,
             cash,
             interest_minted: interest,
-            fee_shares,
+            fees,
             value_date,
             ref_hash,
         }
@@ -373,9 +377,9 @@ impl Minter {
         repayment_id
     }
 
-    /// Undoes a `repay`: the cash, the registry record, the treasury's fee
-    /// shares, and the interest (the part still vesting is dropped, only what
-    /// reached the vault is pulled back).
+    /// Undoes a `repay`: the cash, the registry record, the pending fees, and
+    /// the interest (the part still vesting is dropped, only what reached the
+    /// vault is pulled back). Refused once the fees are past `FEE_DELAY`.
     #[only_owner]
     pub fn reverse_repay(e: &Env, loan_id: u32, repayment_id: u32, ref_hash: BytesN<32>) {
         extend_instance(e);
@@ -387,20 +391,18 @@ impl Minter {
         Self::sub_bank_cash(e, rec.cash);
         let repayment = ext::registry_unrecord_payment(e, loan_id, repayment_id);
 
-        if rec.fee_shares > 0 {
-            Self::release(e);
-            let assets = ext::vault_burn_shares(e, &store::treasury(e), rec.fee_shares);
-            if assets > 0 {
-                ext::plusd_burn(e, assets);
-            }
-            // The shares' value rounds down (or fell since): burn the rest of
-            // the fee PLUSD from the vault so supply matches cash again.
-            let fees = to_i128(e, repayment.mgmt_fee)
-                + to_i128(e, repayment.perf_fee)
-                + to_i128(e, repayment.oet_alloc);
-            if assets < fees {
-                Self::absorb(e, fees - assets);
-            }
+        let fees = to_i128(e, repayment.mgmt_fee)
+            + to_i128(e, repayment.perf_fee)
+            + to_i128(e, repayment.oet_alloc);
+        if fees > 0 {
+            // Before `FEE_DELAY` nothing was minted. After it the fees may be
+            // staked (as are those recorded before the delay existed), and
+            // their shares in a Pocket's snapshot: burning them would leave
+            // the treasury that Pocket's claim, paid by the LPs.
+            let fee = store::pending_fee(e, loan_id, repayment_id)
+                .filter(|fee| e.ledger().timestamp() < fee.unlocks_at)
+                .unwrap_or_else(|| panic_with_error!(e, MinterError::ReversalWindowClosed));
+            Self::unbook_fee(e, loan_id, repayment_id, &fee);
         }
         if rec.carved_out {
             ext::pocket_unrelease(e, loan_id, rec.principal, rec.interest_minted);
@@ -696,6 +698,36 @@ impl Minter {
         .publish(e);
     }
 
+    // ################## FEES ##################
+
+    /// Mints a repayment's fees once `FEE_DELAY` has passed and stakes them
+    /// into the vault for the treasury. Callable by anyone. Returns the
+    /// shares.
+    #[when_not_paused]
+    pub fn stake_fee(e: &Env, loan_id: u32, repayment_id: u32) -> i128 {
+        extend_instance(e);
+        let fee = store::pending_fee(e, loan_id, repayment_id)
+            .unwrap_or_else(|| panic_with_error!(e, MinterError::NoPendingFee));
+        if e.ledger().timestamp() < fee.unlocks_at {
+            panic_with_error!(e, MinterError::FeeLocked);
+        }
+        Self::unbook_fee(e, loan_id, repayment_id, &fee);
+        ext::plusd_mint(e, &e.current_contract_address(), fee.amount);
+        let shares = Self::stake_for(e, &store::treasury(e), fee.amount);
+
+        let mut rec = store::repayment(e, loan_id, repayment_id);
+        rec.fee_shares = shares;
+        store::set_repayment(e, loan_id, repayment_id, &rec);
+        event::FeeStaked {
+            loan_id,
+            repayment_id,
+            amount: fee.amount,
+            shares,
+        }
+        .publish(e);
+        shares
+    }
+
     // ################## ADMIN ##################
 
     #[only_owner]
@@ -855,6 +887,17 @@ impl Minter {
         store::yield_epoch(e, loan_id, repayment_id)
     }
 
+    /// A repayment's fees not minted yet; `None` once staked or reversed, or
+    /// if it had none.
+    pub fn pending_fee(e: &Env, loan_id: u32, repayment_id: u32) -> Option<PendingFee> {
+        store::pending_fee(e, loan_id, repayment_id)
+    }
+
+    /// Fees booked (and in `bank_cash`) but not minted yet.
+    pub fn pending_fees(e: &Env) -> i128 {
+        store::pending_fees(e)
+    }
+
     /// Custodian USDC (a failed read counts 0) + `bank_cash` + `in_flight` +
     /// the registry's outstanding.
     pub fn total_assets(e: &Env) -> i128 {
@@ -875,6 +918,7 @@ impl Minter {
             unabsorbed_total: store::unabsorbed_total(e)
                 + to_i128(e, ext::registry_unabsorbed_total(e)),
             pending_yield: Self::pending_yield(e),
+            pending_fees: store::pending_fees(e),
             total_assets: custody_total + bank_cash + in_flight + outstanding_total,
         }
     }
@@ -935,7 +979,7 @@ impl Minter {
     }
 
     /// Counts `amount` of newly minted PLUSD against the tx / window budget.
-    /// Vault yield counts when booked, not as `release` mints it.
+    /// Vault yield and fees count when booked, not when minted.
     fn apply_budget(e: &Env, amount: i128) {
         if store::tx_limit(e) < amount {
             panic_with_error!(e, MinterError::ExceedsTxLimit);
@@ -1076,6 +1120,29 @@ impl Minter {
         };
         store::set_yield_schedule(e, &schedule);
         minted
+    }
+
+    /// Books a repayment's `fees` (already counted against the mint budget)
+    /// as pending until `FEE_DELAY` from now.
+    fn book_fee(e: &Env, loan_id: u32, repayment_id: u32, fees: i128) {
+        let unlocks_at = e.ledger().timestamp() + FEE_DELAY;
+        store::set_pending_fee(
+            e,
+            loan_id,
+            repayment_id,
+            &PendingFee {
+                amount: fees,
+                unlocks_at,
+            },
+        );
+        store::set_pending_fees(e, store::pending_fees(e) + fees);
+    }
+
+    /// Takes a repayment's pending fee off the books: staked, or dropped by a
+    /// reversal.
+    fn unbook_fee(e: &Env, loan_id: u32, repayment_id: u32, fee: &PendingFee) {
+        store::remove_pending_fee(e, loan_id, repayment_id);
+        store::set_pending_fees(e, store::pending_fees(e) - fee.amount);
     }
 
     fn custody(e: &Env) -> (Vec<(Address, i128)>, bool) {

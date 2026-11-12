@@ -11,7 +11,7 @@ use deal_token_factory::{asset_xdr, DealTokenFactory, DealTokenFactoryClient};
 use loan_registry::{
     ClosureReason, ImmutableLoanData, LoanRegistry, LoanRegistryClient, LoanStatus,
 };
-use minter::{Minter, MinterClient, RateLimitConfig, RepaymentData};
+use minter::{Minter, MinterClient, RateLimitConfig, RepaymentData, FEE_DELAY};
 use pocket::{Pocket, PocketClient};
 use security_registry::{
     Control, ControlKind, NewRecord, PaymentTerm, Perfection, Protection, RecordStatus,
@@ -75,8 +75,8 @@ impl<'a> Setup<'a> {
             .record_wire_in(&self.admin, lp, &amount, &0, &h(&self.env, ref_n));
     }
 
-    /// PLUSD supply (the sum over every holder) plus the yield not yet minted
-    /// must equal the minter's `total_assets`: rule 1.
+    /// PLUSD supply (the sum over every holder) plus the yield and fees not
+    /// yet minted must equal the minter's `total_assets`: rule 1.
     /// The capital wallet's DEBT for the loan equals its outstanding.
     fn assert_debt_mirrors(&self, loan_id: u32) {
         let debt = TokenClient::new(&self.env, &self.factory.deal(&loan_id).debt);
@@ -89,7 +89,7 @@ impl<'a> Setup<'a> {
     fn assert_invariant(&self) {
         let supply: i128 = self.holders.iter().map(|a| self.plusd.balance(a)).sum();
         assert_eq!(
-            supply + self.minter.pending_yield(),
+            supply + self.minter.pending_yield() + self.minter.pending_fees(),
             self.minter.total_assets()
         );
     }
@@ -294,7 +294,7 @@ fn draw_and_disburse(s: &Setup, amount: i128) -> u32 {
             loan_id.into_val(e),
             amount.into_val(e),
             0u64.into_val(e),
-            h(e, 50).into_val(e),
+            h(e, 50 + loan_id as u8).into_val(e),
         ],
     );
     loan_id
@@ -453,20 +453,86 @@ fn cured_loan_repayments_still_go_to_the_pocket() {
     e.ledger().set_timestamp(YEAR);
     loan_call(&s, "set_default", loan_id, None);
     loan_call(&s, "cure", loan_id, None);
-    // Vault shares are frozen for the rest of the carve-out ledger; the fee
-    // stake below needs the next one.
-    e.ledger().set_sequence_number(201);
 
     // Fees are allowed again on WatchList; interest and principal go to the pocket.
     let mut r = recovery(500 * UNIT, 40 * UNIT);
     r.mgmt_fee = 5 * UNIT as u128;
     r.offtaker_received += 5 * UNIT as u128;
-    s.minter.repay(&s.admin, &loan_id, &r, &0, &h(&e, 3), &0);
+    let repayment_id = s.minter.repay(&s.admin, &loan_id, &r, &0, &h(&e, 3), &0);
 
     let p = s.pocket.pocket(&loan_id);
     assert_eq!((p.held, p.released_total), (0, 540 * UNIT));
-    assert!(s.vault.balance(&s.treasury) > 0);
+    assert_eq!(s.minter.pending_fees(), 5 * UNIT);
     assert_eq!(s.pocket.claim(&a, &loan_id), 540 * UNIT);
+    s.assert_invariant();
+
+    // The fee is staked for the treasury once `FEE_DELAY` has passed.
+    e.ledger().set_sequence_number(201);
+    e.ledger().set_timestamp(YEAR + FEE_DELAY);
+    s.minter.stake_fee(&loan_id, &repayment_id);
+    assert!(s.vault.balance(&s.treasury) > 0);
+    s.assert_invariant();
+}
+
+/// A fee-bearing repayment on one loan, another loan's default, then the
+/// repayment bounces. The fee was never minted, so the treasury holds no
+/// shares in the default's snapshot, and the LPs get the whole recovery.
+#[test]
+fn a_reversed_fee_never_reaches_a_default_snapshot() {
+    let mut s = setup();
+    let e = s.env.clone();
+    let a = s.lp();
+    s.wire_in(&a, 1_000 * UNIT, 1);
+    let paying = draw_and_disburse(&s, 300 * UNIT);
+    let defaulting = draw_and_disburse(&s, 500 * UNIT);
+
+    // A year in: 20 interest and a 20 fee on the paying loan.
+    e.ledger().set_sequence_number(200);
+    e.ledger().set_timestamp(YEAR);
+    let mut r = recovery(0, 20 * UNIT);
+    r.mgmt_fee = 20 * UNIT as u128;
+    r.offtaker_received += 20 * UNIT as u128;
+    let repayment_id = s.minter.repay(&s.admin, &paying, &r, &0, &h(&e, 3), &0);
+    assert_eq!(s.vault.balance(&s.treasury), 0);
+    s.assert_invariant();
+
+    // The other loan defaults: its 500 leaves the vault, owned by a alone.
+    e.ledger().set_sequence_number(300);
+    loan_call(&s, "set_default", defaulting, None);
+    let p = s.pocket.pocket(&defaulting);
+    assert_eq!(p.supply_at_snapshot, s.vault.balance(&a));
+    assert_eq!(s.vault.balance_at(&s.treasury, &300), 0);
+    s.assert_invariant();
+
+    // The repayment bounces: its fee is dropped, nothing leaves the vault.
+    e.ledger().set_sequence_number(301);
+    s.exec(
+        &s.minter.address,
+        "reverse_repay",
+        vec![
+            &e,
+            paying.into_val(&e),
+            repayment_id.into_val(&e),
+            h(&e, 4).into_val(&e),
+        ],
+    );
+    assert_eq!(s.minter.pending_fees(), 0);
+    assert_eq!(s.vault.total_assets(), 500 * UNIT);
+    s.assert_invariant();
+
+    // The defaulted loan is recovered in full, all of it a's: a is whole.
+    e.ledger().set_sequence_number(302);
+    s.minter.repay(
+        &s.admin,
+        &defaulting,
+        &recovery(500 * UNIT, 0),
+        &0,
+        &h(&e, 5),
+        &0,
+    );
+    assert_eq!(s.pocket.claimable(&s.treasury, &defaulting), 0);
+    assert_eq!(s.pocket.claim(&a, &defaulting), 500 * UNIT);
+    assert_eq!(s.vault.preview_redeem(&s.vault.balance(&a)), 500 * UNIT);
     s.assert_invariant();
 }
 

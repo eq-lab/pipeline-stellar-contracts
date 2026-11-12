@@ -276,7 +276,7 @@ impl Setup<'_> {
         .map(|who| self.plusd_token.balance(who))
         .sum();
         assert_eq!(
-            supply + self.minter.pending_yield(),
+            supply + self.minter.pending_yield() + self.minter.pending_fees(),
             self.minter.total_assets()
         );
     }
