@@ -32,7 +32,8 @@ pub enum SecurityRegistryError {
     TooManyDocs = 13,
     /// The loan has no terms yet.
     NoTerms = 14,
-    /// `margin_call_ratio_bps` is below `advance_ratio_bps`.
+    /// `margin_call_ratio_bps` is below `advance_ratio_bps`, or
+    /// `default_ratio_bps` below `margin_call_ratio_bps`.
     InvalidRatio = 15,
     /// The lot already has an `Active` counting record: hand it over instead.
     LotAlreadyCounted = 16,

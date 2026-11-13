@@ -502,7 +502,7 @@ grant-role role account delay="0":
 
 # Map one or more functions on a target contract to an AM role. `functions` is a
 # JSON array of symbol names. Signed by the AM admin.
-# e.g. just set-function-role <loan-registry-id> '["draw_loan","record_payment"]' TRUSTEE
+# e.g. just set-function-role <loan-registry-id> '["draw_loan","rollover"]' RISK_COUNCIL
 [group('wiring')]
 set-function-role target functions role:
     #!/usr/bin/env bash
@@ -700,8 +700,10 @@ setup-access:
     map_role "$plusd"      '["mint"]'                                                              MINTER
     map_role "$plusd"      '["set_authorized"]'                                                    WHITELIST_ADMIN
 
-    map_role "$registry"   '["draw_loan","update_mutable","rollover","close_loan"]'                TRUSTEE
-    map_role "$registry"   '["amend_economics","set_default","write_down","adjust_interest","cure","close_defaulted"]' RISK_COUNCIL
+    map_role "$registry"   '["update_mutable","close_loan"]'                                       TRUSTEE
+    # The Risk Council approves every facility and every rollover, so draw_loan
+    # and rollover are scheduled and run after its execution delay.
+    map_role "$registry"   '["draw_loan","rollover","amend_economics","set_default","write_down","adjust_interest","cure","close_defaulted"]' RISK_COUNCIL
 
     # SECURITY_AGENT and INSPECTION_OPERATOR methods check `can_call` themselves
     # and require immediate execution, so their holders must have delay 0.
@@ -745,8 +747,8 @@ setup-access:
     grant MINTER          "$deposit_manager"     # deposit-manager relays PLUSD mint on claim
     grant MINTER          "$minter"              # minter relays PLUSD mint for wires in / yield
     grant_all WHITELIST_ADMIN whitelist_admin    # whitelists PLUSD holders
-    grant_all TRUSTEE trustee                    # loan origination + servicing, deal tokens, prices, extension consents, cash ops
-    grant_all RISK_COUNCIL risk_council          # risk actions + reversals, time-locked
+    grant_all TRUSTEE trustee                    # loan servicing, deal tokens, prices, extension consents, cash ops
+    grant_all RISK_COUNCIL risk_council          # loan origination + rollovers, risk actions + reversals, time-locked
     grant_all CASH_REPORTER cash_reporter        # books wires in, repayments, income on the minter
     grant_all SECURITY_AGENT security_agent      # writes and attests security records
     grant_all INSPECTION_OPERATOR inspection_operator  # enters and approves inspections, at least two members
