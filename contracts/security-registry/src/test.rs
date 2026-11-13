@@ -1576,6 +1576,14 @@ fn a_stale_price_opens_no_margin_call() {
             margin_call_ratio_bps: 8_500,
         }
     ));
+    assert!(emitted(
+        &s,
+        event::DefaultBreachPriceStale {
+            loan_id,
+            ltv_bps,
+            default_ratio_bps: 9_000,
+        }
+    ));
     s.registry.check_coverage(&loan_id);
     assert_eq!(margin_call_at(&s, loan_id), 0);
     assert_eq!(default_breach_at(&s, loan_id), 0);
@@ -1591,6 +1599,50 @@ fn a_stale_price_opens_no_margin_call() {
         },
     );
     assert_eq!(margin_call_at(&s, loan_id), day_3);
+    assert_eq!(default_breach_at(&s, loan_id), day_3);
+}
+
+/// With a margin call already open there is no `PriceStale`, but a breach
+/// held back by a stale price still says so.
+#[test]
+fn a_stale_price_holding_back_a_default_breach_says_so() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let first = active(&s, loan_id, &bl(e, 10_000));
+    let second = active(&s, loan_id, &bl(e, 10_000));
+    revalue(&s, first, 3_500);
+    revalue(&s, second, 3_500);
+    // $6,000,000 against $7,000,000: 85.7 %, a margin call but no breach.
+    assert_eq!(margin_call_at(&s, loan_id), START);
+    assert_eq!(default_breach_at(&s, loan_id), 0);
+
+    // Three days on, the second lot drops to $2,000: ~109 %, but the first
+    // lot's price is three days old against a two-day limit.
+    let day_3 = START + 3 * DAY;
+    e.ledger().set_timestamp(day_3);
+    let ltv_bps = expected_ltv(&s, loan_id, 5_500_000 * UNIT);
+    revalue(&s, second, 2_000);
+    assert!(emitted(
+        &s,
+        event::DefaultBreachPriceStale {
+            loan_id,
+            ltv_bps,
+            default_ratio_bps: 9_000,
+        }
+    ));
+    assert_eq!(default_breach_at(&s, loan_id), 0);
+
+    // A fresh price on the first lot signals the breach.
+    revalue(&s, first, 3_500);
+    assert!(emitted(
+        &s,
+        event::DefaultBreach {
+            loan_id,
+            ltv_bps,
+            default_ratio_bps: 9_000,
+        }
+    ));
     assert_eq!(default_breach_at(&s, loan_id), day_3);
 }
 

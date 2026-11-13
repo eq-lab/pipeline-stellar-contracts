@@ -201,6 +201,22 @@ pub struct DefaultBreach {
     pub default_ratio_bps: u32,
 }
 
+/// Emitted instead of [`DefaultBreach`] when LTV is above `default_ratio_bps`
+/// but a counted goods record's price is stale: no breach is signalled until
+/// it is revalued. Unlike [`PriceStale`], emitted whether or not a margin
+/// call is open.
+///
+/// * topics - `["default_breach_price_stale", loan_id: u32]`
+/// * data - `[ltv_bps: u32, default_ratio_bps: u32]`
+#[contractevent]
+#[derive(Clone)]
+pub struct DefaultBreachPriceStale {
+    #[topic]
+    pub loan_id: u32,
+    pub ltv_bps: u32,
+    pub default_ratio_bps: u32,
+}
+
 /// Emitted when LTV is back at or below `default_ratio_bps` after a
 /// [`DefaultBreach`], whatever the age of the prices.
 ///

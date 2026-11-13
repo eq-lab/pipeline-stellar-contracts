@@ -661,7 +661,8 @@ impl SecurityRegistry {
     /// ([`event::MarginCallCured`]) once LTV is back at or below
     /// `advance_ratio_bps`. Likewise signals a default breach
     /// ([`event::DefaultBreach`]) when LTV first goes above
-    /// `default_ratio_bps` with no stale price, and clears it
+    /// `default_ratio_bps`, unless a price is stale
+    /// ([`event::DefaultBreachPriceStale`] instead), and clears it
     /// ([`event::DefaultBreachCleared`]) once LTV is back at or below it. A
     /// loan without terms has nothing to check.
     /// Callable by anyone; every write with a loan runs this same check at
@@ -1025,10 +1026,11 @@ impl SecurityRegistry {
         }
     }
 
-    /// Signals a default breach when LTV first goes above `default_ratio_bps`.
-    /// Like a margin call it waits for fresh prices, but it clears once LTV is
-    /// back at or below `default_ratio_bps`, whatever their age. The caller
-    /// stores `terms`.
+    /// Signals a default breach when LTV first goes above `default_ratio_bps`,
+    /// unless a counted goods record's price is stale
+    /// ([`event::DefaultBreachPriceStale`] instead). Clears it once LTV is
+    /// back at or below `default_ratio_bps`, whatever the age of the prices.
+    /// The caller stores `terms`.
     fn signal_or_clear_default_breach(
         e: &Env,
         loan_id: u32,
@@ -1037,7 +1039,16 @@ impl SecurityRegistry {
         price_stale: bool,
     ) {
         if terms.default_breach_at == 0 {
-            if ltv_bps <= terms.default_ratio_bps || price_stale {
+            if ltv_bps <= terms.default_ratio_bps {
+                return;
+            }
+            if price_stale {
+                event::DefaultBreachPriceStale {
+                    loan_id,
+                    ltv_bps,
+                    default_ratio_bps: terms.default_ratio_bps,
+                }
+                .publish(e);
                 return;
             }
             terms.default_breach_at = e.ledger().timestamp();
