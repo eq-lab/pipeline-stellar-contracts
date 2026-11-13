@@ -586,21 +586,27 @@ impl SecurityRegistry {
 
     // ################## TERMS / VALUATION ##################
 
-    /// Sets a loan's terms. `terms.margin_call_at` is ignored: the contract
-    /// keeps its own, so an open margin call stays open (or cures, if the new
-    /// advance ratio allows).
+    /// Sets a loan's terms. `terms.margin_call_at` and
+    /// `terms.default_breach_at` are ignored: the contract keeps its own, so
+    /// an open margin call stays open (or cures, if the new advance ratio
+    /// allows), and a default breach stays until LTV is at or below the new
+    /// default ratio.
     #[only_owner]
     #[when_not_paused]
     pub fn set_terms(e: &Env, loan_id: u32, terms: Terms) {
         extend_instance(e);
         // The loan registry rejects a loan id it never drew.
         Self::loan_status(e, loan_id);
-        if terms.margin_call_ratio_bps < terms.advance_ratio_bps {
+        if terms.margin_call_ratio_bps < terms.advance_ratio_bps
+            || terms.default_ratio_bps < terms.margin_call_ratio_bps
+        {
             panic_with_error!(e, SecurityRegistryError::InvalidRatio);
         }
 
+        let current = store::terms(e, loan_id);
         let terms = Terms {
-            margin_call_at: store::terms(e, loan_id).map_or(0, |t| t.margin_call_at),
+            margin_call_at: current.as_ref().map_or(0, |t| t.margin_call_at),
+            default_breach_at: current.as_ref().map_or(0, |t| t.default_breach_at),
             ..terms
         };
         store::set_terms(e, loan_id, &terms);
@@ -653,7 +659,11 @@ impl SecurityRegistry {
     /// the terms' `margin_call_ratio_bps`, unless a counted goods record's
     /// price is stale ([`event::PriceStale`] instead). Cures it
     /// ([`event::MarginCallCured`]) once LTV is back at or below
-    /// `advance_ratio_bps`. A loan without terms has nothing to check.
+    /// `advance_ratio_bps`. Likewise signals a default breach
+    /// ([`event::DefaultBreach`]) when LTV first goes above
+    /// `default_ratio_bps` with no stale price, and clears it
+    /// ([`event::DefaultBreachCleared`]) once LTV is back at or below it. A
+    /// loan without terms has nothing to check.
     /// Callable by anyone; every write with a loan runs this same check at
     /// its end.
     #[when_not_paused]
@@ -733,8 +743,9 @@ impl SecurityRegistry {
         Self::valuation(e, loan_id, 0, 0).0
     }
 
-    /// `collateral_value / (outstanding + accrued_interest)`, in bps.
-    /// `u32::MAX` when the denominator is zero or the ratio overflows a `u32`.
+    /// `collateral_value` over the facility's debt (the pool's outstanding plus
+    /// accrued interest, grossed up to the whole facility), in bps. `u32::MAX`
+    /// when the denominator is zero or the ratio overflows a `u32`.
     pub fn coverage(e: &Env, loan_id: u32) -> u32 {
         let denominator = Self::loan_debt(e, loan_id);
         if denominator == 0 {
@@ -964,12 +975,36 @@ impl SecurityRegistry {
         }
     }
 
+    /// Checks the loan's margin call and default breach against its LTV now,
+    /// and stores its terms if either changed. A loan without terms has
+    /// nothing to check.
     fn update_margin_call(e: &Env, loan_id: u32) {
         let Some(mut terms) = store::terms(e, loan_id) else {
             return;
         };
         let (value, price_stale) = Self::valuation(e, loan_id, 0, terms.price_stale_after);
         let ltv_bps = Self::ltv_bps(Self::loan_debt(e, loan_id), value);
+        let before = (terms.margin_call_at, terms.default_breach_at);
+
+        Self::open_or_cure_margin_call(e, loan_id, &mut terms, ltv_bps, price_stale);
+        Self::signal_or_clear_default_breach(e, loan_id, &mut terms, ltv_bps, price_stale);
+
+        if (terms.margin_call_at, terms.default_breach_at) != before {
+            store::set_terms(e, loan_id, &terms);
+        }
+    }
+
+    /// Opens a margin call when LTV first goes above `margin_call_ratio_bps`,
+    /// unless a counted goods record's price is stale ([`event::PriceStale`]
+    /// instead). Cures an open one once LTV is back at or below
+    /// `advance_ratio_bps`. The caller stores `terms`.
+    fn open_or_cure_margin_call(
+        e: &Env,
+        loan_id: u32,
+        terms: &mut Terms,
+        ltv_bps: u32,
+        price_stale: bool,
+    ) {
         if terms.margin_call_at == 0 {
             if ltv_bps <= terms.margin_call_ratio_bps {
                 return;
@@ -986,15 +1021,42 @@ impl SecurityRegistry {
             Self::open_margin_call(e, loan_id, terms, ltv_bps);
         } else if ltv_bps <= terms.advance_ratio_bps {
             terms.margin_call_at = 0;
-            store::set_terms(e, loan_id, &terms);
             event::MarginCallCured { loan_id, ltv_bps }.publish(e);
         }
     }
 
-    fn open_margin_call(e: &Env, loan_id: u32, mut terms: Terms, ltv_bps: u32) {
+    /// Signals a default breach when LTV first goes above `default_ratio_bps`.
+    /// Like a margin call it waits for fresh prices, but it clears once LTV is
+    /// back at or below `default_ratio_bps`, whatever their age. The caller
+    /// stores `terms`.
+    fn signal_or_clear_default_breach(
+        e: &Env,
+        loan_id: u32,
+        terms: &mut Terms,
+        ltv_bps: u32,
+        price_stale: bool,
+    ) {
+        if terms.default_breach_at == 0 {
+            if ltv_bps <= terms.default_ratio_bps || price_stale {
+                return;
+            }
+            terms.default_breach_at = e.ledger().timestamp();
+            event::DefaultBreach {
+                loan_id,
+                ltv_bps,
+                default_ratio_bps: terms.default_ratio_bps,
+            }
+            .publish(e);
+        } else if ltv_bps <= terms.default_ratio_bps {
+            terms.default_breach_at = 0;
+            event::DefaultBreachCleared { loan_id, ltv_bps }.publish(e);
+        }
+    }
+
+    /// Opens a margin call on `terms`; the caller stores them.
+    fn open_margin_call(e: &Env, loan_id: u32, terms: &mut Terms, ltv_bps: u32) {
         let now = e.ledger().timestamp();
         terms.margin_call_at = now;
-        store::set_terms(e, loan_id, &terms);
         event::MarginCall {
             loan_id,
             ltv_bps,
@@ -1007,11 +1069,12 @@ impl SecurityRegistry {
     /// Opens a margin call on a loan above its advance ratio, whatever its
     /// margin-call ratio and the age of its prices.
     fn require_top_up(e: &Env, loan_id: u32) {
-        let terms = Self::loan_terms(e, loan_id);
+        let mut terms = Self::loan_terms(e, loan_id);
         let (value, _) = Self::valuation(e, loan_id, 0, 0);
         let ltv_bps = Self::ltv_bps(Self::loan_debt(e, loan_id), value);
         if terms.margin_call_at == 0 && ltv_bps > terms.advance_ratio_bps {
-            Self::open_margin_call(e, loan_id, terms, ltv_bps);
+            Self::open_margin_call(e, loan_id, &mut terms, ltv_bps);
+            store::set_terms(e, loan_id, &terms);
         }
     }
 
@@ -1208,7 +1271,7 @@ impl SecurityRegistry {
         }
         let terms = Self::loan_terms(e, record.loan_id);
         let (value, _) = Self::valuation(e, record.loan_id, record.record_id, 0);
-        if Self::ltv_bps(money.outstanding + money.accrued_interest, value)
+        if Self::ltv_bps(Self::facility_debt(e, record.loan_id, &money), value)
             > terms.advance_ratio_bps
         {
             panic_with_error!(e, SecurityRegistryError::LtvTooHigh);
@@ -1286,10 +1349,37 @@ impl SecurityRegistry {
         )
     }
 
-    /// Outstanding plus accrued interest.
+    fn loan_economics(e: &Env, loan_id: u32) -> interface::ImmutableLoanData {
+        e.invoke_contract(
+            &store::loan_registry(e),
+            &Symbol::new(e, "immutable_loan_data"),
+            vec![e, loan_id.into_val(e)],
+        )
+    }
+
+    /// The facility's debt, see [`Self::facility_debt`].
     fn loan_debt(e: &Env, loan_id: u32) -> u128 {
-        let money = Self::loan_money(e, loan_id);
-        money.outstanding + money.accrued_interest
+        Self::facility_debt(e, loan_id, &Self::loan_money(e, loan_id))
+    }
+
+    /// The pool's outstanding plus accrued interest, grossed up to the whole
+    /// facility by `original_facility_size / original_senior_tranche`, rounded
+    /// up. The loan registry tracks only the pool's share; the co-lenders
+    /// (`original_equity_tranche`) lend pari passu at the same rate, so their
+    /// share moves with it. `u128::MAX` if the product overflows.
+    fn facility_debt(e: &Env, loan_id: u32, money: &interface::LoanMoney) -> u128 {
+        let pool_debt = money.outstanding + money.accrued_interest;
+        if pool_debt == 0 {
+            return 0;
+        }
+        let economics = Self::loan_economics(e, loan_id);
+        if economics.original_senior_tranche == 0 {
+            return pool_debt;
+        }
+        match pool_debt.checked_mul(economics.original_facility_size) {
+            Some(n) => n.div_ceil(economics.original_senior_tranche),
+            None => u128::MAX,
+        }
     }
 }
 

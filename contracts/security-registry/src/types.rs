@@ -213,7 +213,7 @@ pub enum PaymentTerm {
 }
 
 /// A loan's security terms, keyed by `loan_id`. Set by the Risk Council;
-/// `margin_call_at` is the contract's own.
+/// `margin_call_at` and `default_breach_at` are the contract's own.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Terms {
@@ -221,6 +221,9 @@ pub struct Terms {
     pub advance_ratio_bps: u32,
     /// LTV that opens a margin call, in bps; ≥ `advance_ratio_bps`.
     pub margin_call_ratio_bps: u32,
+    /// LTV that signals a default breach, in bps; ≥ `margin_call_ratio_bps`.
+    /// A signal for the Risk Council only: nothing else changes.
+    pub default_ratio_bps: u32,
     /// Seconds to restore the advance ratio after a margin call.
     pub cure_period: u64,
     /// Seconds a counted goods record's mark may age before its price is
@@ -233,6 +236,10 @@ pub struct Terms {
     /// Rate after default, on the loan registry's scale (`ONE` = 1e6). Data
     /// only.
     pub default_rate: u32,
+    /// The originator's servicing fee, a yearly rate on the loan registry's
+    /// scale (`ONE` = 1e6). The loan is drawn at the contract rate less this.
+    /// Data only.
+    pub originator_fee_rate: u32,
     /// Seconds an `Active` record may go without the agent's confirmation
     /// before it is stale. 0 = off.
     pub attestation_interval: u64,
@@ -245,6 +252,8 @@ pub struct Terms {
     pub grade_tolerance_bps: u32,
     /// When the open margin call opened; 0 = none.
     pub margin_call_at: u64,
+    /// When LTV went above `default_ratio_bps`; 0 = not above it.
+    pub default_breach_at: u64,
 }
 
 /// What an inspection checks. Only `SamplingAssay` leaves quantity out: it
@@ -364,6 +373,9 @@ pub struct CoverageDetail {
     pub value: i128,
     pub stale_value: i128,
     pub flagged_value: i128,
+    /// The whole facility's debt, co-lenders' share included: the pool's
+    /// outstanding plus accrued interest times facility size over senior
+    /// tranche.
     pub debt: u128,
     pub coverage_bps: u32,
     pub ltv_bps: u32,

@@ -187,6 +187,33 @@ pub struct MarginCallCured {
     pub ltv_bps: u32,
 }
 
+/// Emitted when LTV first goes above `default_ratio_bps` with no stale
+/// price. A signal for the Risk Council only: nothing else changes.
+///
+/// * topics - `["default_breach", loan_id: u32]`
+/// * data - `[ltv_bps: u32, default_ratio_bps: u32]`
+#[contractevent]
+#[derive(Clone)]
+pub struct DefaultBreach {
+    #[topic]
+    pub loan_id: u32,
+    pub ltv_bps: u32,
+    pub default_ratio_bps: u32,
+}
+
+/// Emitted when LTV is back at or below `default_ratio_bps` after a
+/// [`DefaultBreach`], whatever the age of the prices.
+///
+/// * topics - `["default_breach_cleared", loan_id: u32]`
+/// * data - `[ltv_bps: u32]`
+#[contractevent]
+#[derive(Clone)]
+pub struct DefaultBreachCleared {
+    #[topic]
+    pub loan_id: u32,
+    pub ltv_bps: u32,
+}
+
 /// * topics - `["inspection_recorded", loan_id: u32, record_id: u32, inspection_id: u32]`
 /// * data - `[lot_id: u32, inspector: Address, kind: InspectionKind]`
 #[contractevent]

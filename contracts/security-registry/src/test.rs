@@ -148,16 +148,25 @@ fn loan_call(s: &Setup, func: &str, args: Vec<Val>) -> Val {
 
 const SENIOR: u128 = 6_000_000 * UNIT as u128;
 
-/// The doc's loan 42: $6,000,000 senior for 90 days at 12 % a year,
-/// disbursed when `disburse` is true.
+/// The doc's loan 42: $6,000,000 senior for 90 days at 12 % a year, with no
+/// co-lender, disbursed when `disburse` is true.
 fn draw_loan(s: &Setup, disburse: bool) -> u32 {
+    let loan_id = draw_facility(s, SENIOR, 0);
+    if disburse {
+        s.loan_registry.disburse(&loan_id, &SENIOR);
+    }
+    loan_id
+}
+
+/// Loan 42 with `senior` from the pool and `co_lent` beside it, pari passu.
+/// Nothing disbursed.
+fn draw_facility(s: &Setup, senior: u128, co_lent: u128) -> u32 {
     let e = &s.env;
-    let senior = SENIOR;
     let economics = ImmutableLoanData {
         borrower_ref: BytesN::from_array(e, &[1u8; 32]),
-        original_facility_size: 10_000_000 * UNIT as u128,
+        original_facility_size: senior + co_lent,
         original_senior_tranche: senior,
-        original_equity_tranche: 4_000_000 * UNIT as u128,
+        original_equity_tranche: co_lent,
         original_offtaker_price: 10_500_000 * UNIT as u128,
         senior_interest_rate: 120_000,
         origination_date: START,
@@ -172,10 +181,16 @@ fn draw_loan(s: &Setup, disburse: bool) -> u32 {
             economics.into_val(e),
         ],
     );
-    let loan_id = u32::try_from_val(e, &ret).unwrap();
-    if disburse {
-        s.loan_registry.disburse(&loan_id, &senior);
-    }
+    u32::try_from_val(e, &ret).unwrap()
+}
+
+const POOL_SHARE: u128 = 9_000_000 * UNIT as u128;
+
+/// `POOL_SHARE` from the pool and $1,000,000 from a co-lender, with the
+/// copper terms. Nothing disbursed.
+fn co_lent_loan(s: &Setup) -> u32 {
+    let loan_id = draw_facility(s, POOL_SHARE, 1_000_000 * UNIT as u128);
+    s.registry.set_terms(&loan_id, &copper_terms());
     loan_id
 }
 
@@ -183,16 +198,19 @@ fn copper_terms() -> Terms {
     Terms {
         advance_ratio_bps: 8_000,
         margin_call_ratio_bps: 8_500,
+        default_ratio_bps: 9_000,
         cure_period: 7 * DAY,
         price_stale_after: 2 * DAY,
         payment_term: PaymentTerm::OpenAccount,
         grace_period: 10 * DAY,
         default_rate: 180_000,
+        originator_fee_rate: 10_000,
         attestation_interval: 7 * DAY,
         inspection_interval: 30 * DAY,
         tolerance_bps: 50,
         grade_tolerance_bps: 100,
         margin_call_at: 0,
+        default_breach_at: 0,
     }
 }
 
@@ -354,6 +372,10 @@ fn expected_ltv(s: &Setup, loan_id: u32, value: i128) -> u32 {
 
 fn margin_call_at(s: &Setup, loan_id: u32) -> u64 {
     s.registry.terms(&loan_id).margin_call_at
+}
+
+fn default_breach_at(s: &Setup, loan_id: u32) -> u64 {
+    s.registry.terms(&loan_id).default_breach_at
 }
 
 fn err(error: SecurityRegistryError) -> soroban_sdk::Error {
@@ -1332,6 +1354,95 @@ fn the_example_deal() {
     assert_eq!(margin_call_at(&s, loan_id), 0);
 }
 
+/// Credit Policy v2.0's example: the pool lends $9,000,000 and a co-lender
+/// $1,000,000 pari passu, with $180,000 and $20,000 of interest, against
+/// $12,500,000 of security. The loan registry holds only the pool's share;
+/// LTV counts both: 81.6 %, not the pool's 73.4 %.
+#[test]
+fn ltv_and_coverage_count_the_co_lenders_share() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = co_lent_loan(&s);
+    active(
+        &s,
+        loan_id,
+        &usd_record(e, Protection::AssignedReceivable, 12_500_000),
+    );
+    s.loan_registry.disburse(&loan_id, &POOL_SHARE);
+    loan_call(
+        &s,
+        "adjust_interest",
+        vec![
+            e,
+            loan_id.into_val(e),
+            (180_000 * UNIT).into_val(e),
+            h(e, 18).into_val(e),
+        ],
+    );
+    s.registry.check_coverage(&loan_id);
+
+    let detail = s.registry.coverage_detail(&loan_id);
+    assert_eq!(detail.debt, 10_200_000 * UNIT as u128);
+    assert_eq!(detail.ltv_bps, 8_160);
+    assert_eq!(detail.coverage_bps, 12_254);
+    assert_eq!(s.registry.coverage(&loan_id), 12_254);
+    assert_eq!(detail.margin_call_at, 0);
+}
+
+/// $10,000,000 against $11,500,000 is 87 %, above the 85 % margin-call ratio,
+/// though the pool's $9,000,000 alone would be 78.3 %.
+#[test]
+fn a_margin_call_opens_on_the_whole_facilitys_ltv() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = co_lent_loan(&s);
+    active(
+        &s,
+        loan_id,
+        &usd_record(e, Protection::AssignedReceivable, 11_500_000),
+    );
+    s.loan_registry.disburse(&loan_id, &POOL_SHARE);
+    s.registry.check_coverage(&loan_id);
+    assert!(emitted(
+        &s,
+        event::MarginCall {
+            loan_id,
+            ltv_bps: 8_696,
+            margin_call_ratio_bps: 8_500,
+            cure_by: START + 7 * DAY,
+        }
+    ));
+}
+
+#[test]
+fn release_needs_room_under_the_advance_ratio_for_the_whole_facility() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = co_lent_loan(&s);
+    active(
+        &s,
+        loan_id,
+        &usd_record(e, Protection::AssignedReceivable, 12_000_000),
+    );
+    let cash = active(
+        &s,
+        loan_id,
+        &usd_record(e, Protection::CashCover, 1_000_000),
+    );
+    s.loan_registry.disburse(&loan_id, &POOL_SHARE);
+
+    // Without the cash, $10,000,000 against $12,000,000: 83.3 %, though the
+    // pool's $9,000,000 alone would be 75 %.
+    assert_eq!(
+        s.registry.try_release(&s.agent, &cash, &h(e, 10)),
+        Err(Ok(err(SecurityRegistryError::LtvTooHigh)))
+    );
+
+    // Another $500,000 of cash leaves 80 % without it.
+    active(&s, loan_id, &usd_record(e, Protection::CashCover, 500_000));
+    release(&s, cash);
+}
+
 /// The doc's margin call: copper at $7,000 after 30 days, cured with cash
 /// cover back to the advance ratio.
 #[test]
@@ -1384,6 +1495,62 @@ fn margin_call_opens_above_the_margin_call_ratio_and_cures_at_the_advance_ratio(
     assert_eq!(s.registry.record(&top_up).status, RecordStatus::Active);
 }
 
+/// A default breach is a signal on top of the margin call: it opens above
+/// the default ratio and clears at or below it, changing nothing else.
+#[test]
+fn a_default_breach_signals_above_the_default_ratio_and_clears_below_it() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let bl_id = active(&s, loan_id, &bl(e, 10_000));
+    revalue(&s, bl_id, 10_000);
+    assert_eq!(default_breach_at(&s, loan_id), 0);
+
+    // Copper at $7,000: 85.7 %, a margin call but no breach.
+    revalue(&s, bl_id, 7_000);
+    assert_eq!(margin_call_at(&s, loan_id), START);
+    assert_eq!(default_breach_at(&s, loan_id), 0);
+
+    // Ten days on, copper at $6,500: ~92.6 %, above the 90 % default ratio.
+    let day_10 = START + 10 * DAY;
+    e.ledger().set_timestamp(day_10);
+    let ltv_bps = expected_ltv(&s, loan_id, 6_500_000 * UNIT);
+    revalue(&s, bl_id, 6_500);
+    assert!(emitted(
+        &s,
+        event::DefaultBreach {
+            loan_id,
+            ltv_bps,
+            default_ratio_bps: 9_000,
+        }
+    ));
+    assert_eq!(default_breach_at(&s, loan_id), day_10);
+    assert_eq!(margin_call_at(&s, loan_id), START);
+
+    // Lower still: the breach keeps its time and signals nothing new.
+    e.ledger().set_timestamp(day_10 + DAY);
+    revalue(&s, bl_id, 6_000);
+    assert_eq!(default_breach_at(&s, loan_id), day_10);
+    assert!(!emitted(
+        &s,
+        event::DefaultBreach {
+            loan_id,
+            ltv_bps: expected_ltv(&s, loan_id, 6_000_000 * UNIT),
+            default_ratio_bps: 9_000,
+        }
+    ));
+
+    // Back to $7,000: ~86 % clears the breach; the margin call stays open.
+    let ltv_bps = expected_ltv(&s, loan_id, 7_000_000 * UNIT);
+    revalue(&s, bl_id, 7_000);
+    assert!(emitted(
+        &s,
+        event::DefaultBreachCleared { loan_id, ltv_bps }
+    ));
+    assert_eq!(default_breach_at(&s, loan_id), 0);
+    assert_eq!(margin_call_at(&s, loan_id), START);
+}
+
 #[test]
 fn a_stale_price_opens_no_margin_call() {
     let s = setup();
@@ -1411,9 +1578,11 @@ fn a_stale_price_opens_no_margin_call() {
     ));
     s.registry.check_coverage(&loan_id);
     assert_eq!(margin_call_at(&s, loan_id), 0);
+    assert_eq!(default_breach_at(&s, loan_id), 0);
     assert_eq!(s.registry.mark_age(&loan_id), 3 * DAY);
 
-    // A price_stale_after of 0 sets no age limit: the call opens.
+    // A price_stale_after of 0 sets no age limit: the call opens, and the
+    // breach with it.
     s.registry.set_terms(
         &loan_id,
         &Terms {
@@ -1422,6 +1591,7 @@ fn a_stale_price_opens_no_margin_call() {
         },
     );
     assert_eq!(margin_call_at(&s, loan_id), day_3);
+    assert_eq!(default_breach_at(&s, loan_id), day_3);
 }
 
 #[test]
@@ -1487,7 +1657,7 @@ fn check_coverage_is_open_to_anyone_but_stops_while_paused() {
 }
 
 #[test]
-fn set_terms_keeps_the_contracts_margin_call() {
+fn set_terms_keeps_the_contracts_margin_call_and_breach() {
     let s = setup();
     let e = &s.env;
     let loan_id = draw_loan(&s, true);
@@ -1499,23 +1669,51 @@ fn set_terms_keeps_the_contracts_margin_call() {
         &loan_id,
         &Terms {
             margin_call_at: 123,
+            default_breach_at: 456,
             ..copper_terms()
         },
     );
-    // No security: the call opens now, not at 123.
-    assert_eq!(margin_call_at(&s, loan_id), START);
+    // No security: the call and the breach open now, not at 123 and 456.
+    // Everything else is kept as given.
+    assert_eq!(
+        s.registry.terms(&loan_id),
+        Terms {
+            margin_call_at: START,
+            default_breach_at: START,
+            ..copper_terms()
+        }
+    );
 
     e.ledger().set_timestamp(START + DAY);
     s.registry.set_terms(&loan_id, &copper_terms());
     assert_eq!(margin_call_at(&s, loan_id), START);
+    assert_eq!(default_breach_at(&s, loan_id), START);
 
-    // A prepayment of $8,000,000 counts at face: 75 %, cured.
+    // A prepayment of $8,000,000 counts at face: 75 %, cured and cleared.
     active(
         &s,
         loan_id,
         &usd_record(e, Protection::Prepayment, 8_000_000),
     );
     assert_eq!(margin_call_at(&s, loan_id), 0);
+    assert_eq!(default_breach_at(&s, loan_id), 0);
+
+    // New ratios apply at once: all three at 70 % open both, back to the
+    // copper terms clears both.
+    s.registry.set_terms(
+        &loan_id,
+        &Terms {
+            advance_ratio_bps: 7_000,
+            margin_call_ratio_bps: 7_000,
+            default_ratio_bps: 7_000,
+            ..copper_terms()
+        },
+    );
+    assert_eq!(margin_call_at(&s, loan_id), START + DAY);
+    assert_eq!(default_breach_at(&s, loan_id), START + DAY);
+    s.registry.set_terms(&loan_id, &copper_terms());
+    assert_eq!(margin_call_at(&s, loan_id), 0);
+    assert_eq!(default_breach_at(&s, loan_id), 0);
 }
 
 #[test]
@@ -1530,11 +1728,20 @@ fn set_terms_rejections() {
         s.registry.try_set_terms(&loan_id, &terms),
         Err(Ok(err(SecurityRegistryError::InvalidRatio)))
     );
+    let terms = Terms {
+        default_ratio_bps: 8_499,
+        ..copper_terms()
+    };
+    assert_eq!(
+        s.registry.try_set_terms(&loan_id, &terms),
+        Err(Ok(err(SecurityRegistryError::InvalidRatio)))
+    );
     // Equal ratios are allowed.
     s.registry.set_terms(
         &loan_id,
         &Terms {
             margin_call_ratio_bps: 8_000,
+            default_ratio_bps: 8_000,
             ..copper_terms()
         },
     );
