@@ -14,5 +14,7 @@ pub(crate) const SHIFT: u64 = 4 * 24 * 60 * 60;
 // Non-zero execution delay used to exercise the access-manager schedule flow.
 pub(crate) const EXECUTION_DELAY: u64 = 24 * 60 * 60;
 
+pub(crate) const DAY: u64 = 24 * 60 * 60;
+
 // Far-future voucher deadline so happy-path claims never expire.
 pub(crate) const MAX_DEADLINE: u64 = u64::MAX;

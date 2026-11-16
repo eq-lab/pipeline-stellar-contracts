@@ -1,8 +1,9 @@
 //! A loan's default end to end, with the real contracts: wires in, disburse,
 //! `set_default` carving the loan's PLUSD out of the vault into its pocket,
 //! a recovery released to the snapshot holders, a write-down burned from the
-//! pocket, claims, the reversal of a recovery, and the proceeds of enforced
-//! security booked as a recovery. After every step PLUSD
+//! pocket, claims, the reversal of a recovery, the proceeds of enforced
+//! security booked as a recovery, and the interest a reversed principal
+//! repayment restores. After every step PLUSD
 //! supply equals the minter's `total_assets`, and the capital wallet's
 //! `DEBT<nnnn>` follows the loan's outstanding through the minter's syncs.
 
@@ -10,6 +11,7 @@ use access_manager::{AccessManager, AccessManagerClient};
 use deal_token_factory::{DealTokenFactory, DealTokenFactoryClient};
 use loan_registry::{
     ClosureReason, ImmutableLoanData, LoanRegistry, LoanRegistryClient, LoanStatus,
+    MAX_RESTORE_EPOCHS, ONE,
 };
 use minter::{Minter, MinterClient, RateLimitConfig, RepaymentData, FEE_DELAY};
 use pocket::{Pocket, PocketClient};
@@ -20,6 +22,8 @@ use security_registry::{
 use staked_pipeline_usd::{StakedPipelineUSD, StakedPipelineUSDClient};
 use stellar_contract_utils::pausable::PausableError;
 
+use crate::constants::DAY;
+
 use soroban_sdk::{
     testutils::{Address as _, IssuerFlags, Ledger as _},
     token::{StellarAssetClient, TokenClient},
@@ -29,6 +33,7 @@ use soroban_sdk::{
 const UNIT: i128 = 10_000_000;
 const YEAR: u64 = 31_557_600;
 const TRANCHE: u128 = 1_000 * UNIT as u128;
+const RATE: u32 = 100_000; // 10%
 
 struct Setup<'a> {
     env: Env,
@@ -70,7 +75,7 @@ impl<'a> Setup<'a> {
         lp
     }
 
-    fn wire_in(&self, lp: &Address, amount: i128, ref_n: u8) {
+    fn wire_in(&self, lp: &Address, amount: i128, ref_n: u32) {
         self.minter
             .record_wire_in(&self.admin, lp, &amount, &0, &h(&self.env, ref_n));
     }
@@ -96,8 +101,11 @@ impl<'a> Setup<'a> {
     }
 }
 
-fn h(e: &Env, n: u8) -> BytesN<32> {
-    BytesN::from_array(e, &[n; 32])
+/// A distinct non-zero hash for each `n`.
+fn h(e: &Env, n: u32) -> BytesN<32> {
+    let mut bytes = [0xA5; 32];
+    bytes[..4].copy_from_slice(&n.to_be_bytes());
+    BytesN::from_array(e, &bytes)
 }
 
 /// A classic issuer account with the flags `issuer-init` sets.
@@ -183,7 +191,7 @@ fn setup<'a>() -> Setup<'a> {
             RateLimitConfig {
                 tx_limit: 1_000_000 * UNIT,
                 window_limit: 10_000_000 * UNIT,
-                window: 86_400,
+                window: DAY,
                 shift: 0,
             },
         ),
@@ -270,7 +278,7 @@ fn draw_and_disburse(s: &Setup, amount: i128) -> u32 {
         original_senior_tranche: TRANCHE,
         original_equity_tranche: 0,
         original_offtaker_price: 2 * TRANCHE,
-        senior_interest_rate: 100_000, // 10%
+        senior_interest_rate: RATE,
         origination_date: 0,
         original_maturity_date: YEAR,
     };
@@ -302,7 +310,7 @@ fn draw_and_disburse(s: &Setup, amount: i128) -> u32 {
             loan_id.into_val(e),
             amount.into_val(e),
             0u64.into_val(e),
-            h(e, 50 + loan_id as u8).into_val(e),
+            h(e, 50 + loan_id).into_val(e),
         ],
     );
     loan_id
@@ -318,6 +326,20 @@ fn recovery(principal: i128, interest: i128) -> RepaymentData {
         perf_fee: 0,
         oet_alloc: 0,
     }
+}
+
+fn reverse_repay(s: &Setup, loan_id: u32, repayment_id: u32, ref_hash: BytesN<32>) {
+    let e = &s.env;
+    s.exec(
+        &s.minter.address,
+        "reverse_repay",
+        vec![
+            e,
+            loan_id.into_val(e),
+            repayment_id.into_val(e),
+            ref_hash.into_val(e),
+        ],
+    );
 }
 
 fn loan_call(s: &Setup, func: &str, loan_id: u32, extra: Option<Val>) {
@@ -430,16 +452,7 @@ fn reversing_a_recovery_restores_the_pocket() {
         &h(&e, 3),
         &0,
     );
-    s.exec(
-        &s.minter.address,
-        "reverse_repay",
-        vec![
-            &e,
-            loan_id.into_val(&e),
-            repayment_id.into_val(&e),
-            h(&e, 4).into_val(&e),
-        ],
-    );
+    reverse_repay(&s, loan_id, repayment_id, h(&e, 4));
 
     let p = s.pocket.pocket(&loan_id);
     assert_eq!((p.held, p.released_total), (500 * UNIT, 0));
@@ -514,16 +527,7 @@ fn a_reversed_fee_never_reaches_a_default_snapshot() {
 
     // The repayment bounces: its fee is dropped, nothing leaves the vault.
     e.ledger().set_sequence_number(301);
-    s.exec(
-        &s.minter.address,
-        "reverse_repay",
-        vec![
-            &e,
-            paying.into_val(&e),
-            repayment_id.into_val(&e),
-            h(&e, 4).into_val(&e),
-        ],
-    );
+    reverse_repay(&s, paying, repayment_id, h(&e, 4));
     assert_eq!(s.minter.pending_fees(), 0);
     assert_eq!(s.vault.total_assets(), 500 * UNIT);
     s.assert_invariant();
@@ -571,8 +575,8 @@ fn enforced_security_is_a_recovery_and_default_works_with_the_vault_paused() {
                 advance_ratio_bps: 8_000,
                 margin_call_ratio_bps: 8_500,
                 default_ratio_bps: 9_000,
-                cure_period: 7 * 86_400,
-                price_stale_after: 2 * 86_400,
+                cure_period: 7 * DAY,
+                price_stale_after: 2 * DAY,
                 payment_term: PaymentTerm::OpenAccount,
                 grace_period: 0,
                 default_rate: 0,
@@ -686,4 +690,163 @@ fn enforced_security_is_a_recovery_and_default_works_with_the_vault_paused() {
         vec![&e, s.security.record(&kept)]
     );
     assert!(s.security.coverage(&loan_id) > 10_000);
+}
+
+// ################## REVERSED REPAYMENT INTEREST ##################
+
+/// CASH_REPORTER books a 100 PLUSD principal repayment on day 1, then the
+/// accrued interest daily, `interest_payments` times: each opens an epoch.
+/// Returns the principal repayment's id and the time of the last payment.
+fn principal_then_interest_payments(s: &Setup, loan_id: u32, interest_payments: u32) -> (u32, u64) {
+    let e = &s.env;
+    e.ledger().set_sequence_number(200);
+    e.ledger().set_timestamp(DAY);
+    let principal_id = s.minter.repay(
+        &s.admin,
+        &loan_id,
+        &recovery(100 * UNIT, 0),
+        &0,
+        &h(e, 1_000),
+        &0,
+    );
+    for i in 1..=interest_payments {
+        e.ledger().set_sequence_number(200 + i);
+        e.ledger().set_timestamp(DAY + u64::from(i) * DAY);
+        let interest = s.registry.accrued_interest(&loan_id) as i128;
+        s.minter.repay(
+            &s.admin,
+            &loan_id,
+            &recovery(0, interest),
+            &0,
+            &h(e, 1_000 + i),
+            &0,
+        );
+    }
+    (principal_id, DAY + u64::from(interest_payments) * DAY)
+}
+
+/// A reversal across `MAX_RESTORE_EPOCHS` epochs, the most it restores
+/// interest over, reads one ledger entry per epoch. Through RISK_COUNCIL's
+/// path it stays well inside mainnet's per-transaction footprint, which the
+/// test environment enforces.
+#[test]
+fn reversal_at_the_epoch_cap_restores_interest_within_the_footprint() {
+    let mut s = setup();
+    let e = s.env.clone();
+    let a = s.lp();
+    s.wire_in(&a, 1_000 * UNIT, 1);
+    let loan_id = draw_and_disburse(&s, 500 * UNIT);
+    // The reversal opens the last epoch.
+    let (principal_id, last) =
+        principal_then_interest_payments(&s, loan_id, MAX_RESTORE_EPOCHS - 1);
+
+    let reversal = last + DAY;
+    e.ledger().set_sequence_number(300);
+    e.ledger().set_timestamp(reversal);
+    let before = s.registry.accrued_interest(&loan_id);
+    reverse_repay(&s, loan_id, principal_id, h(&e, 9_999));
+    let resources = e.cost_estimate().resources();
+    let entries = resources.memory_read_entries + resources.disk_read_entries;
+    // Mainnet also counts the Wasm of each contract called (the test's are
+    // native): leave room for it under the limit of 100.
+    assert!(entries <= 80, "{entries} ledger entries read");
+
+    // The 100 PLUSD repaid on day 1, owed again until the reversal.
+    let elapsed = u128::from(reversal - DAY);
+    let restored =
+        (100 * UNIT as u128 * u128::from(RATE) * elapsed).div_ceil(loan_registry::YEAR * ONE);
+    assert_eq!(s.registry.accrued_interest(&loan_id) - before, restored);
+    assert_eq!(s.registry.outstanding(&loan_id), 500 * UNIT as u128);
+    s.assert_invariant();
+    s.assert_debt_mirrors(loan_id);
+}
+
+/// Far past the cap (100 epochs), the reversal still goes through, restoring
+/// no interest: RISK_COUNCIL adds it with `adjust_interest`.
+#[test]
+fn reversal_far_past_the_epoch_cap_still_goes_through() {
+    let mut s = setup();
+    let e = s.env.clone();
+    let a = s.lp();
+    s.wire_in(&a, 1_000 * UNIT, 1);
+    let loan_id = draw_and_disburse(&s, 500 * UNIT);
+    let (principal_id, last) = principal_then_interest_payments(&s, loan_id, 100);
+
+    e.ledger().set_sequence_number(400);
+    e.ledger().set_timestamp(last + DAY);
+    let before = s.registry.accrued_interest(&loan_id);
+    reverse_repay(&s, loan_id, principal_id, h(&e, 9_999));
+
+    assert_eq!(s.registry.accrued_interest(&loan_id), before);
+    assert_eq!(s.registry.outstanding(&loan_id), 500 * UNIT as u128);
+    s.assert_invariant();
+    s.assert_debt_mirrors(loan_id);
+}
+
+/// The audit finding's example (Certora), through the production path:
+/// month 1's interest is booked, a 500 PLUSD principal repayment on day 10 of
+/// month 2 is reversed by RISK_COUNCIL three days later, and CASH_REPORTER
+/// then books month 2's interest in full: what a loan without the repayment
+/// accrued.
+#[test]
+fn a_reversed_repayment_leaves_the_full_interest_bookable() {
+    let mut s = setup();
+    let e = s.env.clone();
+    let a = s.lp();
+    s.wire_in(&a, 2_000 * UNIT, 1);
+    let loan_id = draw_and_disburse(&s, 1_000 * UNIT);
+    let control = draw_and_disburse(&s, 1_000 * UNIT);
+    let month = YEAR / 12;
+
+    e.ledger().set_sequence_number(200);
+    e.ledger().set_timestamp(month);
+    let month_1 = s.registry.accrued_interest(&control) as i128;
+    for (i, id) in [loan_id, control].into_iter().enumerate() {
+        s.minter.repay(
+            &s.admin,
+            &id,
+            &recovery(0, month_1),
+            &0,
+            &h(&e, 100 + i as u32),
+            &0,
+        );
+    }
+
+    e.ledger().set_sequence_number(201);
+    e.ledger().set_timestamp(month + 10 * DAY);
+    let principal_id = s.minter.repay(
+        &s.admin,
+        &loan_id,
+        &recovery(500 * UNIT, 0),
+        &0,
+        &h(&e, 200),
+        &0,
+    );
+    e.ledger().set_sequence_number(202);
+    e.ledger().set_timestamp(month + 13 * DAY);
+    reverse_repay(&s, loan_id, principal_id, h(&e, 201));
+
+    e.ledger().set_sequence_number(203);
+    e.ledger().set_timestamp(2 * month);
+    let month_2 = s.registry.accrued_interest(&control) as i128;
+    for (i, id) in [loan_id, control].into_iter().enumerate() {
+        s.minter.repay(
+            &s.admin,
+            &id,
+            &recovery(0, month_2),
+            &0,
+            &h(&e, 300 + i as u32),
+            &0,
+        );
+    }
+    assert_eq!(
+        s.registry.cumulative_repayment_data(&loan_id),
+        s.registry.cumulative_repayment_data(&control)
+    );
+    assert_eq!(
+        s.registry.outstanding(&loan_id),
+        s.registry.outstanding(&control)
+    );
+    s.assert_invariant();
+    s.assert_debt_mirrors(loan_id);
 }

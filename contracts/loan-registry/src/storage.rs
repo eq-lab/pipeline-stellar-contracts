@@ -5,7 +5,7 @@ use crate::error::LoanRegistryError;
 use crate::types::{
     EconomicsEpoch, ImmutableLoanData, LoanStatus, MutableLoanData, RepaymentData, RepaymentTotals,
 };
-use crate::{ONE, YEAR};
+use crate::{MAX_RESTORE_EPOCHS, ONE, YEAR};
 
 #[contracttype]
 pub enum DataKey {
@@ -29,6 +29,11 @@ pub enum DataKey {
     Repayment(u32, u32),
     ReversedRepayment(u32, u32),
     Epoch(u32, u32),
+    /// The epoch `record_payment` opened for a repayment, so a reversal can
+    /// restore the interest its principal would have accrued since then.
+    /// Written only for repayments with principal; absent for those recorded
+    /// by an earlier contract version.
+    RepaymentEpoch(u32, u32),
 }
 
 // ################## COUNTERS ##################
@@ -228,6 +233,20 @@ pub fn set_reversed(e: &Env, loan_id: u32, repayment_id: u32) {
     extend_persistent(e, &key);
 }
 
+pub fn set_repayment_epoch(e: &Env, loan_id: u32, repayment_id: u32, epoch_id: u32) {
+    let key = DataKey::RepaymentEpoch(loan_id, repayment_id);
+    e.storage().persistent().set(&key, &epoch_id);
+    extend_persistent(e, &key);
+}
+
+pub fn repayment_epoch(e: &Env, loan_id: u32, repayment_id: u32) -> Option<u32> {
+    let key = DataKey::RepaymentEpoch(loan_id, repayment_id);
+    e.storage()
+        .persistent()
+        .get(&key)
+        .inspect(|_| extend_persistent(e, &key))
+}
+
 pub fn set_epoch(e: &Env, loan_id: u32, epoch_id: u32, epoch: &EconomicsEpoch) {
     let key = DataKey::Epoch(loan_id, epoch_id);
     e.storage().persistent().set(&key, epoch);
@@ -262,11 +281,24 @@ pub fn outstanding(e: &Env, loan_id: u32) -> u128 {
     m.disbursed - m.repaid - m.written_down
 }
 
+/// Interest on `principal` over `rate_seconds` (a rate times the seconds it
+/// applied, summed): `rate_seconds * principal / (YEAR * ONE)`, rounded up.
+/// The borrower owes it, and rounding every piece up means splitting a period
+/// into more epochs never accrues less than the period as a whole: interest
+/// computed over the whole period always fits under the cap `record_payment`
+/// puts on senior interest.
+fn pro_rata_interest(rate_seconds: u128, principal: u128) -> u128 {
+    (rate_seconds * principal).div_ceil(YEAR * ONE)
+}
+
 /// Interest accrued under `epoch`'s terms, on `outstanding`, since it took
-/// effect: `elapsed * rate * outstanding / (YEAR * ONE)`.
+/// effect.
 fn epoch_interest(e: &Env, epoch: &EconomicsEpoch, outstanding: u128) -> u128 {
     let elapsed = u128::from(e.ledger().timestamp() - epoch.effective_from);
-    elapsed * u128::from(epoch.senior_interest_rate) * outstanding / (YEAR * ONE)
+    pro_rata_interest(
+        elapsed * u128::from(epoch.senior_interest_rate),
+        outstanding,
+    )
 }
 
 /// Closes the currently open epoch — capitalizing interest accrued on the
@@ -297,8 +329,8 @@ pub fn advance_epoch(e: &Env, loan_id: u32) -> bool {
         true
     } else {
         let outstanding_before = mutable.disbursed - mutable.repaid - mutable.written_down;
+        let prev = get_epoch(e, loan_id, mutable.open_epoch_id());
         let epoch_id = mutable.next_economics_epochs_id;
-        let prev = get_epoch(e, loan_id, epoch_id - 1);
         let accrued = epoch_interest(e, &prev, outstanding_before);
         set_epoch(
             e,
@@ -317,6 +349,45 @@ pub fn advance_epoch(e: &Env, loan_id: u32) -> bool {
     }
 }
 
+/// For the reversal of `repayment_id`, which repaid `principal`: adds to the
+/// open epoch's carried interest what that principal would have accrued since
+/// the repayment, under each epoch's own rate, and returns it. Call after
+/// [`advance_epoch`] has closed the time since on the reduced principal.
+///
+/// `Some(0)` without principal. `None`, restoring nothing, when the
+/// repayment's epoch was not stored (an earlier contract version) or more
+/// than [`MAX_RESTORE_EPOCHS`] epochs have opened since it.
+pub fn restore_reversed_interest(
+    e: &Env,
+    loan_id: u32,
+    repayment_id: u32,
+    principal: u128,
+) -> Option<u128> {
+    if principal == 0 {
+        return Some(0);
+    }
+    let from = repayment_epoch(e, loan_id, repayment_id)?;
+    let open = get_mutable(e, loan_id).open_epoch_id();
+    if open - from > MAX_RESTORE_EPOCHS {
+        return None;
+    }
+    let mut epoch = get_epoch(e, loan_id, from);
+    let mut rate_seconds = 0;
+    for epoch_id in from + 1..=open {
+        let next = get_epoch(e, loan_id, epoch_id);
+        let elapsed = u128::from(next.effective_from - epoch.effective_from);
+        rate_seconds += elapsed * u128::from(epoch.senior_interest_rate);
+        epoch = next;
+    }
+    // `epoch` is now the open one.
+    let restored = pro_rata_interest(rate_seconds, principal);
+    if restored > 0 {
+        epoch.accrued_interest += restored;
+        set_epoch(e, loan_id, open, &epoch);
+    }
+    Some(restored)
+}
+
 /// Rollover / amendment: closes the open epoch under its old terms (if one
 /// is open — a loan can be amended while still `Approved`, before any epoch
 /// exists) and records the new rate/maturity, opening a fresh epoch only if
@@ -325,8 +396,8 @@ pub fn set_terms(e: &Env, loan_id: u32, new_rate: u32, new_maturity_timestamp: u
     let mut mutable = get_mutable(e, loan_id);
     if mutable.next_economics_epochs_id > 0 {
         let outstanding_before = mutable.disbursed - mutable.repaid - mutable.written_down;
+        let prev = get_epoch(e, loan_id, mutable.open_epoch_id());
         let epoch_id = mutable.next_economics_epochs_id;
-        let prev = get_epoch(e, loan_id, epoch_id - 1);
         let accrued = epoch_interest(e, &prev, outstanding_before);
         set_epoch(
             e,
@@ -355,7 +426,7 @@ pub fn accrued_interest(e: &Env, loan_id: u32) -> u128 {
     if mutable.next_economics_epochs_id == 0 || mutable.status == LoanStatus::Closed {
         return 0;
     }
-    let epoch = get_epoch(e, loan_id, mutable.next_economics_epochs_id - 1);
+    let epoch = get_epoch(e, loan_id, mutable.open_epoch_id());
     let outstanding = mutable.disbursed - mutable.repaid - mutable.written_down;
     let gross = epoch.accrued_interest + epoch_interest(e, &epoch, outstanding);
 
