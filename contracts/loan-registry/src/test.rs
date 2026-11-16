@@ -2,8 +2,8 @@
 use access_manager::{AccessManager, AccessManagerClient, AccessManagerError};
 use soroban_sdk::{
     contract, contractimpl, symbol_short,
-    testutils::{Address as _, Ledger as _},
-    vec, Address, BytesN, Env, IntoVal, String, Symbol, TryFromVal, Val, Vec,
+    testutils::{Address as _, Events as _, Ledger as _},
+    vec, Address, BytesN, Env, Event, IntoVal, String, Symbol, TryFromVal, Val, Vec,
 };
 use stellar_contract_utils::pausable::PausableError;
 
@@ -21,6 +21,7 @@ const DEFAULT_RATE: u32 = ONE as u32 / 10;
 const DEFAULT_METADATA_URI: &str = "metadata uri";
 const DEFAULT_MAX_FEE_BPS: u32 = 2_000;
 const DEFAULT_MAX_RESIDUAL: u128 = 1_000;
+const DAY: u64 = 86_400;
 
 // ################## MOCK sPLUSD / POCKET ##################
 
@@ -251,6 +252,20 @@ fn default_repayment() -> RepaymentData {
         perf_fee: 0,
         oet_alloc: 0,
     }
+}
+
+fn principal_repayment(amount: u128) -> RepaymentData {
+    let mut repayment = default_repayment();
+    repayment.senior_principal_repaid = amount;
+    repayment.offtaker_received = amount;
+    repayment
+}
+
+fn interest_repayment(amount: u128) -> RepaymentData {
+    let mut repayment = default_repayment();
+    repayment.senior_interest = amount;
+    repayment.offtaker_received = amount;
+    repayment
 }
 
 // ################## DRAW / METADATA ##################
@@ -691,9 +706,7 @@ fn record_payment_rejects_interest_exceeding_accrued() {
     disburse_full(&s, loan_id);
     s.env.ledger().set_timestamp(YEAR as u64);
 
-    let mut bad = default_repayment();
-    bad.senior_interest = 100_000_001;
-    bad.offtaker_received = bad.senior_interest;
+    let bad = interest_repayment(100_000_001);
     assert_eq!(
         s.registry.try_record_payment(&loan_id, &bad),
         Err(Ok(LoanRegistryError::InterestExceedsMax.into()))
@@ -736,9 +749,7 @@ fn record_payment_rejects_repaid_exceeding_disbursed() {
     // Only half drawn.
     s.registry.disburse(&loan_id, &(DEFAULT_SENIOR_TRANCHE / 2));
 
-    let mut bad = default_repayment();
-    bad.senior_principal_repaid = DEFAULT_SENIOR_TRANCHE / 2 + 1;
-    bad.offtaker_received = bad.senior_principal_repaid;
+    let bad = principal_repayment(DEFAULT_SENIOR_TRANCHE / 2 + 1);
     assert_eq!(
         s.registry.try_record_payment(&loan_id, &bad),
         Err(Ok(LoanRegistryError::RepaidExceedsDisbursed.into()))
@@ -791,9 +802,7 @@ fn record_payment_on_default_allows_recovery_and_rejects_fees() {
     );
 
     // A pure principal recovery is allowed.
-    let mut recovery = default_repayment();
-    recovery.senior_principal_repaid = 1_000_000;
-    recovery.offtaker_received = 1_000_000;
+    let recovery = principal_repayment(1_000_000);
     let (_, carved_out) = s.registry.record_payment(&loan_id, &recovery);
     assert!(carved_out);
     assert_eq!(
@@ -808,9 +817,7 @@ fn unrecord_payment_reverses_state() {
     let loan_id = draw_default_loan(&s);
     disburse_full(&s, loan_id);
 
-    let mut repayment = default_repayment();
-    repayment.senior_principal_repaid = 10_000_000;
-    repayment.offtaker_received = 10_000_000;
+    let repayment = principal_repayment(10_000_000);
     let (repayment_id, _) = s.registry.record_payment(&loan_id, &repayment);
 
     let outstanding_before_reversal = s.registry.outstanding(&loan_id);
@@ -841,6 +848,367 @@ fn unrecord_payment_rejects_double_reversal() {
         s.registry.try_unrecord_payment(&loan_id, &repayment_id),
         Err(Ok(LoanRegistryError::RepaymentAlreadyReversed.into()))
     );
+}
+
+// ################## reversal restores interest ##################
+
+/// Interest a reversal restores on `principal`, given the sum of
+/// `rate * seconds` over the span: rounded up, once.
+fn restored_interest(principal: u128, rate_seconds: u128) -> u128 {
+    (principal * rate_seconds).div_ceil(YEAR * ONE)
+}
+
+fn rate_seconds(rate: u32, elapsed: u64) -> u128 {
+    u128::from(rate) * u128::from(elapsed)
+}
+
+/// Every epoch (and the restoration) rounds its interest up, so splitting a
+/// period into more epochs never accrues less, and at most one unit more per
+/// extra epoch.
+fn assert_within_rounding(actual: u128, expected: u128, extra_epochs: u128) {
+    assert!(
+        actual >= expected && actual - expected <= extra_epochs,
+        "accrued {actual}, expected {expected} (tolerance +{extra_epochs})"
+    );
+}
+
+/// Whether the registry's last invocation emitted `event`.
+fn emitted(s: &Setup, event: impl Event) -> bool {
+    let event = event.to_xdr(&s.env, &s.registry.address);
+    s.env
+        .events()
+        .all()
+        .filter_by_contract(&s.registry.address)
+        .events()
+        .contains(&event)
+}
+
+/// The event of a reversal that leaves the whole tranche outstanding again,
+/// as every reversal checked here does.
+fn reversed_in_full(
+    loan_id: u32,
+    repayment_id: u32,
+    repayment: RepaymentData,
+    interest_restored: Option<u128>,
+) -> event::PaymentUnrecorded {
+    event::PaymentUnrecorded {
+        loan_id,
+        repayment_id,
+        repayment,
+        outstanding: DEFAULT_SENIOR_TRANCHE,
+        interest_restored,
+    }
+}
+
+fn amend_rate(s: &Setup, loan_id: u32, rate: u32) {
+    let e = &s.env;
+    exec_via_access_manager(
+        s,
+        &s.servicer,
+        "amend_economics",
+        vec![
+            e,
+            loan_id.into_val(e),
+            rate.into_val(e),
+            (2 * YEAR as u64).into_val(e),
+        ],
+    );
+}
+
+/// Draws and fully disburses two identical loans at t = 0: the second is the
+/// control, which never sees the reversed repayment.
+fn loan_and_control(s: &Setup) -> (u32, u32) {
+    let loan_id = draw_default_loan(s);
+    let control = draw_default_loan(s);
+    disburse_full(s, loan_id);
+    disburse_full(s, control);
+    (loan_id, control)
+}
+
+#[test]
+fn unrecord_payment_restores_interest_since_the_repayment() {
+    let s = setup();
+    let (loan_id, control) = loan_and_control(&s);
+    let half = DEFAULT_SENIOR_TRANCHE / 2;
+
+    s.env.ledger().set_timestamp(10 * DAY);
+    let (repayment_id, _) = s
+        .registry
+        .record_payment(&loan_id, &principal_repayment(half));
+
+    s.env.ledger().set_timestamp(13 * DAY);
+    let before = s.registry.accrued_interest(&loan_id);
+    // The three days the reversed half was off the books are charged at once.
+    let restored = restored_interest(half, rate_seconds(DEFAULT_RATE, 3 * DAY));
+    s.registry.unrecord_payment(&loan_id, &repayment_id);
+    assert!(emitted(
+        &s,
+        reversed_in_full(
+            loan_id,
+            repayment_id,
+            principal_repayment(half),
+            Some(restored)
+        )
+    ));
+    assert_eq!(s.registry.accrued_interest(&loan_id) - before, restored);
+
+    s.env.ledger().set_timestamp(30 * DAY);
+    let money = s.registry.loan_money(&loan_id);
+    assert_eq!(money.outstanding, s.registry.outstanding(&control));
+    assert_eq!(
+        money.accrued_interest,
+        s.registry.accrued_interest(&loan_id)
+    );
+    assert_within_rounding(
+        money.accrued_interest,
+        s.registry.accrued_interest(&control),
+        3,
+    );
+}
+
+#[test]
+fn unrecord_payment_restores_interest_at_each_epochs_rate() {
+    let s = setup();
+    let (loan_id, control) = loan_and_control(&s);
+    let half = DEFAULT_SENIOR_TRANCHE / 2;
+    let new_rate = ONE as u32 / 5; // 20%
+
+    s.env.ledger().set_timestamp(10 * DAY);
+    let (repayment_id, _) = s
+        .registry
+        .record_payment(&loan_id, &principal_repayment(half));
+
+    s.env.ledger().set_timestamp(11 * DAY);
+    amend_rate(&s, loan_id, new_rate);
+    amend_rate(&s, control, new_rate);
+
+    s.env.ledger().set_timestamp(13 * DAY);
+    let before = s.registry.accrued_interest(&loan_id);
+    s.registry.unrecord_payment(&loan_id, &repayment_id);
+    // One rounding over both rates, not one per epoch.
+    assert_eq!(
+        s.registry.accrued_interest(&loan_id) - before,
+        restored_interest(
+            half,
+            rate_seconds(DEFAULT_RATE, DAY) + rate_seconds(new_rate, 2 * DAY)
+        )
+    );
+
+    s.env.ledger().set_timestamp(30 * DAY);
+    assert_within_rounding(
+        s.registry.accrued_interest(&loan_id),
+        s.registry.accrued_interest(&control),
+        4,
+    );
+}
+
+/// The audit finding's example (Certora): interest invoiced monthly, a
+/// principal repayment on day 10 of month 2 reversed three days later. The
+/// borrower's month-2 interest, what the control loan accrued, must book.
+#[test]
+fn unrecord_payment_lets_the_borrowers_full_interest_book() {
+    let s = setup();
+    let (loan_id, control) = loan_and_control(&s);
+    let month = YEAR as u64 / 12;
+
+    s.env.ledger().set_timestamp(month);
+    let month_1 = s.registry.accrued_interest(&control);
+    s.registry
+        .record_payment(&loan_id, &interest_repayment(month_1));
+    s.registry
+        .record_payment(&control, &interest_repayment(month_1));
+
+    s.env.ledger().set_timestamp(month + 10 * DAY);
+    let (repayment_id, _) = s
+        .registry
+        .record_payment(&loan_id, &principal_repayment(DEFAULT_SENIOR_TRANCHE / 2));
+    s.env.ledger().set_timestamp(month + 13 * DAY);
+    s.registry.unrecord_payment(&loan_id, &repayment_id);
+
+    s.env.ledger().set_timestamp(2 * month);
+    let month_2 = s.registry.accrued_interest(&control);
+    s.registry
+        .record_payment(&loan_id, &interest_repayment(month_2));
+    s.registry
+        .record_payment(&control, &interest_repayment(month_2));
+    assert_eq!(
+        s.registry.cumulative_repayment_data(&loan_id),
+        s.registry.cumulative_repayment_data(&control)
+    );
+}
+
+#[test]
+fn unrecord_payment_in_the_same_ledger_restores_nothing() {
+    let s = setup();
+    let (loan_id, control) = loan_and_control(&s);
+
+    s.env.ledger().set_timestamp(10 * DAY);
+    let before = s.registry.accrued_interest(&loan_id);
+    let (repayment_id, _) = s
+        .registry
+        .record_payment(&loan_id, &principal_repayment(DEFAULT_SENIOR_TRANCHE / 2));
+    s.registry.unrecord_payment(&loan_id, &repayment_id);
+    assert!(emitted(
+        &s,
+        reversed_in_full(
+            loan_id,
+            repayment_id,
+            principal_repayment(DEFAULT_SENIOR_TRANCHE / 2),
+            Some(0)
+        )
+    ));
+    assert_eq!(s.registry.accrued_interest(&loan_id), before);
+
+    s.env.ledger().set_timestamp(30 * DAY);
+    assert_within_rounding(
+        s.registry.accrued_interest(&loan_id),
+        s.registry.accrued_interest(&control),
+        1,
+    );
+}
+
+#[test]
+fn unrecord_payment_with_later_repayments_and_interest_matches_control() {
+    let s = setup();
+    let (loan_id, control) = loan_and_control(&s);
+    let half = DEFAULT_SENIOR_TRANCHE / 2;
+
+    // Reversed later: half the principal plus the interest accrued so far.
+    s.env.ledger().set_timestamp(10 * DAY);
+    let interest = s.registry.accrued_interest(&loan_id);
+    let mut first = principal_repayment(half);
+    first.senior_interest = interest;
+    first.offtaker_received += interest;
+    let (first_id, _) = s.registry.record_payment(&loan_id, &first);
+
+    // Kept: the other half, on both loans. It pays the loan off for now, so
+    // nothing accrues on it until the reversal.
+    s.env.ledger().set_timestamp(20 * DAY);
+    s.registry
+        .record_payment(&loan_id, &principal_repayment(half));
+    s.registry
+        .record_payment(&control, &principal_repayment(half));
+    assert_eq!(s.registry.outstanding(&loan_id), 0);
+
+    s.env.ledger().set_timestamp(25 * DAY);
+    s.registry.unrecord_payment(&loan_id, &first_id);
+    assert_eq!(s.registry.outstanding(&loan_id), half);
+
+    s.env.ledger().set_timestamp(30 * DAY);
+    assert_within_rounding(
+        s.registry.accrued_interest(&loan_id),
+        s.registry.accrued_interest(&control),
+        4,
+    );
+}
+
+#[test]
+fn unrecord_payment_without_stored_epoch_restores_nothing() {
+    let s = setup();
+    let (loan_id, _) = loan_and_control(&s);
+
+    s.env.ledger().set_timestamp(10 * DAY);
+    let (repayment_id, _) = s
+        .registry
+        .record_payment(&loan_id, &principal_repayment(DEFAULT_SENIOR_TRANCHE / 2));
+    // Raw removal: as for a repayment recorded by an earlier contract version.
+    s.env.as_contract(&s.registry.address, || {
+        s.env
+            .storage()
+            .persistent()
+            .remove(&store::DataKey::RepaymentEpoch(loan_id, repayment_id));
+    });
+
+    s.env.ledger().set_timestamp(13 * DAY);
+    let before = s.registry.accrued_interest(&loan_id);
+    s.registry.unrecord_payment(&loan_id, &repayment_id);
+    assert!(emitted(
+        &s,
+        reversed_in_full(
+            loan_id,
+            repayment_id,
+            principal_repayment(DEFAULT_SENIOR_TRANCHE / 2),
+            None
+        )
+    ));
+    assert_eq!(s.registry.accrued_interest(&loan_id), before);
+    assert_eq!(s.registry.outstanding(&loan_id), DEFAULT_SENIOR_TRANCHE);
+}
+
+#[test]
+fn interest_only_repayment_stores_no_epoch_and_reverses_with_nothing_to_restore() {
+    let s = setup();
+    let (loan_id, _) = loan_and_control(&s);
+
+    s.env.ledger().set_timestamp(10 * DAY);
+    let interest = s.registry.accrued_interest(&loan_id);
+    let (repayment_id, _) = s
+        .registry
+        .record_payment(&loan_id, &interest_repayment(interest));
+    let stored = s.env.as_contract(&s.registry.address, || {
+        store::repayment_epoch(&s.env, loan_id, repayment_id)
+    });
+    assert_eq!(stored, None);
+
+    s.env.ledger().set_timestamp(13 * DAY);
+    s.registry.unrecord_payment(&loan_id, &repayment_id);
+    assert!(emitted(
+        &s,
+        reversed_in_full(loan_id, repayment_id, interest_repayment(interest), Some(0))
+    ));
+    // The reversed interest is owed again.
+    assert!(s.registry.accrued_interest(&loan_id) > interest);
+}
+
+/// Records `count` empty repayments an hour apart, after `start`: each opens
+/// an epoch. Returns the last one's time.
+fn open_epochs(s: &Setup, loan_id: u32, start: u64, count: u32) -> u64 {
+    let mut now = start;
+    for _ in 0..count {
+        now += 3_600;
+        s.env.ledger().set_timestamp(now);
+        s.registry.record_payment(&loan_id, &default_repayment());
+    }
+    now
+}
+
+#[test]
+fn unrecord_payment_restores_interest_up_to_the_epoch_cap() {
+    let s = setup();
+    let (at_cap, past_cap) = loan_and_control(&s);
+    let half = DEFAULT_SENIOR_TRANCHE / 2;
+
+    s.env.ledger().set_timestamp(10 * DAY);
+    let (at_cap_id, _) = s
+        .registry
+        .record_payment(&at_cap, &principal_repayment(half));
+    let (past_cap_id, _) = s
+        .registry
+        .record_payment(&past_cap, &principal_repayment(half));
+    // The reversal opens one more epoch: MAX_RESTORE_EPOCHS in all, and one
+    // past it.
+    open_epochs(&s, at_cap, 10 * DAY, MAX_RESTORE_EPOCHS - 1);
+    open_epochs(&s, past_cap, 10 * DAY, MAX_RESTORE_EPOCHS);
+
+    s.env.ledger().set_timestamp(13 * DAY);
+    let before = s.registry.accrued_interest(&at_cap);
+    let restored = restored_interest(half, rate_seconds(DEFAULT_RATE, 3 * DAY));
+    s.registry.unrecord_payment(&at_cap, &at_cap_id);
+    assert!(emitted(
+        &s,
+        reversed_in_full(at_cap, at_cap_id, principal_repayment(half), Some(restored))
+    ));
+    assert_eq!(s.registry.accrued_interest(&at_cap) - before, restored);
+
+    // Past the cap the reversal still goes through, restoring no interest.
+    let before = s.registry.accrued_interest(&past_cap);
+    s.registry.unrecord_payment(&past_cap, &past_cap_id);
+    assert!(emitted(
+        &s,
+        reversed_in_full(past_cap, past_cap_id, principal_repayment(half), None)
+    ));
+    assert_eq!(s.registry.accrued_interest(&past_cap), before);
+    assert_eq!(s.registry.outstanding(&past_cap), DEFAULT_SENIOR_TRANCHE);
 }
 
 // ################## default / write_down / cure ##################
@@ -1063,9 +1431,7 @@ fn close_loan_waives_residual_within_max() {
 
     s.env.ledger().set_timestamp(1);
     // 1 second of accrual at 10% APY on 1e9 is well under DEFAULT_MAX_RESIDUAL.
-    let mut repay = default_repayment();
-    repay.senior_principal_repaid = DEFAULT_SENIOR_TRANCHE;
-    repay.offtaker_received = DEFAULT_SENIOR_TRANCHE;
+    let repay = principal_repayment(DEFAULT_SENIOR_TRANCHE);
     s.registry.record_payment(&loan_id, &repay);
     assert_eq!(s.registry.outstanding(&loan_id), 0);
 
@@ -1093,9 +1459,7 @@ fn close_loan_rejects_residual_above_max() {
     let e = &s.env;
 
     s.env.ledger().set_timestamp(YEAR as u64);
-    let mut repay = default_repayment();
-    repay.senior_principal_repaid = DEFAULT_SENIOR_TRANCHE;
-    repay.offtaker_received = DEFAULT_SENIOR_TRANCHE;
+    let repay = principal_repayment(DEFAULT_SENIOR_TRANCHE);
     s.registry.record_payment(&loan_id, &repay);
     // Full year of interest (100M) never got paid off: way above max_residual.
     assert!(s.registry.accrued_interest(&loan_id) > DEFAULT_MAX_RESIDUAL);

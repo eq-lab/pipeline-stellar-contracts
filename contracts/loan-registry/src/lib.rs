@@ -30,6 +30,12 @@ mod test;
 pub const ONE: u128 = 1_000_000;
 /// Seconds in a (365.25-day) year, used to pro-rate interest.
 pub const YEAR: u128 = 31_557_600;
+/// Most epochs opened since a repayment for its reversal to still restore
+/// the principal's interest: the reversal reads each of them, plus the
+/// repayment's own. Past it the reversal restores none, and says so.
+pub const MAX_RESTORE_EPOCHS: u32 = 32;
+// The spec docs of `unrecord_payment` and `PaymentUnrecorded` state the number.
+const _: () = assert!(MAX_RESTORE_EPOCHS == 32);
 
 /// PLUSD amounts are `i128`; loan money here is `u128`.
 fn to_i128(e: &Env, amount: u128) -> i128 {
@@ -303,6 +309,10 @@ impl LoanRegistry {
         cumulative.oet_alloc += repayment.oet_alloc;
         store::set_cumulative_repayment(e, loan_id, &cumulative);
         store::set_repayment(e, loan_id, repayment_id, &repayment);
+        // Only a principal reversal restores interest from it.
+        if repayment.senior_principal_repaid > 0 {
+            store::set_repayment_epoch(e, loan_id, repayment_id, mutable.open_epoch_id());
+        }
 
         let outstanding = store::outstanding(e, loan_id);
         event::PaymentRecorded {
@@ -315,8 +325,16 @@ impl LoanRegistry {
         (repayment_id, carved_out)
     }
 
-    /// Reverses a previously recorded repayment (once only). Returns the
+    /// Reverses a previously recorded repayment (once only), as if it had
+    /// never been booked: the reversed principal is owed again, and so is the
+    /// interest it would have accrued since the repayment. Returns the
     /// reversed [`RepaymentData`].
+    ///
+    /// The interest is not restored (the event's `interest_restored` is
+    /// `None`) for a repayment recorded by an earlier contract version, or
+    /// when more than 32 epochs have opened since it; the risk council then
+    /// adds it with `adjust_interest`. The reversal itself always goes
+    /// through.
     #[when_not_paused]
     pub fn unrecord_payment(e: &Env, loan_id: u32, id: u32) -> RepaymentData {
         let minter = store::minter(e);
@@ -340,6 +358,9 @@ impl LoanRegistry {
 
         store::advance_epoch(e, loan_id);
 
+        let interest_restored =
+            store::restore_reversed_interest(e, loan_id, id, repayment.senior_principal_repaid);
+
         let mut mutable = store::get_mutable(e, loan_id);
         mutable.repaid -= repayment.senior_principal_repaid;
         store::set_mutable(e, loan_id, &mutable);
@@ -360,6 +381,7 @@ impl LoanRegistry {
             repayment_id: id,
             repayment: repayment.clone(),
             outstanding,
+            interest_restored,
         }
         .publish(e);
         repayment

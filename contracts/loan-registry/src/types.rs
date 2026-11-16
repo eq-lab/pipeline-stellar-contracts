@@ -92,6 +92,14 @@ pub struct MutableLoanData {
     pub interest_adjustment: i128,
 }
 
+impl MutableLoanData {
+    /// The open epoch's id. Only once one is open
+    /// (`next_economics_epochs_id > 0`).
+    pub fn open_epoch_id(&self) -> u32 {
+        self.next_economics_epochs_id - 1
+    }
+}
+
 /// Running repayment totals for a loan, net of `unrecord_payment`. Principal
 /// is not repeated here: it is [`MutableLoanData::repaid`].
 #[contracttype]

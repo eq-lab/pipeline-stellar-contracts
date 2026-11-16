@@ -67,10 +67,14 @@ pub struct PaymentRecorded {
     pub outstanding: u128,
 }
 
-/// Emitted when a repayment is reversed.
+/// Emitted when a repayment is reversed. `interest_restored` is the interest
+/// the reversed principal accrued between the repayment and its reversal,
+/// added back to the loan's accrued interest. `None` means it was not
+/// restored (a repayment recorded by an earlier contract version, or more
+/// than 32 epochs back): the risk council adds it with `adjust_interest`.
 ///
 /// * topics - `["payment_unrecorded", loan_id: u32, repayment_id: u32]`
-/// * data - `[repayment: RepaymentData, outstanding: u128]`
+/// * data - `[repayment: RepaymentData, outstanding: u128, interest_restored: Option<u128>]`
 #[contractevent]
 #[derive(Clone)]
 pub struct PaymentUnrecorded {
@@ -80,6 +84,7 @@ pub struct PaymentUnrecorded {
     pub repayment_id: u32,
     pub repayment: RepaymentData,
     pub outstanding: u128,
+    pub interest_restored: Option<u128>,
 }
 
 /// Emitted when a loan is moved into default. `moved` is the PLUSD carved
