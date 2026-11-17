@@ -14,7 +14,8 @@ pub enum MinterError {
     NotInitialized = 5,
     /// Amount must be greater than zero (and non-negative where signed).
     InvalidAmount = 6,
-    /// This `ref_hash` was already used.
+    /// This reference hash (a `ref_hash`, or `record_correction`'s
+    /// `reason_hash`) was already used.
     RefHashSeen = 7,
     /// The operation would take `bank_cash` below zero.
     InsufficientBankCash = 8,
@@ -50,8 +51,9 @@ pub enum MinterError {
     WrongEntry = 26,
     /// The vault reported pulling more than requested.
     PulledMoreThanRequested = 27,
-    /// A call that mints PLUSD was given the zero `ref_hash`, which would
-    /// skip the replay check.
+    /// The call was given the zero reference hash (a `ref_hash`, or
+    /// `record_correction`'s `reason_hash`): every booking must name the
+    /// record it comes from, so the replay check can refuse a second run.
     MissingRef = 28,
     /// More yield taken back from an epoch than was booked in it (or the
     /// epoch is still to come).

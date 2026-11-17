@@ -62,7 +62,10 @@ fn require_positive(e: &Env, amount: i128) {
     }
 }
 
-fn zero_hash(e: &Env) -> BytesN<32> {
+/// The "no reference" value, all zeros. A record holds it in `return_ref` /
+/// `WireOut::ref_hash` until a reference is set, and `consume_ref` refuses
+/// it, so a stored zero always means "not set".
+fn no_ref(e: &Env) -> BytesN<32> {
     BytesN::from_array(e, &[0u8; 32])
 }
 
@@ -129,7 +132,7 @@ impl Minter {
         Self::ensure_can_call(e, &caller, "record_wire_in");
         extend_instance(e);
         require_positive(e, amount);
-        Self::consume_mint_ref(e, &ref_hash);
+        Self::consume_ref(e, &ref_hash);
         Self::apply_budget(e, amount);
         Self::add_bank_cash(e, amount);
 
@@ -150,7 +153,7 @@ impl Minter {
                 value_date,
                 ref_hash: ref_hash.clone(),
                 status,
-                return_ref: zero_hash(e),
+                return_ref: no_ref(e),
             },
         );
         event::WireIn {
@@ -326,7 +329,7 @@ impl Minter {
             + to_i128(e, repayment.perf_fee)
             + to_i128(e, repayment.oet_alloc);
 
-        Self::consume_mint_ref(e, &ref_hash);
+        Self::consume_ref(e, &ref_hash);
         if interest + fees > 0 {
             Self::apply_budget(e, interest + fees);
         }
@@ -449,7 +452,7 @@ impl Minter {
                 amount,
                 requested_at: e.ledger().timestamp(),
                 status: WireOutStatus::Pending,
-                ref_hash: zero_hash(e),
+                ref_hash: no_ref(e),
             },
         );
         event::WireOutRequested { id, lp, amount }.publish(e);
@@ -609,7 +612,7 @@ impl Minter {
         Self::ensure_can_call(e, &caller, "record_income");
         extend_instance(e);
         require_positive(e, delta);
-        Self::consume_mint_ref(e, &ref_hash);
+        Self::consume_ref(e, &ref_hash);
         Self::apply_budget(e, delta);
         Self::add_bank_cash(e, delta);
         Self::book_yield(e, delta);
@@ -628,11 +631,16 @@ impl Minter {
         Self::record_cash(e, CashReason::Expense, -delta, value_date, ref_hash);
     }
 
-    /// Signed `bank_cash`-only correction of a recorded entry.
+    /// Corrects `bank_cash` by `delta` (which may be negative) against
+    /// recorded entry `original_id`, touching nothing else. `reason_hash`
+    /// names this correction. It is checked against the same set of used
+    /// references as every `ref_hash`, so it is used once and must differ
+    /// from the corrected entry's own `ref_hash`.
     #[only_owner]
     pub fn record_correction(e: &Env, delta: i128, reason_hash: BytesN<32>, original_id: u32) {
         extend_instance(e);
         store::cash_entry(e, original_id);
+        Self::consume_ref(e, &reason_hash);
         let updated = store::bank_cash(e) + delta;
         if updated < 0 {
             panic_with_error!(e, MinterError::InsufficientBankCash);
@@ -949,26 +957,22 @@ impl Minter {
         }
     }
 
-    /// Rejects a `ref_hash` seen before and remembers it. The zero hash means
-    /// "none" and is never recorded (minting calls refuse it: see
-    /// `consume_mint_ref`).
+    /// Rejects the zero hash and any `ref_hash` seen before, then remembers
+    /// it, so every booking names its record and one record is booked once.
+    ///
+    /// Why the zero hash is refused: a transaction that fails does not use
+    /// up the nonce of an authorization entry it carries, so the operator's
+    /// authorized call can still be submitted later, by anyone. If the
+    /// operator authorizes the call again, both could land. A reference
+    /// that is mandatory and used once lets only one of them be booked.
     fn consume_ref(e: &Env, ref_hash: &BytesN<32>) {
-        if *ref_hash == zero_hash(e) {
-            return;
+        if *ref_hash == no_ref(e) {
+            panic_with_error!(e, MinterError::MissingRef);
         }
         if store::ref_seen(e, ref_hash) {
             panic_with_error!(e, MinterError::RefHashSeen);
         }
         store::mark_ref(e, ref_hash);
-    }
-
-    /// `consume_ref` for the calls that mint PLUSD against a bank record:
-    /// the zero hash is refused, so the same record cannot mint twice.
-    fn consume_mint_ref(e: &Env, ref_hash: &BytesN<32>) {
-        if *ref_hash == zero_hash(e) {
-            panic_with_error!(e, MinterError::MissingRef);
-        }
-        Self::consume_ref(e, ref_hash);
     }
 
     fn add_bank_cash(e: &Env, amount: i128) {
