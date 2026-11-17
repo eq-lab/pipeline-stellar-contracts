@@ -442,8 +442,8 @@ impl LoanRegistry {
     /// Moves a `Performing`/`WatchList` loan into `Default`. The first time
     /// only, carves the loan's outstanding out of the vault into its pocket
     /// (owned by the share holders at the end of this ledger). What the vault
-    /// cannot cover is not a loss yet (it may still be recovered): it reaches
-    /// `unabsorbed_total` only if written down. A cured loan defaulted again
+    /// cannot cover is not a loss yet (it may still be recovered): it counts
+    /// only if written down (see `write_down`). A cured loan defaulted again
     /// keeps its original pocket.
     #[only_owner]
     #[when_not_paused]
@@ -486,8 +486,9 @@ impl LoanRegistry {
 
     /// Writes down `amount` of a defaulted loan's outstanding balance,
     /// burning it from the loan's pocket. What the pocket does not hold (the
-    /// vault could not cover it at default) is added to `unabsorbed_total`.
-    /// No cash moves.
+    /// vault could not cover it at default) is burned from the pockets that
+    /// held PLUSD when this one opened; only what they cannot cover either
+    /// is added to `unabsorbed_total`. No cash moves.
     #[only_owner]
     #[when_not_paused]
     pub fn write_down(e: &Env, loan_id: u32, amount: u128) {
@@ -512,8 +513,8 @@ impl LoanRegistry {
         store::set_mutable(e, loan_id, &mutable);
         store::decrease_outstanding_total(e, amount);
 
-        let burned = Self::pocket_burn(e, loan_id, amount);
-        let unabsorbed = amount - burned;
+        let (burned, covered) = Self::pocket_burn(e, loan_id, amount);
+        let unabsorbed = amount - burned - covered;
         store::increase_unabsorbed_total(e, unabsorbed);
 
         let outstanding = store::outstanding(e, loan_id);
@@ -522,6 +523,7 @@ impl LoanRegistry {
             amount,
             outstanding,
             burned,
+            covered,
             unabsorbed,
         }
         .publish(e);
@@ -841,15 +843,18 @@ impl LoanRegistry {
         Self::reported_within(e, moved, amount)
     }
 
-    /// `Pocket.burn(loan_id, amount) -> burned`: burns up to `amount` of the
-    /// PLUSD the loan's pocket still holds.
-    fn pocket_burn(e: &Env, loan_id: u32, amount: u128) -> u128 {
-        let burned: i128 = e.invoke_contract(
+    /// `Pocket.burn(loan_id, amount) -> (burned, covered)`: burns up to
+    /// `amount` from the loan's pocket (`burned`), then the rest from the
+    /// older pockets still holding PLUSD (`covered`).
+    fn pocket_burn(e: &Env, loan_id: u32, amount: u128) -> (u128, u128) {
+        let (burned, covered): (i128, i128) = e.invoke_contract(
             &store::pocket(e),
             &Symbol::new(e, "burn"),
             vec![e, loan_id.into_val(e), to_i128(e, amount).into_val(e)],
         );
-        Self::reported_within(e, burned, amount)
+        let burned = Self::reported_within(e, burned, amount);
+        let covered = Self::reported_within(e, covered, amount - burned);
+        (burned, covered)
     }
 
     /// A counterpart's reported amount, checked to lie in `0..=requested`.

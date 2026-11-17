@@ -102,10 +102,13 @@ pub struct LoanDefaulted {
     pub moved: u128,
 }
 
-/// Emitted when a loan's outstanding balance is written down.
+/// Emitted when a loan's outstanding balance is written down: `burned` from
+/// the loan's pocket, `covered` from the older pockets (the pocket's
+/// `covered` events say which), the rest `unabsorbed`.
 ///
 /// * topics - `["loan_written_down", loan_id: u32]`
-/// * data - `[amount: u128, outstanding: u128, burned: u128, unabsorbed: u128]`
+/// * data - `[amount: u128, outstanding: u128, burned: u128, covered: u128,
+///   unabsorbed: u128]`
 #[contractevent]
 #[derive(Clone)]
 pub struct LoanWrittenDown {
@@ -114,6 +117,7 @@ pub struct LoanWrittenDown {
     pub amount: u128,
     pub outstanding: u128,
     pub burned: u128,
+    pub covered: u128,
     pub unabsorbed: u128,
 }
 

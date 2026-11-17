@@ -850,3 +850,109 @@ fn a_reversed_repayment_leaves_the_full_interest_bookable() {
     s.assert_invariant();
     s.assert_debt_mirrors(loan_id);
 }
+
+/// An LP whose PLUSD sits outside the vault: wired in, then redeemed.
+fn holder_outside_vault(s: &mut Setup, amount: i128, ref_n: u32) -> Address {
+    let lp = s.lp();
+    s.wire_in(&lp, amount, ref_n);
+    s.vault.redeem(&s.vault.balance(&lp), &lp, &lp, &lp);
+    assert_eq!(s.plusd.balance(&lp), amount);
+    lp
+}
+
+/// Certora's case 1: the carve-out empties the vault, then a bank charge
+/// is booked, then the loan is recovered in full. The charge is burned from
+/// the stakers' PLUSD in the pocket, not spread over the PLUSD outside it.
+#[test]
+fn a_loss_after_the_carve_out_is_taken_from_the_pocket() {
+    let mut s = setup();
+    let e = s.env.clone();
+    let a = s.lp();
+    s.wire_in(&a, 1_000 * UNIT, 1);
+    let b = holder_outside_vault(&mut s, 1_000 * UNIT, 2);
+    let loan_id = draw_and_disburse(&s, 1_000 * UNIT);
+
+    e.ledger().set_sequence_number(200);
+    e.ledger().set_timestamp(YEAR);
+    loan_call(&s, "set_default", loan_id, None);
+    assert_eq!(s.vault.total_assets(), 0);
+    s.assert_invariant();
+
+    e.ledger().set_sequence_number(300);
+    s.exec(
+        &s.minter.address,
+        "record_expense",
+        vec![
+            &e,
+            (200 * UNIT).into_val(&e),
+            0u64.into_val(&e),
+            h(&e, 5).into_val(&e),
+        ],
+    );
+    assert_eq!(s.pocket.pocket(&loan_id).held, 800 * UNIT);
+    assert_eq!(s.minter.unabsorbed_total(), 0);
+    s.assert_invariant();
+
+    e.ledger().set_sequence_number(400);
+    s.minter.repay(
+        &s.admin,
+        &loan_id,
+        &recovery(1_000 * UNIT, 0),
+        &0,
+        &h(&e, 6),
+        &0,
+    );
+    assert_eq!(s.pocket.claim(&a, &loan_id), 800 * UNIT);
+    assert_eq!(s.plusd.balance(&b), 1_000 * UNIT);
+    assert_eq!(s.minter.unabsorbed_total(), 0);
+    assert_eq!(s.registry.unabsorbed_total(), 0);
+    s.assert_invariant();
+}
+
+/// Certora's case 2: 600 staked, two loans of 500. The loan that will be
+/// recovered defaults first and takes 500; the other gets the 100 left and
+/// is written off. The 400 its pocket lacks is burned from the older pocket.
+#[test]
+fn a_write_down_beyond_its_pocket_is_taken_from_the_older_pocket() {
+    let mut s = setup();
+    let e = s.env.clone();
+    let a = s.lp();
+    s.wire_in(&a, 600 * UNIT, 1);
+    let b = holder_outside_vault(&mut s, 400 * UNIT, 2);
+    let recovered = draw_and_disburse(&s, 500 * UNIT);
+    let written_off = draw_and_disburse(&s, 500 * UNIT);
+
+    e.ledger().set_timestamp(YEAR);
+    e.ledger().set_sequence_number(200);
+    loan_call(&s, "set_default", recovered, None);
+    e.ledger().set_sequence_number(201);
+    loan_call(&s, "set_default", written_off, None);
+    assert_eq!(s.pocket.pocket(&recovered).held, 500 * UNIT);
+    assert_eq!(s.pocket.pocket(&written_off).held, 100 * UNIT);
+
+    e.ledger().set_sequence_number(300);
+    loan_call(
+        &s,
+        "write_down",
+        written_off,
+        Some((500 * UNIT as u128).into_val(&e)),
+    );
+    assert_eq!(s.registry.unabsorbed_total(), 0);
+    assert_eq!(s.pocket.pocket(&recovered).held, 100 * UNIT);
+    s.assert_invariant();
+
+    e.ledger().set_sequence_number(301);
+    s.minter.repay(
+        &s.admin,
+        &recovered,
+        &recovery(500 * UNIT, 0),
+        &0,
+        &h(&e, 6),
+        &0,
+    );
+    assert_eq!(s.pocket.claim(&a, &recovered), 100 * UNIT);
+    assert_eq!(s.plusd.balance(&b), 400 * UNIT);
+    assert_eq!(s.minter.unabsorbed_total(), 0);
+    assert_eq!(s.registry.unabsorbed_total(), 0);
+    s.assert_invariant();
+}

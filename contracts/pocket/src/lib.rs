@@ -1,11 +1,14 @@
 #![no_std]
 //! Holds each defaulted loan's PLUSD from the day of default. The PLUSD is
 //! owned by that day's sPLUSD holders, by snapshot: recoveries are released
-//! to them to claim, write-downs are burned.
+//! to them to claim, write-downs are burned. It stays their first-loss
+//! capital: a loss the vault cannot take, or a write-down beyond a younger
+//! loan's pocket, is burned from the pockets holding PLUSD before anything
+//! is left unabsorbed.
 use soroban_sdk::{
     contract, contractimpl, panic_with_error,
     token::{StellarAssetClient, TokenClient},
-    vec, Address, BytesN, Env, IntoVal, Symbol, I256,
+    vec, Address, BytesN, Env, IntoVal, Symbol, Vec, I256,
 };
 use stellar_access::ownable::{self as ownable, Ownable};
 use stellar_contract_utils::{
@@ -157,9 +160,12 @@ impl Pocket {
         .publish(e);
     }
 
-    /// Write-down: burns up to `amount` of the PLUSD the pocket still holds.
-    /// Returns what was burned.
-    pub fn burn(e: &Env, loan_id: u32, amount: i128) -> i128 {
+    /// Write-down: burns up to `amount` of the PLUSD the loan's pocket still
+    /// holds. The rest (the part of the loan the vault could not cover at
+    /// default, or already released) is covered by the pockets that held
+    /// PLUSD when this one opened: see `cover`. Returns `(burned, covered)`:
+    /// what was burned from the loan's pocket, and from the older ones.
+    pub fn burn(e: &Env, loan_id: u32, amount: i128) -> (i128, i128) {
         store::reporters(e).loan_registry.require_auth();
         extend_instance(e);
         require_non_negative(e, amount);
@@ -170,14 +176,28 @@ impl Pocket {
         pocket.burned_total += burned;
         store::set_pocket(e, loan_id, &pocket);
         Self::burn_own(e, burned);
+        let covered = Self::cover_from(e, amount - burned, pocket.snapshot_ledger, Some(loan_id));
 
         event::Burned {
             loan_id,
             amount,
             burned,
+            covered,
         }
         .publish(e);
-        burned
+        (burned, covered)
+    }
+
+    /// A loss the vault could not take (the minter's `absorb`): burns up to
+    /// `amount` from the pockets holding PLUSD, pro rata to what each holds.
+    /// That PLUSD is the share holders' first-loss capital, set aside for a
+    /// loan. Returns what was burned; the minter books the rest as
+    /// unabsorbed.
+    pub fn cover(e: &Env, amount: i128) -> i128 {
+        store::reporters(e).minter.require_auth();
+        extend_instance(e);
+        require_non_negative(e, amount);
+        Self::cover_from(e, amount, e.ledger().sequence(), None)
     }
 
     // ################## HOLDERS ##################
@@ -257,6 +277,11 @@ impl Pocket {
         store::claimed(e, loan_id, &holder)
     }
 
+    /// The loans whose pocket holds PLUSD, which `cover` burns from.
+    pub fn holding(e: &Env) -> Vec<u32> {
+        store::holding(e)
+    }
+
     pub fn reporters(e: &Env) -> Reporters {
         store::reporters(e)
     }
@@ -292,6 +317,63 @@ impl Pocket {
             TokenClient::new(e, &store::plusd(e)).burn(&e.current_contract_address(), &amount);
         }
     }
+
+    /// Burns up to `amount` from the pockets opened by the end of `ledger`
+    /// that still hold PLUSD, pro rata to `held`. Only those pockets held the
+    /// share holders' capital when the loss arose: a pocket opened later was
+    /// funded by stakers who joined after it, and they never pay for it.
+    /// `for_loan` is the written-down loan (`None` for a loss of the vault).
+    /// Returns what was burned.
+    fn cover_from(e: &Env, amount: i128, ledger: u32, for_loan: Option<u32>) -> i128 {
+        if amount <= 0 {
+            return 0;
+        }
+        let mut charged: Vec<(u32, PocketData)> = Vec::new(e);
+        let mut held_total: i128 = 0;
+        for loan_id in store::holding(e).iter() {
+            let pocket = store::pocket(e, loan_id);
+            if pocket.snapshot_ledger <= ledger {
+                held_total += pocket.held;
+                charged.push_back((loan_id, pocket));
+            }
+        }
+        let covered = amount.min(held_total);
+        if covered == 0 {
+            return 0;
+        }
+
+        // Each pocket takes its pro-rata share of what is left to burn; the
+        // last one takes the rest exactly, and no share exceeds `held`.
+        let (mut to_burn, mut held_left) = (covered, held_total);
+        for (loan_id, mut pocket) in charged.iter() {
+            let share = mul_div(e, to_burn, pocket.held, held_left);
+            held_left -= pocket.held;
+            to_burn -= share;
+            if share == 0 {
+                continue;
+            }
+            pocket.held -= share;
+            pocket.burned_total += share;
+            store::set_pocket(e, loan_id, &pocket);
+            event::Covered {
+                loan_id,
+                for_loan,
+                burned: share,
+            }
+            .publish(e);
+        }
+        Self::burn_own(e, covered);
+        covered
+    }
+}
+
+/// `a × b / c`, rounded down, through a 256-bit intermediate.
+fn mul_div(e: &Env, a: i128, b: i128, c: i128) -> i128 {
+    I256::from_i128(e, a)
+        .mul(&I256::from_i128(e, b))
+        .div(&I256::from_i128(e, c))
+        .to_i128()
+        .unwrap()
 }
 
 #[contractimpl(contracttrait)]

@@ -79,8 +79,19 @@ impl MockPocket {
             .set(&symbol_short!("short"), &shortfall);
     }
 
-    pub fn burn(e: &Env, _loan_id: u32, amount: i128) -> i128 {
-        covered(e, amount)
+    /// Burns all but the shortfall from the loan's pocket; the older pockets
+    /// report covering what `set_cover` set (0 by default), unchecked.
+    pub fn burn(e: &Env, _loan_id: u32, amount: i128) -> (i128, i128) {
+        let cover = e
+            .storage()
+            .instance()
+            .get(&symbol_short!("cover"))
+            .unwrap_or(0);
+        (covered(e, amount), cover)
+    }
+
+    pub fn set_cover(e: &Env, amount: i128) {
+        e.storage().instance().set(&symbol_short!("cover"), &amount);
     }
 }
 
@@ -1323,6 +1334,54 @@ fn write_down_tracks_unabsorbed_total() {
     );
 
     assert_eq!(s.registry.unabsorbed_total(), 1_000_000);
+}
+
+#[test]
+fn write_down_reports_what_older_pockets_covered() {
+    // The loan's pocket lacks 1M of the 3M; older pockets cover 600k of it.
+    let s = setup_with(0, 1_000_000);
+    let loan_id = draw_default_loan(&s);
+    disburse_full(&s, loan_id);
+    let e = &s.env;
+    MockPocketClient::new(e, &s.registry.pocket()).set_cover(&600_000);
+
+    exec_via_access_manager(&s, &s.servicer, "set_default", vec![e, loan_id.into_val(e)]);
+    exec_via_access_manager(
+        &s,
+        &s.servicer,
+        "write_down",
+        vec![e, loan_id.into_val(e), 3_000_000u128.into_val(e)],
+    );
+
+    assert!(emitted(
+        &s,
+        event::LoanWrittenDown {
+            loan_id,
+            amount: 3_000_000,
+            outstanding: DEFAULT_SENIOR_TRANCHE - 3_000_000,
+            burned: 2_000_000,
+            covered: 600_000,
+            unabsorbed: 400_000,
+        }
+    ));
+    assert_eq!(s.registry.unabsorbed_total(), 400_000);
+}
+
+#[test]
+fn write_down_rejects_a_pocket_covering_more_than_it_lacked() {
+    // The pocket lacks 1M but reports 1M + 1 covered by older pockets.
+    let s = setup_with(0, 1_000_000);
+    let loan_id = draw_default_loan(&s);
+    disburse_full(&s, loan_id);
+    let e = &s.env;
+    MockPocketClient::new(e, &s.registry.pocket()).set_cover(&1_000_001);
+    exec_via_access_manager(&s, &s.servicer, "set_default", vec![e, loan_id.into_val(e)]);
+
+    let result = s.registry.try_write_down(&loan_id, &3_000_000u128);
+    assert_eq!(
+        result,
+        Err(Ok(LoanRegistryError::CounterpartOverreported.into()))
+    );
 }
 
 #[test]

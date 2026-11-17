@@ -102,6 +102,22 @@ impl MockPocket {
             .persistent()
             .set(&(symbol_short!("u"), loan_id), &(principal, interest));
     }
+    /// Covers up to what `set_coverable` left (0 by default).
+    pub fn cover(e: &Env, amount: i128) -> i128 {
+        let coverable: i128 = e
+            .storage()
+            .instance()
+            .get(&symbol_short!("cov"))
+            .unwrap_or(0);
+        let covered = amount.min(coverable);
+        e.storage()
+            .instance()
+            .set(&symbol_short!("cov"), &(coverable - covered));
+        covered
+    }
+    pub fn set_coverable(e: &Env, amount: i128) {
+        e.storage().instance().set(&symbol_short!("cov"), &amount);
+    }
     pub fn released(e: &Env, loan_id: u32) -> Option<(i128, i128)> {
         e.storage().persistent().get(&(symbol_short!("r"), loan_id))
     }
@@ -1561,6 +1577,27 @@ fn absorbing_more_than_the_vault_holds_is_tracked_as_unabsorbed() {
     );
     assert_eq!(s.plusd.balance(&s.vault_addr), 0);
     assert_eq!(s.minter.unabsorbed_total(), 50);
+}
+
+#[test]
+fn a_loss_the_vault_cannot_take_is_covered_by_the_pockets_first() {
+    let s = setup();
+    wire_in_lp(&s, 100, 1);
+    // The pockets hold 30 of the share holders' PLUSD.
+    s.pocket.set_coverable(&30);
+
+    ops(
+        &s,
+        "correct_vault_mint",
+        vec![
+            &s.env,
+            150i128.into_val(&s.env),
+            h(&s.env, 2).into_val(&s.env),
+        ],
+    );
+    // 100 from the vault, 30 from the pockets, 20 unabsorbed.
+    assert_eq!(s.plusd.balance(&s.vault_addr), 0);
+    assert_eq!(s.minter.unabsorbed_total(), 20);
 }
 
 #[test]
