@@ -205,7 +205,7 @@ fn write_downs_burn_from_held_only() {
     recover(&s, 200, 0);
 
     let supply = s.plusd.balance(&s.pocket.address);
-    assert_eq!(s.pocket.burn(&LOAN, &400), 300);
+    assert_eq!(s.pocket.burn(&LOAN, &400), (300, 0));
 
     let p = s.pocket.pocket(&LOAN);
     assert_eq!(p.held, 0);
@@ -267,7 +267,7 @@ fn unrelease_is_refused_after_a_partial_claim_of_an_earlier_release() {
         Err(Ok(PocketError::AlreadyClaimed.into()))
     );
     assert_eq!(s.pocket.claim(&b, &LOAN), 50);
-    assert_eq!(s.pocket.burn(&LOAN, &400), 400);
+    assert_eq!(s.pocket.burn(&LOAN, &400), (400, 0));
     assert_backed(&s);
 }
 
@@ -288,7 +288,10 @@ fn calls_without_a_pocket_are_refused() {
     let lp = staker(&s, 1_000);
     let err = Err(Ok(PocketError::NoPocket.into()));
     assert_eq!(s.pocket.try_release(&LOAN, &1, &0), err);
-    assert_eq!(s.pocket.try_burn(&LOAN, &1), err);
+    assert_eq!(
+        s.pocket.try_burn(&LOAN, &1),
+        Err(Ok(PocketError::NoPocket.into()))
+    );
     assert_eq!(s.pocket.try_claim(&lp, &LOAN), err);
 }
 
@@ -336,7 +339,142 @@ fn reporter_calls_need_the_reporters_auth() {
     assert!(s.pocket.try_release(&LOAN, &1, &0).is_err());
     assert!(s.pocket.try_unrelease(&LOAN, &0, &0).is_err());
     assert!(s.pocket.try_burn(&LOAN, &1).is_err());
+    assert!(s.pocket.try_cover(&1).is_err());
     assert!(s.pocket.try_open(&(LOAN + 1), &0, &1, &0).is_err());
+}
+
+// ################## COVER ##################
+
+/// Defaults `loan` at `ledger`: carves `amount` out of the vault.
+fn default_at(s: &Setup, loan: u32, amount: i128, ledger: u32) -> i128 {
+    s.e.ledger().set_sequence_number(ledger);
+    s.vault.carve_out(&s.loan_registry, &loan, &amount)
+}
+
+/// [`assert_backed`] over several pockets.
+fn assert_all_backed(s: &Setup, loans: &[u32]) {
+    let owed: i128 = loans
+        .iter()
+        .map(|l| {
+            let p = s.pocket.pocket(l);
+            p.held + p.released_total - p.claimed_total
+        })
+        .sum();
+    assert_eq!(s.plusd.balance(&s.pocket.address), owed);
+}
+
+#[test]
+fn a_loss_the_vault_cannot_take_is_burned_from_the_pockets() {
+    // The report's case 1: the carve-out empties the vault, then a 200 loss
+    // is booked, then the loan is recovered in full.
+    let s = setup();
+    staker(&s, 1_000);
+    assert_eq!(default_loan(&s, 1_000), 1_000);
+    assert_eq!(s.vault.total_assets(), 0);
+
+    assert_eq!(s.pocket.cover(&200), 200);
+    let p = s.pocket.pocket(&LOAN);
+    assert_eq!((p.held, p.burned_total), (800, 200));
+    assert_backed(&s);
+
+    // The stakers get back what is left of their capital, not all of it.
+    assert_eq!(recover(&s, 1_000, 0), 800);
+    assert_backed(&s);
+}
+
+#[test]
+fn cover_is_pro_rata_and_burns_exactly_what_it_reports() {
+    let s = setup();
+    staker(&s, 400);
+    default_at(&s, 3, 300, 200);
+    default_at(&s, 4, 100, 201);
+
+    // 101 over 300 / 100: 75.75 / 25.25, rounded so the total is exact.
+    assert_eq!(s.pocket.cover(&101), 101);
+    assert_eq!(s.pocket.pocket(&3).held, 225);
+    assert_eq!(s.pocket.pocket(&4).held, 74);
+    assert_all_backed(&s, &[3, 4]);
+
+    // More than they hold: everything, and no more.
+    assert_eq!(s.pocket.cover(&1_000), 299);
+    assert_eq!(s.pocket.pocket(&3).held, 0);
+    assert_eq!(s.pocket.pocket(&4).held, 0);
+    assert_eq!(s.pocket.holding().len(), 0);
+    assert_eq!(s.pocket.cover(&1), 0);
+    assert_all_backed(&s, &[3, 4]);
+}
+
+#[test]
+fn a_write_down_beyond_its_pocket_is_burned_from_older_pockets() {
+    // The report's case 2: 600 staked, two loans of 500. Loan 3 defaults
+    // first and takes 500; loan 4 gets the 100 left. Loan 4 is written off.
+    let s = setup();
+    staker(&s, 600);
+    assert_eq!(default_at(&s, 3, 500, 200), 500);
+    assert_eq!(default_at(&s, 4, 500, 201), 100);
+
+    s.e.ledger().set_sequence_number(300);
+    assert_eq!(s.pocket.burn(&4, &500), (100, 400));
+    assert_eq!(s.pocket.pocket(&4).held, 0);
+    let p = s.pocket.pocket(&3);
+    assert_eq!((p.held, p.burned_total), (100, 400));
+    assert_all_backed(&s, &[3, 4]);
+
+    // Loan 3 recovered in full: its stakers get the 100 left, as if loan 4
+    // had defaulted first.
+    assert_eq!(s.pocket.release(&3, &500, &0), 100);
+    assert_all_backed(&s, &[3, 4]);
+}
+
+#[test]
+fn a_write_down_is_not_burned_from_younger_pockets() {
+    // Loan 3 defaults with only 100 in the vault. New stakers join after
+    // it, and loan 4 defaults on their PLUSD: they never pay for loan 3.
+    let s = setup();
+    staker(&s, 100);
+    assert_eq!(default_at(&s, 3, 500, 200), 100);
+    s.e.ledger().set_sequence_number(201);
+    staker(&s, 1_000);
+    assert_eq!(default_at(&s, 4, 500, 202), 500);
+
+    s.e.ledger().set_sequence_number(300);
+    assert_eq!(s.pocket.burn(&3, &500), (100, 0));
+    assert_eq!(s.pocket.pocket(&4).held, 500);
+    assert_all_backed(&s, &[3, 4]);
+}
+
+#[test]
+fn released_principal_is_not_reached_by_a_later_write_down() {
+    // Case 2 with the recovery first: the older pocket's principal is
+    // already released to its holders, so the write-down finds nothing
+    // to cover the rest with. The minter's unabsorbed total takes it.
+    let s = setup();
+    staker(&s, 600);
+    default_at(&s, 3, 500, 200);
+    default_at(&s, 4, 500, 201);
+
+    s.e.ledger().set_sequence_number(300);
+    assert_eq!(s.pocket.release(&3, &500, &0), 500);
+    assert_eq!(s.pocket.burn(&4, &500), (100, 0));
+    assert_all_backed(&s, &[3, 4]);
+}
+
+#[test]
+fn holding_lists_the_pockets_with_plusd() {
+    let s = setup();
+    staker(&s, 500);
+    default_at(&s, 3, 500, 200);
+    // The vault is empty: loan 4's pocket opens with nothing.
+    assert_eq!(default_at(&s, 4, 500, 201), 0);
+    assert_eq!(s.pocket.holding(), vec![&s.e, 3]);
+
+    s.e.ledger().set_sequence_number(300);
+    let released = s.pocket.release(&3, &500, &0);
+    assert_eq!(s.pocket.holding().len(), 0);
+    s.pocket.unrelease(&3, &released, &0);
+    assert_eq!(s.pocket.holding(), vec![&s.e, 3]);
+    s.pocket.burn(&3, &500);
+    assert_eq!(s.pocket.holding().len(), 0);
 }
 
 #[test]

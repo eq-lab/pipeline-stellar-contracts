@@ -205,15 +205,17 @@ pub struct FeeStaked {
     pub shares: i128,
 }
 
-/// Emitted whenever a loss is pulled from the vault and burned.
+/// Emitted whenever a loss is booked: `pulled` from the vault and burned,
+/// then `covered` from the pockets; the rest went to `unabsorbed_total`.
 ///
 /// * topics - `["loss_absorbed"]`
-/// * data - `[requested: i128, pulled: i128]`
+/// * data - `[requested: i128, pulled: i128, covered: i128]`
 #[contractevent]
 #[derive(Clone)]
 pub struct LossAbsorbed {
     pub requested: i128,
     pub pulled: i128,
+    pub covered: i128,
 }
 
 /// The factory's `sync_debt` failed; the operation itself still went through.

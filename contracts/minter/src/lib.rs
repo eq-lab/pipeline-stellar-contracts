@@ -544,7 +544,7 @@ impl Minter {
     }
 
     /// Closes a ramp with what actually `received`; the shortfall is a loss
-    /// absorbed by the vault and booked as an `Expense` entry.
+    /// (see `absorb`) booked as an `Expense` entry.
     #[only_owner]
     pub fn close_ramp(e: &Env, id: u32, received: i128, ref_hash: BytesN<32>) {
         extend_instance(e);
@@ -616,7 +616,8 @@ impl Minter {
         Self::record_cash(e, CashReason::Income, delta, value_date, ref_hash);
     }
 
-    /// Bank charges: takes `delta` out of `bank_cash` and burns it from the vault.
+    /// Bank charges: takes `delta` out of `bank_cash` and books it as a loss
+    /// (see `absorb`).
     #[only_owner]
     pub fn record_expense(e: &Env, delta: i128, value_date: u64, ref_hash: BytesN<32>) {
         extend_instance(e);
@@ -660,7 +661,8 @@ impl Minter {
         .publish(e);
     }
 
-    /// Pulls `amount` from the vault and burns it, nothing else.
+    /// Burns `amount` minted into the vault by mistake as a loss (see
+    /// `absorb`: a carve-out may have moved it into a pocket), nothing else.
     #[only_owner]
     pub fn correct_vault_mint(e: &Env, amount: i128, ref_hash: BytesN<32>) {
         extend_instance(e);
@@ -682,7 +684,7 @@ impl Minter {
 
     /// Takes back `amount` of yield booked in `epoch` (a mistaken
     /// `record_income`): the part not released yet is burned from this
-    /// contract, the part released is pulled from the vault and burned.
+    /// contract, the part released is booked as a loss (see `absorb`).
     /// `bank_cash` is left to `record_correction`.
     #[only_owner]
     pub fn cancel_yield(e: &Env, amount: i128, epoch: u64, ref_hash: BytesN<32>) {
@@ -1012,7 +1014,9 @@ impl Minter {
     }
 
     /// Pulls up to `amount` from the vault (after the vested yield) and burns
-    /// it; what the vault couldn't cover is counted in `unabsorbed_total`.
+    /// it. What the vault couldn't cover is burned from the PLUSD the pockets
+    /// hold (the share holders' capital set aside for defaulted loans), and
+    /// only what they couldn't cover either is counted in `unabsorbed_total`.
     fn absorb(e: &Env, amount: i128) {
         if amount <= 0 {
             return;
@@ -1025,10 +1029,20 @@ impl Minter {
         if pulled > 0 {
             ext::plusd_burn(e, pulled);
         }
-        store::set_unabsorbed_total(e, store::unabsorbed_total(e) + (amount - pulled));
+        let shortfall = amount - pulled;
+        let covered = if shortfall > 0 {
+            ext::pocket_cover(e, shortfall)
+        } else {
+            0
+        };
+        if !(0..=shortfall).contains(&covered) {
+            panic_with_error!(e, MinterError::CoveredMoreThanRequested);
+        }
+        store::set_unabsorbed_total(e, store::unabsorbed_total(e) + (shortfall - covered));
         event::LossAbsorbed {
             requested: amount,
             pulled,
+            covered,
         }
         .publish(e);
     }

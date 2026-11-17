@@ -1,4 +1,4 @@
-use soroban_sdk::{contracttype, panic_with_error, Address, Env};
+use soroban_sdk::{contracttype, panic_with_error, Address, Env, Vec};
 use ttl::extend_persistent;
 
 use crate::error::PocketError;
@@ -15,13 +15,16 @@ pub struct PocketData {
     pub held: i128,
     /// PLUSD released to the snapshot holders, cumulative.
     pub released_total: i128,
-    /// PLUSD burned by write-downs, cumulative.
+    /// PLUSD burned from `held`, cumulative: the loan's own write-downs, and
+    /// this pocket's share of the losses `cover` charged to it (the vault's,
+    /// or other loans' write-downs).
     pub burned_total: i128,
     /// PLUSD paid out by `claim`, cumulative.
     pub claimed_total: i128,
 }
 
-/// The contracts allowed to call `open`, `burn` and `release` / `unrelease`.
+/// The contracts allowed to call `open`, `burn`, `cover` and `release` /
+/// `unrelease`.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reporters {
@@ -36,6 +39,8 @@ pub enum DataKey {
     Plusd,
     Pocket(u32),
     Claimed(u32, Address),
+    /// The loans whose pocket holds PLUSD (`held > 0`).
+    Holding,
 }
 
 pub fn reporters(e: &Env) -> Reporters {
@@ -68,10 +73,30 @@ pub fn pocket(e: &Env, loan_id: u32) -> PocketData {
         .unwrap_or_else(|| panic_with_error!(e, PocketError::NoPocket))
 }
 
+/// Saves the pocket and keeps [`holding`] in step with whether it holds PLUSD.
 pub fn set_pocket(e: &Env, loan_id: u32, pocket: &PocketData) {
     let key = DataKey::Pocket(loan_id);
     e.storage().persistent().set(&key, pocket);
     extend_persistent(e, &key);
+
+    let mut holding = holding(e);
+    match (holding.first_index_of(loan_id), pocket.held > 0) {
+        (None, true) => holding.push_back(loan_id),
+        (Some(i), false) => {
+            holding.remove(i);
+        }
+        _ => return,
+    }
+    e.storage().instance().set(&DataKey::Holding, &holding);
+}
+
+/// The loans whose pocket holds PLUSD, in the order they started holding it.
+/// Short: only loans in default (or cured) with PLUSD left are listed.
+pub fn holding(e: &Env) -> Vec<u32> {
+    e.storage()
+        .instance()
+        .get(&DataKey::Holding)
+        .unwrap_or_else(|| Vec::new(e))
 }
 
 pub fn claimed(e: &Env, loan_id: u32, holder: &Address) -> i128 {

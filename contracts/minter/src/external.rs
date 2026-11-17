@@ -208,6 +208,16 @@ pub fn pocket_release(e: &Env, loan_id: u32, principal: i128, interest: i128) ->
     )
 }
 
+/// `pocket.cover(amount) -> burned`: burns up to `amount` of a loss the vault
+/// could not take from the PLUSD the pockets hold, and returns what it burned.
+pub fn pocket_cover(e: &Env, amount: i128) -> i128 {
+    e.invoke_contract(
+        &store::pocket(e),
+        &Symbol::new(e, "cover"),
+        vec![e, amount.into_val(e)],
+    )
+}
+
 /// `pocket.unrelease(loan_id, principal, interest)`, with the principal
 /// `release` returned.
 pub fn pocket_unrelease(e: &Env, loan_id: u32, principal: i128, interest: i128) {

@@ -38,14 +38,32 @@ pub struct Unreleased {
     pub interest: i128,
 }
 
+/// A write-down of `amount`: `burned` from the loan's own pocket, `covered`
+/// from older pockets (one `Covered` each).
+///
 /// * topics - `["burned", loan_id: u32]`
-/// * data - `[amount: i128, burned: i128]`
+/// * data - `[amount: i128, burned: i128, covered: i128]`
 #[contractevent]
 #[derive(Clone)]
 pub struct Burned {
     #[topic]
     pub loan_id: u32,
     pub amount: i128,
+    pub burned: i128,
+    pub covered: i128,
+}
+
+/// `burned` from the loan's pocket for a loss elsewhere: the write-down of
+/// `for_loan`, or a loss the vault could not take (`None`).
+///
+/// * topics - `["covered", loan_id: u32]`
+/// * data - `[for_loan: Option<u32>, burned: i128]`
+#[contractevent]
+#[derive(Clone)]
+pub struct Covered {
+    #[topic]
+    pub loan_id: u32,
+    pub for_loan: Option<u32>,
     pub burned: i128,
 }
 

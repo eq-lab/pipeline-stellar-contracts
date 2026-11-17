@@ -64,4 +64,6 @@ pub enum MinterError {
     /// The repayment's fees are past `FEE_DELAY` (stakeable, or staked for
     /// the treasury): it can no longer be reversed.
     ReversalWindowClosed = 32,
+    /// The pocket reported covering more of a loss than requested.
+    CoveredMoreThanRequested = 33,
 }
