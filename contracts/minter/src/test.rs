@@ -367,10 +367,6 @@ fn h(e: &Env, n: u8) -> BytesN<32> {
     BytesN::from_array(e, &[n; 32])
 }
 
-fn zero(e: &Env) -> BytesN<32> {
-    BytesN::from_array(e, &[0u8; 32])
-}
-
 /// Runs an owner-gated method through the access-manager as the `ops` role.
 fn ops(s: &Setup, func: &str, args: Vec<Val>) -> Val {
     s.am.execute(&s.minter.address, &Symbol::new(&s.env, func), &args, &s.ops)
@@ -416,6 +412,36 @@ fn wire_in_lp(s: &Setup, amount: i128, ref_n: u8) -> (Address, u32) {
         .minter
         .record_wire_in(&s.mint_caller, &lp, &amount, &0, &h(&s.env, ref_n));
     (lp, id)
+}
+
+/// A fresh whitelisted LP holding `amount` of PLUSD, not staked.
+fn lp_with_plusd(s: &Setup, amount: i128) -> Address {
+    let lp = new_lp(s);
+    StellarAssetClient::new(&s.env, &s.plusd_addr).mint(&lp, &amount);
+    lp
+}
+
+/// A pending wire-out of `amount` for a fresh LP. Returns the LP and the id.
+fn pending_wire_out(s: &Setup, amount: i128) -> (Address, u32) {
+    let lp = lp_with_plusd(s, amount);
+    let id = s.minter.request_wire_out(&lp, &amount);
+    (lp, id)
+}
+
+/// Opens a ramp as the `ops` role. Returns the ramp id.
+fn open_ramp(s: &Setup, direction: RampDirection, amount: i128, ref_n: u8) -> u32 {
+    let e = &s.env;
+    let id = ops(
+        s,
+        "open_ramp",
+        vec![
+            e,
+            direction.into_val(e),
+            amount.into_val(e),
+            h(e, ref_n).into_val(e),
+        ],
+    );
+    u32::try_from_val(e, &id).unwrap()
 }
 
 fn draw_loan(s: &Setup) -> u32 {
@@ -656,29 +682,134 @@ fn record_wire_in_rejects_a_seen_ref_hash() {
 }
 
 #[test]
-fn minting_calls_refuse_the_zero_ref_hash() {
+fn every_booking_refuses_the_zero_ref_hash() {
     let s = setup();
+    let e = &s.env;
+    // A live record for each call that checks its record before the
+    // reference: the disbursement, an escrowed wire, a repayment, a pending
+    // wire-out and an open ramp.
     let loan_id = loan_ready_to_repay(&s);
-    let z = zero(&s.env);
-    // The zero hash skips the replay check: a mint must name its bank record.
+    let disbursement_entry = 0;
     assert_eq!(
-        s.minter
-            .try_record_wire_in(&s.mint_caller, &s.minter.address, &10, &0, &z)
-            .err(),
-        err(MinterError::MissingRef)
+        s.minter.cash_entry(&disbursement_entry).reason,
+        CashReason::Disbursed
     );
+    let wire_id = escrow(&s, 500, 3);
+    let repayment_id = do_repay(&s, loan_id, 4);
+    let (_, wire_out_id) = pending_wire_out(&s, 300);
+    let ramp_id = open_ramp(&s, RampDirection::BankToUsdc, 100, 5);
+
+    // The zero hash would skip the replay check, so every booking must name
+    // its record. Owner-gated calls are made directly (auths are mocked):
+    // each reaches the check before any external call.
+    let z = no_ref(e);
+    let tranche = SENIOR_TRANCHE as i128;
+    let m = &s.minter;
+    let refused = [
+        (
+            "record_wire_in",
+            m.try_record_wire_in(&s.mint_caller, &m.address, &10, &0, &z)
+                .err(),
+        ),
+        (
+            "repay",
+            m.try_repay(&s.mint_caller, &loan_id, &repayment(), &0, &z, &0)
+                .err(),
+        ),
+        (
+            "record_income",
+            m.try_record_income(&s.mint_caller, &10, &0, &z).err(),
+        ),
+        ("return_wire_in", m.try_return_wire_in(&wire_id, &z).err()),
+        ("disburse", m.try_disburse(&loan_id, &1, &0, &z).err()),
+        (
+            "reverse_disburse",
+            m.try_reverse_disburse(&loan_id, &tranche, &z, &disbursement_entry)
+                .err(),
+        ),
+        (
+            "reverse_repay",
+            m.try_reverse_repay(&loan_id, &repayment_id, &z).err(),
+        ),
+        (
+            "settle_wire_out",
+            m.try_settle_wire_out(&wire_out_id, &300, &0, &z).err(),
+        ),
+        (
+            "open_ramp",
+            m.try_open_ramp(&RampDirection::BankToUsdc, &1, &z).err(),
+        ),
+        ("close_ramp", m.try_close_ramp(&ramp_id, &100, &z).err()),
+        ("record_expense", m.try_record_expense(&1, &0, &z).err()),
+        (
+            "record_correction",
+            m.try_record_correction(&1, &z, &disbursement_entry).err(),
+        ),
+        ("correct_vault_mint", m.try_correct_vault_mint(&1, &z).err()),
+        ("cancel_yield", m.try_cancel_yield(&1, &0, &z).err()),
+    ];
+    for (function, result) in refused {
+        assert_eq!(result, err(MinterError::MissingRef), "{function}");
+    }
+}
+
+#[test]
+fn a_retried_booking_lands_once_per_ref_hash() {
+    // An attempt that fails leaves its reference unused, so a retry under the
+    // same reference can land. Once one attempt has landed, every repeat
+    // under that reference is refused and nothing is booked twice.
+    let s = setup();
+    let e = &s.env;
+    let expense = || vec![e, 10i128.into_val(e), 0u64.into_val(e), h(e, 7).into_val(e)];
+    wire_in_lp(&s, 5, 1);
     assert_eq!(
-        s.minter
-            .try_repay(&s.mint_caller, &loan_id, &repayment(), &0, &z, &0)
-            .err(),
-        err(MinterError::MissingRef)
+        ops_err(&s, "record_expense", expense()),
+        err(MinterError::InsufficientBankCash)
     );
+    // The failed call left no trace, its reference included.
+    assert!(!s.minter.ref_hash_seen(&h(e, 7)));
+
+    wire_in_lp(&s, 100, 2);
+    ops(&s, "record_expense", expense());
     assert_eq!(
-        s.minter
-            .try_record_income(&s.mint_caller, &10, &0, &z)
-            .err(),
-        err(MinterError::MissingRef)
+        ops_err(&s, "record_expense", expense()),
+        err(MinterError::RefHashSeen)
     );
+    assert_eq!(s.minter.bank_cash(), 95);
+    assert_eq!(s.plusd.balance(&s.vault_addr), 95);
+
+    // The same for the other bookings that no record status guards.
+    let loan_id = draw_loan(&s);
+    let disburse = || {
+        vec![
+            e,
+            loan_id.into_val(e),
+            40i128.into_val(e),
+            0u64.into_val(e),
+            h(e, 8).into_val(e),
+        ]
+    };
+    ops(&s, "disburse", disburse());
+    assert_eq!(
+        ops_err(&s, "disburse", disburse()),
+        err(MinterError::RefHashSeen)
+    );
+    assert_eq!(s.registry.outstanding(&loan_id), 40);
+
+    let ramp = || {
+        vec![
+            e,
+            RampDirection::BankToUsdc.into_val(e),
+            50i128.into_val(e),
+            h(e, 10).into_val(e),
+        ]
+    };
+    ops(&s, "open_ramp", ramp());
+    assert_eq!(
+        ops_err(&s, "open_ramp", ramp()),
+        err(MinterError::RefHashSeen)
+    );
+    assert_eq!((s.minter.bank_cash(), s.minter.in_flight()), (5, 50));
 }
 
 #[test]
@@ -1302,11 +1433,8 @@ fn reverse_repay_counts_what_the_vault_could_not_cover() {
 #[test]
 fn wire_out_settles_and_burns() {
     let s = setup();
-    let (lp, _) = wire_in_lp(&s, 500, 1);
-    // The LP holds shares, not PLUSD: give it PLUSD to withdraw.
-    s.env.mock_all_auths();
-    StellarAssetClient::new(&s.env, &s.plusd_addr).mint(&lp, &300);
-    let id = s.minter.request_wire_out(&lp, &300);
+    wire_in_lp(&s, 500, 1);
+    let (lp, id) = pending_wire_out(&s, 300);
     assert_eq!(s.plusd.balance(&lp), 0);
     assert_eq!(s.plusd.balance(&s.minter.address), 300);
 
@@ -1343,9 +1471,7 @@ fn wire_out_settles_and_burns() {
 #[test]
 fn wire_out_cancel_returns_plusd_unless_the_lp_is_frozen() {
     let s = setup();
-    let lp = new_lp(&s);
-    StellarAssetClient::new(&s.env, &s.plusd_addr).mint(&lp, &300);
-    let id = s.minter.request_wire_out(&lp, &300);
+    let (lp, id) = pending_wire_out(&s, 300);
 
     whitelist(&s, &lp, false);
     assert_eq!(
@@ -1361,8 +1487,7 @@ fn wire_out_cancel_returns_plusd_unless_the_lp_is_frozen() {
 #[test]
 fn request_wire_out_fails_for_a_frozen_lp() {
     let s = setup();
-    let lp = new_lp(&s);
-    StellarAssetClient::new(&s.env, &s.plusd_addr).mint(&lp, &300);
+    let lp = lp_with_plusd(&s, 300);
     whitelist(&s, &lp, false);
     assert_eq!(
         s.minter.try_request_wire_out(&lp, &300),
@@ -1384,20 +1509,7 @@ fn usdc_to_bank_ramp_books_cash_and_absorbs_the_shortfall() {
     let s = setup();
     wire_in_lp(&s, 500, 1);
     fund_custody(&s, 1_000);
-    let id = u32::try_from_val(
-        &s.env,
-        &ops(
-            &s,
-            "open_ramp",
-            vec![
-                &s.env,
-                RampDirection::UsdcToBank.into_val(&s.env),
-                400i128.into_val(&s.env),
-                h(&s.env, 2).into_val(&s.env),
-            ],
-        ),
-    )
-    .unwrap();
+    let id = open_ramp(&s, RampDirection::UsdcToBank, 400, 2);
     assert_eq!(s.minter.in_flight(), 400);
 
     ops(
@@ -1441,20 +1553,7 @@ fn usdc_to_bank_ramp_needs_the_custody_usdc() {
 fn bank_to_usdc_ramp_moves_cash_into_flight_and_back_out() {
     let s = setup();
     wire_in_lp(&s, 500, 1);
-    let id = u32::try_from_val(
-        &s.env,
-        &ops(
-            &s,
-            "open_ramp",
-            vec![
-                &s.env,
-                RampDirection::BankToUsdc.into_val(&s.env),
-                400i128.into_val(&s.env),
-                h(&s.env, 2).into_val(&s.env),
-            ],
-        ),
-    )
-    .unwrap();
+    let id = open_ramp(&s, RampDirection::BankToUsdc, 400, 2);
     assert_eq!((s.minter.bank_cash(), s.minter.in_flight()), (100, 400));
 
     ops(
@@ -1487,20 +1586,7 @@ fn bank_to_usdc_ramp_moves_cash_into_flight_and_back_out() {
 fn close_ramp_rejects_more_than_the_ramp_amount() {
     let s = setup();
     wire_in_lp(&s, 500, 1);
-    let id = u32::try_from_val(
-        &s.env,
-        &ops(
-            &s,
-            "open_ramp",
-            vec![
-                &s.env,
-                RampDirection::BankToUsdc.into_val(&s.env),
-                400i128.into_val(&s.env),
-                h(&s.env, 2).into_val(&s.env),
-            ],
-        ),
-    )
-    .unwrap();
+    let id = open_ramp(&s, RampDirection::BankToUsdc, 400, 2);
     assert_eq!(
         ops_err(
             &s,
@@ -1601,7 +1687,7 @@ fn a_loss_the_vault_cannot_take_is_covered_by_the_pockets_first() {
 }
 
 #[test]
-fn record_correction_is_signed_and_bounded_by_zero() {
+fn record_correction_is_bounded_by_zero_and_lands_once() {
     let s = setup();
     escrow(&s, 100, 1);
     let loan_id = draw_loan(&s);
@@ -1621,43 +1707,31 @@ fn record_correction_is_signed_and_bounded_by_zero() {
     )
     .unwrap();
 
-    ops(
-        &s,
-        "record_correction",
+    let e = &s.env;
+    let correction = |delta: i128, reason_n: u8, entry: u32| {
         vec![
-            &s.env,
-            25i128.into_val(&s.env),
-            h(&s.env, 3).into_val(&s.env),
-            entry_id.into_val(&s.env),
-        ],
-    );
+            e,
+            delta.into_val(e),
+            h(e, reason_n).into_val(e),
+            entry.into_val(e),
+        ]
+    };
+    ops(&s, "record_correction", correction(25, 3, entry_id));
     assert_eq!(s.minter.bank_cash(), 115);
+    // The same correction cannot land twice.
     assert_eq!(
-        ops_err(
-            &s,
-            "record_correction",
-            vec![
-                &s.env,
-                (-116i128).into_val(&s.env),
-                h(&s.env, 3).into_val(&s.env),
-                entry_id.into_val(&s.env)
-            ]
-        ),
+        ops_err(&s, "record_correction", correction(25, 3, entry_id)),
+        err(MinterError::RefHashSeen)
+    );
+    assert_eq!(
+        ops_err(&s, "record_correction", correction(-116, 4, entry_id)),
         err(MinterError::InsufficientBankCash)
     );
     assert_eq!(
-        ops_err(
-            &s,
-            "record_correction",
-            vec![
-                &s.env,
-                1i128.into_val(&s.env),
-                h(&s.env, 3).into_val(&s.env),
-                99u32.into_val(&s.env)
-            ]
-        ),
+        ops_err(&s, "record_correction", correction(1, 4, 99)),
         err(MinterError::NonExistentCashEntry)
     );
+    assert_eq!(s.minter.bank_cash(), 115);
 }
 
 #[test]
@@ -1862,16 +1936,7 @@ fn owner_calls_release_due_yield_inside_the_manager() {
     wire_in_lp(&s, 1_000, 1);
     let wire_id = escrow(&s, 100, 2);
     let lp = new_lp(&s);
-    let ramp_id = ops(
-        &s,
-        "open_ramp",
-        vec![
-            &s.env,
-            RampDirection::BankToUsdc.into_val(&s.env),
-            200i128.into_val(&s.env),
-            h(&s.env, 3).into_val(&s.env),
-        ],
-    );
+    let ramp_id = open_ramp(&s, RampDirection::BankToUsdc, 200, 3);
     // Vests at 100 a day over epoch 1.
     s.minter
         .record_income(&s.mint_caller, &3_000, &0, &h(&s.env, 4));
@@ -1889,7 +1954,12 @@ fn owner_calls_release_due_yield_inside_the_manager() {
         // A loss of 50.
         (
             "close_ramp",
-            vec![e, ramp_id, 150i128.into_val(e), h(e, 7).into_val(e)],
+            vec![
+                e,
+                ramp_id.into_val(e),
+                150i128.into_val(e),
+                h(e, 7).into_val(e),
+            ],
         ),
         (
             "assign_wire_in",
@@ -1928,16 +1998,7 @@ fn total_assets_sums_custody_bank_flight_and_outstanding() {
             h(&s.env, 2).into_val(&s.env),
         ],
     );
-    ops(
-        &s,
-        "open_ramp",
-        vec![
-            &s.env,
-            RampDirection::BankToUsdc.into_val(&s.env),
-            100i128.into_val(&s.env),
-            h(&s.env, 3).into_val(&s.env),
-        ],
-    );
+    open_ramp(&s, RampDirection::BankToUsdc, 100, 3);
 
     let pool = s.minter.pool_state();
     assert_eq!(pool.custody, vec![&s.env, (custodian, 300)]);
