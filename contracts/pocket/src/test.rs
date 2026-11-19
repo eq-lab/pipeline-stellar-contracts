@@ -3,6 +3,7 @@ extern crate std;
 
 use access_manager::{AccessManager, AccessManagerClient};
 use soroban_sdk::{
+    contract, contractimpl,
     testutils::{Address as _, IssuerFlags, Ledger as _},
     token::{StellarAssetClient, TokenClient},
     vec, Address, Env, IntoVal, MuxedAddress, String, Symbol,
@@ -13,6 +14,18 @@ use stellar_contract_utils::pausable::PausableError;
 use super::*;
 
 const LOAN: u32 = 3;
+
+/// The minter as the vault sees it: every vault entry and exit asks it to
+/// release the vested yield, and here there is none.
+#[contract]
+pub struct MockMinter;
+
+#[contractimpl]
+impl MockMinter {
+    pub fn release_yield() -> i128 {
+        0
+    }
+}
 
 struct Setup<'a> {
     e: Env,
@@ -50,7 +63,7 @@ fn setup<'a>() -> Setup<'a> {
         ),
     );
     let loan_registry = Address::generate(&e);
-    let minter = Address::generate(&e);
+    let minter = e.register(MockMinter, ());
     let pocket_addr = e.register(
         Pocket,
         (

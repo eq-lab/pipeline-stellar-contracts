@@ -684,6 +684,9 @@ impl Minter {
 
     /// Moves into the vault the yield vested since the last release. Callable
     /// by anyone. Returns what was released.
+    ///
+    /// sPLUSD calls it before every deposit, mint, withdraw and redeem, so
+    /// those revert while this contract is paused.
     #[when_not_paused]
     pub fn release_yield(e: &Env) -> i128 {
         extend_instance(e);
@@ -1009,6 +1012,10 @@ impl Minter {
     /// The receiver must hold an authorized PLUSD trustline; then stakes
     /// `amount` of this contract's PLUSD for it, after the vested yield (so
     /// the new shares don't share in it). Returns the shares.
+    ///
+    /// The release here is the only one: with this contract as `operator`,
+    /// the vault skips its own (see `ext::vault_deposit`). Every path into
+    /// `ext::vault_deposit` must go through here.
     fn stake_for(e: &Env, receiver: &Address, amount: i128) -> i128 {
         if !ext::plusd_authorized(e, receiver) {
             panic_with_error!(e, MinterError::ReceiverNotAuthorized);
@@ -1221,6 +1228,8 @@ impl Ownable for Minter {}
 
 #[contractimpl(contracttrait)]
 impl Pausable for Minter {
+    /// Also halts sPLUSD deposits, mints, withdrawals and redemptions: each
+    /// releases the vested yield through `release_yield` first.
     #[only_owner]
     fn pause(e: &Env, _caller: Address) {
         extend_instance(e);

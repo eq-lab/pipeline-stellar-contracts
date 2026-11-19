@@ -263,7 +263,21 @@ fn setup_inner<'a>(real_vault: bool) -> Setup<'a> {
         ),
     );
     am.grant_role(&EXECUTOR, &minter_addr, &0, &admin);
-    if !real_vault {
+    if real_vault {
+        // Every vault entry and exit releases the vested yield through the
+        // minter, so the vault needs it set before the first deposit.
+        am.execute(
+            &vault_addr,
+            &Symbol::new(&env, "set_reporters"),
+            &vec![
+                &env,
+                registry_addr.clone().into_val(&env),
+                minter_addr.clone().into_val(&env),
+                pocket_addr.clone().into_val(&env),
+            ],
+            &admin,
+        );
+    } else {
         MockVaultClient::new(&env, &vault_addr).set_minter(&minter_addr);
     }
 

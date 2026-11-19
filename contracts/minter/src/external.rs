@@ -76,6 +76,10 @@ pub fn plusd_authorized(e: &Env, who: &Address) -> bool {
 /// Stakes `amount` of this contract's PLUSD into the vault, minting shares to
 /// `receiver`. The vault pulls the PLUSD with a nested `transfer(this ->
 /// vault)`, which this contract pre-authorizes. Returns the shares minted.
+///
+/// Release the vested yield first (`stake_for` does): with this contract as
+/// `operator` the vault skips its own `release_yield` call, since it can't
+/// call back in, so it prices the shares on whatever it holds.
 pub fn vault_deposit(e: &Env, amount: i128, receiver: &Address) -> i128 {
     let this = e.current_contract_address();
     let vault = store::staked_plusd(e);
