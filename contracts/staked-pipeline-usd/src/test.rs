@@ -4,7 +4,7 @@ extern crate std;
 use access_manager::AccessManager;
 use soroban_sdk::{
     contract, contractimpl, symbol_short,
-    testutils::{Address as _, Ledger as _},
+    testutils::{Address as _, Ledger as _, MockAuth, MockAuthInvoke},
     Address, BytesN, Env, MuxedAddress, String,
 };
 use stellar_contract_utils::pausable::PausableError;
@@ -37,13 +37,81 @@ impl FungibleToken for PLUsdMock {
     type ContractType = Base;
 }
 
-fn setup<'a>() -> (
+/// Stands in for the minter's `release_yield`: moves into the vault the
+/// PLUSD `vest` marked as vested yield, and counts the calls. Other PLUSD it
+/// holds (e.g. from `pull`) stays put.
+#[contract]
+pub struct MockMinter;
+
+#[contractimpl]
+impl MockMinter {
+    pub fn __constructor(e: &Env, plusd: Address, vault: Address) {
+        e.storage().instance().set(&symbol_short!("plusd"), &plusd);
+        e.storage().instance().set(&symbol_short!("vault"), &vault);
+    }
+
+    /// Marks `amount` of the PLUSD this contract holds as vested yield.
+    pub fn vest(e: &Env, amount: i128) {
+        let store = e.storage().instance();
+        let due: i128 = store.get(&symbol_short!("due")).unwrap_or(0);
+        store.set(&symbol_short!("due"), &(due + amount));
+    }
+
+    /// Makes `release_yield` fail as the paused minter's does.
+    pub fn set_paused(e: &Env, paused: bool) {
+        e.storage()
+            .instance()
+            .set(&symbol_short!("paused"), &paused);
+    }
+
+    pub fn release_yield(e: &Env) -> i128 {
+        let store = e.storage().instance();
+        if store.get(&symbol_short!("paused")).unwrap_or(false) {
+            panic_with_error!(e, PausableError::EnforcedPause);
+        }
+        let calls: u32 = store.get(&symbol_short!("calls")).unwrap_or(0);
+        store.set(&symbol_short!("calls"), &(calls + 1));
+
+        let due: i128 = store.get(&symbol_short!("due")).unwrap_or(0);
+        if due > 0 {
+            let plusd: Address = store.get(&symbol_short!("plusd")).unwrap();
+            let vault: Address = store.get(&symbol_short!("vault")).unwrap();
+            let this = e.current_contract_address();
+            TokenClient::new(e, &plusd).transfer(&this, &vault, &due);
+            store.set(&symbol_short!("due"), &0i128);
+        }
+        due
+    }
+
+    pub fn calls(e: &Env) -> u32 {
+        e.storage()
+            .instance()
+            .get(&symbol_short!("calls"))
+            .unwrap_or(0)
+    }
+}
+
+/// The environment, the vault's owner, the holder of the PLUSD supply, PLUSD
+/// and the vault.
+type Fixture<'a> = (
     Env,
     Address,
     Address,
     PLUsdMockClient<'a>,
     StakedPipelineUSDClient<'a>,
-) {
+);
+
+/// A vault with reporters set: a generated loan registry, a `MockMinter`
+/// and a `MockPocket`.
+fn setup<'a>() -> Fixture<'a> {
+    let (e, owner, funder, pl_usd, vault) = setup_unconfigured();
+    let minter = e.register(MockMinter, (pl_usd.address.clone(), vault.address.clone()));
+    let pocket = e.register(MockPocket, ());
+    vault.set_reporters(&Address::generate(&e), &minter, &pocket);
+    (e, owner, funder, pl_usd, vault)
+}
+
+fn setup_unconfigured<'a>() -> Fixture<'a> {
     let e = Env::default();
     e.mock_all_auths();
 
@@ -208,10 +276,8 @@ struct Reported<'a> {
 
 fn setup_reported<'a>() -> Reported<'a> {
     let (e, owner, funder, pl_usd, vault) = setup();
-    let loan_registry = Address::generate(&e);
-    let minter = Address::generate(&e);
-    let pocket = MockPocketClient::new(&e, &e.register(MockPocket, ()));
-    vault.set_reporters(&loan_registry, &minter, &pocket.address);
+    let reporters = vault.reporters();
+    let pocket = MockPocketClient::new(&e, &reporters.pocket);
     e.ledger().set_sequence_number(100);
     Reported {
         e,
@@ -219,8 +285,8 @@ fn setup_reported<'a>() -> Reported<'a> {
         funder,
         pl_usd,
         vault,
-        loan_registry,
-        minter,
+        loan_registry: reporters.loan_registry,
+        minter: reporters.minter,
         pocket,
     }
 }
@@ -346,6 +412,10 @@ fn share_balances_are_frozen_for_the_rest_of_the_carve_out_ledger() {
     r.vault.carve_out(&r.loan_registry, &7, &(30 * UNIT));
     assert_eq!(r.vault.balance_at(&lp, &150), at_snapshot);
 
+    // Refused before the minter is reached: even a paused minter, whose
+    // release would fail, doesn't change the error.
+    let minter = MockMinterClient::new(&r.e, &r.minter);
+    minter.set_paused(&true);
     let frozen = Some(Ok(StakedPlusdError::CarveOutLedger.into()));
     assert_eq!(r.vault.try_redeem(&UNIT, &lp, &lp, &lp).err(), frozen);
     assert_eq!(r.vault.try_withdraw(&UNIT, &lp, &lp, &lp).err(), frozen);
@@ -355,7 +425,6 @@ fn share_balances_are_frozen_for_the_rest_of_the_carve_out_ledger() {
             .err(),
         frozen
     );
-    assert_eq!(r.vault.try_burn_shares(&r.minter, &lp, &UNIT).err(), frozen);
     r.pl_usd.transfer(&r.funder, &other, &UNIT);
     assert_eq!(
         r.vault.try_deposit(&UNIT, &other, &other, &other).err(),
@@ -364,6 +433,7 @@ fn share_balances_are_frozen_for_the_rest_of_the_carve_out_ledger() {
     // Another loan can still default in the same ledger.
     r.vault.carve_out(&r.loan_registry, &8, &UNIT);
 
+    minter.set_paused(&false);
     r.e.ledger().set_sequence_number(151);
     r.vault.redeem(&UNIT, &lp, &lp, &lp);
     assert_eq!(r.vault.balance_at(&lp, &150), at_snapshot);
@@ -383,49 +453,149 @@ fn pull_sends_to_the_minter_and_works_while_paused() {
 }
 
 #[test]
-fn burn_shares_burns_and_sends_their_plusd_to_the_minter() {
-    let r = setup_reported();
-    let lp = staker(&r, 100 * UNIT);
-    let shares = r.vault.balance(&lp);
-    r.e.ledger().set_sequence_number(130);
-    r.vault.pause(&r.owner);
-
-    let assets = r.vault.burn_shares(&r.minter, &lp, &(shares / 2));
-
-    assert_eq!(assets, 50 * UNIT);
-    assert_eq!(r.vault.balance(&lp), shares - shares / 2);
-    assert_eq!(r.pl_usd.balance(&r.minter), 50 * UNIT);
-    assert_eq!(r.vault.balance_at(&lp, &129), shares);
-    assert_eq!(r.vault.balance_at(&lp, &130), shares - shares / 2);
-    assert_eq!(r.vault.total_supply_at(&130), shares - shares / 2);
-}
-
-#[test]
 fn reporter_functions_reject_other_callers() {
     let r = setup_reported();
-    let lp = staker(&r, 10 * UNIT);
     let err = Err(Ok(StakedPlusdError::Unauthorized.into()));
 
     assert_eq!(r.vault.try_carve_out(&r.minter, &0, &1), err);
     assert_eq!(r.vault.try_pull(&r.loan_registry, &1), err);
-    assert_eq!(r.vault.try_burn_shares(&lp, &lp, &1), err);
 }
 
 #[test]
-fn reporter_functions_refused_until_configured() {
-    let (e, _owner, _funder, _pl_usd, vault) = setup();
+fn reporter_functions_and_vault_entries_refused_until_configured() {
+    let (e, _owner, _funder, _pl_usd, vault) = setup_unconfigured();
     let caller = Address::generate(&e);
     let err = Err(Ok(StakedPlusdError::NotConfigured.into()));
 
     assert_eq!(vault.try_carve_out(&caller, &0, &1), err);
     assert_eq!(vault.try_pull(&caller, &1), err);
-    assert_eq!(vault.try_burn_shares(&caller, &caller, &1), err);
+    // No minter to release the vested yield through: no price.
+    assert_eq!(vault.try_deposit(&1, &caller, &caller, &caller), err);
+    assert_eq!(vault.try_mint(&1, &caller, &caller, &caller), err);
+    assert_eq!(vault.try_withdraw(&1, &caller, &caller, &caller), err);
+    assert_eq!(vault.try_redeem(&1, &caller, &caller, &caller), err);
 }
 
 #[test]
 fn set_reporters_requires_owner_auth() {
-    let (e, _owner, _funder, _pl_usd, vault) = setup();
+    let (e, _owner, _funder, _pl_usd, vault) = setup_unconfigured();
     let a = Address::generate(&e);
     e.mock_auths(&[]);
     assert!(vault.try_set_reporters(&a, &a, &a).is_err());
+}
+
+// ################## VESTED YIELD ##################
+
+/// Gives the minter `amount` of PLUSD vested and not released yet.
+fn vest(r: &Reported, amount: i128) {
+    r.pl_usd.transfer(&r.funder, &r.minter, &amount);
+    MockMinterClient::new(&r.e, &r.minter).vest(&amount);
+}
+
+/// `actual` is `expected` rounded down by at most one unit (the vault's
+/// virtual offset rounds payouts down).
+fn assert_rounded_down(actual: i128, expected: i128) {
+    assert!(
+        (0..=1).contains(&(expected - actual)),
+        "{actual} is not {expected} rounded down"
+    );
+}
+
+#[test]
+fn deposit_release_redeem_takes_no_vested_yield() {
+    let r = setup_reported();
+    let minter = MockMinterClient::new(&r.e, &r.minter);
+    let holder = staker(&r, 1_000 * UNIT);
+    vest(&r, 6 * UNIT);
+
+    let lp = Address::generate(&r.e);
+    r.pl_usd.transfer(&r.funder, &lp, &(1_000 * UNIT));
+    let shares = r.vault.deposit(&(1_000 * UNIT), &lp, &lp, &lp);
+    // The deposit released first, so it was priced with the vested yield.
+    assert_eq!(r.vault.total_assets(), 2_006 * UNIT);
+    assert_eq!(minter.release_yield(), 0);
+    let out = r.vault.redeem(&shares, &lp, &lp, &lp);
+
+    assert_rounded_down(out, 1_000 * UNIT);
+    let holder_value = r.vault.convert_to_assets(&r.vault.balance(&holder));
+    assert_rounded_down(holder_value, 1_006 * UNIT);
+}
+
+#[test]
+fn exit_without_a_release_still_gets_the_vested_yield() {
+    let r = setup_reported();
+    let a = staker(&r, 500 * UNIT);
+    staker(&r, 500 * UNIT);
+    vest(&r, 87 * UNIT);
+
+    let out = r.vault.redeem(&r.vault.balance(&a), &a, &a, &a);
+
+    assert_rounded_down(out, 500 * UNIT + 87 * UNIT / 2);
+}
+
+#[test]
+fn every_entry_and_exit_releases_first() {
+    let r = setup_reported();
+    let minter = MockMinterClient::new(&r.e, &r.minter);
+    let lp = staker(&r, 100 * UNIT);
+    r.pl_usd.transfer(&r.funder, &lp, &(100 * UNIT));
+    assert_eq!(minter.calls(), 1);
+
+    vest(&r, UNIT);
+    r.vault.mint(&UNIT, &lp, &lp, &lp);
+    assert_eq!((minter.calls(), r.pl_usd.balance(&r.minter)), (2, 0));
+
+    vest(&r, UNIT);
+    r.vault.withdraw(&UNIT, &lp, &lp, &lp);
+    assert_eq!((minter.calls(), r.pl_usd.balance(&r.minter)), (3, 0));
+
+    vest(&r, UNIT);
+    r.vault.redeem(&UNIT, &lp, &lp, &lp);
+    assert_eq!((minter.calls(), r.pl_usd.balance(&r.minter)), (4, 0));
+
+    vest(&r, UNIT);
+    r.vault.deposit(&UNIT, &lp, &lp, &lp);
+    assert_eq!((minter.calls(), r.pl_usd.balance(&r.minter)), (5, 0));
+}
+
+#[test]
+fn the_minter_staking_is_not_called_back() {
+    let r = setup_reported();
+    let minter = MockMinterClient::new(&r.e, &r.minter);
+    let lp = Address::generate(&r.e);
+    r.pl_usd.transfer(&r.funder, &r.minter, &(10 * UNIT));
+
+    // As `stake_for` does: the minter is `from` and `operator`.
+    let shares = r.vault.deposit(&(10 * UNIT), &lp, &r.minter, &r.minter);
+
+    assert_eq!(minter.calls(), 0);
+    assert_eq!(r.vault.balance(&lp), shares);
+    assert_eq!(r.vault.total_assets(), 10 * UNIT);
+}
+
+/// The attacker signs the call, naming the minter as `operator` (and `from`)
+/// to skip the release; `Vault` refuses without the minter's own auth. With
+/// it, the same call goes through: see `the_minter_staking_is_not_called_back`.
+///
+/// Asserted through the panic rather than `try_deposit`: across the call
+/// boundary `try_` reports the auth failure as `Error(Context,
+/// InvalidAction)`, the same code a re-entry gives.
+#[test]
+#[should_panic(expected = "Error(Auth, InvalidAction)")]
+fn skipping_the_release_as_the_minter_needs_the_minter_s_auth() {
+    let r = setup_reported();
+    let attacker = Address::generate(&r.e);
+    let amount = 10 * UNIT;
+    r.pl_usd.transfer(&r.funder, &r.minter, &amount);
+
+    r.e.mock_auths(&[MockAuth {
+        address: &attacker,
+        invoke: &MockAuthInvoke {
+            contract: &r.vault.address,
+            fn_name: "deposit",
+            args: (amount, attacker.clone(), r.minter.clone(), r.minter.clone()).into_val(&r.e),
+            sub_invokes: &[],
+        },
+    }]);
+    r.vault.deposit(&amount, &attacker, &r.minter, &r.minter);
 }

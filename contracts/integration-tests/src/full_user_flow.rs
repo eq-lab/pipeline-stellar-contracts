@@ -1,6 +1,11 @@
 //! End-to-end happy path: deposit USDC, claim PLUSD, stake, accrue yield,
 //! redeem, then withdraw back to USDC. Once each step settles, PLUSD supply
 //! equals the minter's `total_assets` (custody USDC + bank cash).
+//!
+//! Also the vested-yield regressions: every vault entry and exit releases the
+//! yield vested in the minter first, so nobody takes yield that vested before
+//! they held shares. Those tests mint PLUSD directly (`Setup::stake`), so the
+//! supply invariant above isn't checked there.
 
 use access_manager::{AccessManager, AccessManagerClient};
 use deposit_manager::{
@@ -10,6 +15,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use loan_registry::LoanRegistry;
 use minter::{Minter, MinterClient, RateLimitConfig as MinterRateLimitConfig, YIELD_EPOCH};
 use staked_pipeline_usd::{StakedPipelineUSD, StakedPipelineUSDClient};
+use stellar_contract_utils::pausable::PausableError;
 use withdrawal_queue::{WithdrawalQueue, WithdrawalQueueClient};
 
 use soroban_sdk::{
@@ -19,7 +25,9 @@ use soroban_sdk::{
     vec, Address, BytesN, Env, IntoVal, String, Symbol,
 };
 
-use crate::constants::{DEPOSIT, MAX_DEADLINE, MIN_DEPOSIT, SHIFT, TX_LIMIT, WINDOW, WINDOW_LIMIT};
+use crate::constants::{
+    DAY, DEPOSIT, MAX_DEADLINE, MIN_DEPOSIT, SHIFT, TX_LIMIT, WINDOW, WINDOW_LIMIT,
+};
 
 struct Setup<'a> {
     env: Env,
@@ -235,8 +243,10 @@ fn setup<'a>() -> Setup<'a> {
         &0,
         &access_manager_admin,
     );
-    // The minter holds booked yield until it is released into the vault.
+    // The minter holds booked yield until it is released into the vault;
+    // every vault entry and exit releases it first, through the minter.
     whitelist(&env, &access_manager, &plusd, &executor, &minter.address);
+    s_plusd.set_reporters(&loan_registry, &minter.address, &Address::generate(&env));
     // The custodian's USDC counts toward the minter's `total_assets`.
     access_manager.execute(
         &minter.address,
@@ -295,6 +305,30 @@ impl Setup<'_> {
             &hash,
         );
     }
+
+    /// Whitelists `who` on PLUSD and stakes `amount` of fresh PLUSD for it
+    /// straight through the vault. Returns the shares. The PLUSD is minted
+    /// outside the minter, so it breaks the supply invariant.
+    fn stake(&self, who: &Address, amount: i128) -> i128 {
+        whitelist(
+            &self.env,
+            &self.access_manager,
+            &self.plusd,
+            &self.executor,
+            who,
+        );
+        self.plusd_admin.mint(who, &amount);
+        self.s_plusd.deposit(&amount, who, who, who)
+    }
+}
+
+/// `actual` is `expected` rounded down by at most one unit (the vault's
+/// virtual offset rounds payouts down).
+fn assert_rounded_down(actual: i128, expected: i128) {
+    assert!(
+        (0..=1).contains(&(expected - actual)),
+        "{actual} is not {expected} rounded down"
+    );
 }
 
 #[test]
@@ -348,8 +382,7 @@ fn full_user_flow() {
     // just under the naive half of the bumped assets.
     let redeem_shares = shares / 2;
     let expected_assets = s.s_plusd.preview_redeem(&redeem_shares);
-    let naive_half = bumped_assets / 2;
-    assert!(expected_assets <= naive_half && naive_half - expected_assets <= 1);
+    assert_rounded_down(expected_assets, bumped_assets / 2);
 
     let assets_out = s.s_plusd.redeem(&redeem_shares, &s.user, &s.user, &s.user);
     assert_eq!(assets_out, expected_assets);
@@ -391,4 +424,80 @@ fn full_user_flow() {
     );
     assert_eq!(s.s_plusd.balance(&s.user), shares - redeem_shares);
     s.assert_invariant();
+}
+
+// ################## VESTED YIELD ##################
+
+/// The audit scenario: an LP enters while yield has vested in the minter but
+/// is not released, calls `release_yield`, and exits. The entry released
+/// first, so the LP takes none of it.
+#[test]
+fn deposit_release_redeem_takes_no_vested_yield() {
+    let s = setup();
+    let holder = s.user.clone();
+    let lp = Address::generate(&s.env);
+    s.stake(&holder, DEPOSIT);
+
+    // Booked in epoch 0; by day 20 of epoch 1, two thirds of it has vested.
+    let booked = DEPOSIT * 9 / 1_000;
+    s.add_yield(booked);
+    s.env.ledger().set_timestamp(YIELD_EPOCH + 20 * DAY);
+    let vested = booked * 2 / 3;
+    assert_eq!(s.minter.releasable_yield(), vested);
+
+    let shares = s.stake(&lp, DEPOSIT);
+    assert_eq!(s.minter.releasable_yield(), 0);
+    assert_eq!(s.s_plusd.total_assets(), 2 * DEPOSIT + vested);
+    assert_eq!(s.minter.release_yield(), 0);
+    let out = s.s_plusd.redeem(&shares, &lp, &lp, &lp);
+
+    assert_rounded_down(out, DEPOSIT);
+    let holder_value = s.s_plusd.convert_to_assets(&s.s_plusd.balance(&holder));
+    assert_rounded_down(holder_value, DEPOSIT + vested);
+}
+
+/// A holder who exits without calling `release_yield` gets their part of
+/// the vested yield all the same.
+#[test]
+fn exit_without_a_release_still_gets_the_vested_yield() {
+    let s = setup();
+    let leaver = s.user.clone();
+    let shares = s.stake(&leaver, DEPOSIT);
+    s.stake(&Address::generate(&s.env), DEPOSIT);
+
+    let booked = DEPOSIT * 9 / 1_000;
+    s.add_yield(booked);
+    s.env.ledger().set_timestamp(YIELD_EPOCH + 29 * DAY);
+    let vested = booked * 29 / 30;
+
+    let out = s.s_plusd.redeem(&shares, &leaver, &leaver, &leaver);
+
+    assert_rounded_down(out, DEPOSIT + vested / 2);
+}
+
+/// While the minter is paused the vested yield can't be released, so the
+/// vault refuses to price shares until it is unpaused.
+#[test]
+fn vault_entries_and_exits_wait_for_a_paused_minter() {
+    let s = setup();
+    let shares = s.stake(&s.user, DEPOSIT);
+    let lp = Address::generate(&s.env);
+    whitelist(&s.env, &s.access_manager, &s.plusd, &s.executor, &lp);
+    s.plusd_admin.mint(&lp, &DEPOSIT);
+
+    s.minter.pause(&s.executor);
+    let paused = Some(Ok(PausableError::EnforcedPause.into()));
+    assert_eq!(
+        s.s_plusd
+            .try_redeem(&shares, &s.user, &s.user, &s.user)
+            .err(),
+        paused
+    );
+    assert_eq!(s.s_plusd.try_deposit(&DEPOSIT, &lp, &lp, &lp).err(), paused);
+
+    s.minter.unpause(&s.executor);
+    assert_eq!(
+        s.s_plusd.redeem(&shares, &s.user, &s.user, &s.user),
+        DEPOSIT
+    );
 }

@@ -99,32 +99,6 @@ impl StakedPipelineUSD {
         pulled
     }
 
-    /// Burns `owner`'s `shares` without their signature and moves the PLUSD
-    /// they were worth to the minter, which burns it (reversing fee shares
-    /// minted for a repayment that is being undone). Works while paused.
-    /// Returns the PLUSD moved.
-    pub fn burn_shares(e: &Env, caller: Address, owner: Address, shares: i128) -> i128 {
-        let reporters = store::reporters(e);
-        Self::require_reporter(e, &caller, &reporters.minter);
-        extend_instance(e);
-        if shares < 0 {
-            panic_with_error!(e, StakedPlusdError::InvalidAmount);
-        }
-
-        let assets = Vault::preview_redeem(e, shares);
-        Self::tracked(e, &owner, None, || {
-            Vault::withdraw_internal(e, &reporters.minter, &owner, assets, shares, &owner)
-        });
-
-        event::SharesBurned {
-            owner,
-            shares,
-            assets,
-        }
-        .publish(e);
-        assets
-    }
-
     #[only_owner]
     pub fn set_reporters(e: &Env, loan_registry: Address, minter: Address, pocket: Address) {
         extend_instance(e);
@@ -169,6 +143,27 @@ impl StakedPipelineUSD {
             panic_with_error!(e, StakedPlusdError::Unauthorized);
         }
         caller.require_auth();
+    }
+
+    /// Has the minter move into the vault the yield vested since its last
+    /// release, so the deposit, mint, withdraw or redeem that follows is
+    /// priced with it. Otherwise anyone could enter at the lower price,
+    /// release, and exit with yield vested before they held shares.
+    ///
+    /// Skipped when the minter is the `operator`: it released just before
+    /// calling in (`stake_for`), and Soroban forbids calling back into it.
+    /// Nobody else can act as that operator, since `Vault` requires the
+    /// operator's authorization.
+    ///
+    /// Reverts while the minter is paused or before `set_reporters`, so a
+    /// share is never priced without the vested yield. Runs inside `tracked`,
+    /// after its carve-out-ledger check, so a refused call never reaches the
+    /// minter.
+    fn release_vested_yield(e: &Env, operator: &Address) {
+        let minter = store::reporters(e).minter;
+        if *operator != minter {
+            e.invoke_contract::<i128>(&minter, &Symbol::new(e, "release_yield"), vec![e]);
+        }
     }
 
     /// Transfers `min(amount, total_assets)` of the vault's PLUSD to `to`.
@@ -242,22 +237,45 @@ impl FungibleToken for StakedPipelineUSD {
 
 #[contractimpl(contracttrait)]
 impl FungibleVault for StakedPipelineUSD {
+    /// Takes `assets` PLUSD from `from` and mints the shares they buy to
+    /// `receiver`. Returns the shares.
+    ///
+    /// Has the minter release the vested yield into the vault first, so the
+    /// price includes it. Fails with `NotConfigured` before `set_reporters`,
+    /// `CarveOutLedger` in a carve-out ledger, and `EnforcedPause` while this
+    /// vault or the minter is paused.
     #[when_not_paused]
     fn deposit(e: &Env, assets: i128, receiver: Address, from: Address, operator: Address) -> i128 {
         extend_instance(e);
         Self::tracked(e, &receiver, None, || {
+            Self::release_vested_yield(e, &operator);
             Vault::deposit(e, assets, receiver.clone(), from, operator)
         })
     }
 
+    /// Mints `shares` to `receiver` for the PLUSD they cost, taken from
+    /// `from`. Returns the PLUSD.
+    ///
+    /// Has the minter release the vested yield into the vault first, so the
+    /// price includes it. Fails with `NotConfigured` before `set_reporters`,
+    /// `CarveOutLedger` in a carve-out ledger, and `EnforcedPause` while this
+    /// vault or the minter is paused.
     #[when_not_paused]
     fn mint(e: &Env, shares: i128, receiver: Address, from: Address, operator: Address) -> i128 {
         extend_instance(e);
         Self::tracked(e, &receiver, None, || {
+            Self::release_vested_yield(e, &operator);
             Vault::mint(e, shares, receiver.clone(), from, operator)
         })
     }
 
+    /// Burns as many of `owner`'s shares as `assets` PLUSD is worth and
+    /// sends the PLUSD to `receiver`. Returns the shares burned.
+    ///
+    /// Has the minter release the vested yield into the vault first, so the
+    /// price includes it. Fails with `NotConfigured` before `set_reporters`,
+    /// `CarveOutLedger` in a carve-out ledger, and `EnforcedPause` while this
+    /// vault or the minter is paused.
     #[when_not_paused]
     fn withdraw(
         e: &Env,
@@ -268,14 +286,23 @@ impl FungibleVault for StakedPipelineUSD {
     ) -> i128 {
         extend_instance(e);
         Self::tracked(e, &owner, None, || {
+            Self::release_vested_yield(e, &operator);
             Vault::withdraw(e, assets, receiver, owner.clone(), operator)
         })
     }
 
+    /// Burns `owner`'s `shares` and sends the PLUSD they are worth to
+    /// `receiver`. Returns the PLUSD.
+    ///
+    /// Has the minter release the vested yield into the vault first, so the
+    /// price includes it. Fails with `NotConfigured` before `set_reporters`,
+    /// `CarveOutLedger` in a carve-out ledger, and `EnforcedPause` while this
+    /// vault or the minter is paused.
     #[when_not_paused]
     fn redeem(e: &Env, shares: i128, receiver: Address, owner: Address, operator: Address) -> i128 {
         extend_instance(e);
         Self::tracked(e, &owner, None, || {
+            Self::release_vested_yield(e, &operator);
             Vault::redeem(e, shares, receiver, owner.clone(), operator)
         })
     }

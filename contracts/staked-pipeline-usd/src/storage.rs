@@ -12,8 +12,9 @@ pub struct Checkpoint {
     pub balance: i128,
 }
 
-/// The contracts allowed to call `carve_out`, `pull` and `burn_shares`, and
-/// the pocket `carve_out` pays into.
+/// The contracts allowed to call `carve_out` and `pull`, the minter every
+/// vault entry and exit releases the vested yield through, and the pocket
+/// `carve_out` pays into.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reporters {

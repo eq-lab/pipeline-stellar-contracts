@@ -25,20 +25,6 @@ pub struct Pulled {
     pub pulled: i128,
 }
 
-/// Emitted when the minter burns `owner`'s shares, taking the PLUSD they
-/// were worth.
-///
-/// * topics - `["shares_burned", owner: Address]`
-/// * data - `[shares: i128, assets: i128]`
-#[contractevent]
-#[derive(Clone)]
-pub struct SharesBurned {
-    #[topic]
-    pub owner: Address,
-    pub shares: i128,
-    pub assets: i128,
-}
-
 /// * topics - `["reporters_set"]`
 /// * data - `[loan_registry: Address, minter: Address, pocket: Address]`
 #[contractevent]
