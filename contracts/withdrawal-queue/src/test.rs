@@ -3,7 +3,11 @@
 use super::*;
 use ed25519_dalek::{Signer, SigningKey};
 use request_queue::RequestQueueError;
-use soroban_sdk::{testutils::Address as _, token::StellarAssetClient, Address, BytesN, Env};
+use soroban_sdk::{
+    testutils::{Address as _, IssuerFlags},
+    token::StellarAssetClient,
+    Address, BytesN, Env,
+};
 use stellar_contract_utils::pausable::PausableError;
 
 const MAX_DEADLINE: u64 = u64::MAX;
@@ -33,9 +37,10 @@ fn setup<'a>() -> Setup<'a> {
     let asset_addr = env
         .register_stellar_asset_contract_v2(token_admin.clone())
         .address();
-    let share_addr = env
-        .register_stellar_asset_contract_v2(token_admin.clone())
-        .address();
+    let share_sac = env.register_stellar_asset_contract_v2(token_admin.clone());
+    // As on PLUSD, so that WHITELIST_ADMIN can freeze a holder.
+    share_sac.issuer().set_flag(IssuerFlags::RevocableFlag);
+    let share_addr = share_sac.address();
 
     let signing_key = SigningKey::from_bytes(&[1u8; 32]);
     let verifier = BytesN::from_array(&env, signing_key.verifying_key().as_bytes());
@@ -76,9 +81,11 @@ fn setup<'a>() -> Setup<'a> {
 }
 
 fn sign(s: &Setup, request_id: u128, amount: i128) -> BytesN<64> {
-    let digest = s
-        .client
-        .digest(&request_id, &s.user, &amount, &MAX_DEADLINE);
+    sign_for(s, request_id, &s.user, amount)
+}
+
+fn sign_for(s: &Setup, request_id: u128, user: &Address, amount: i128) -> BytesN<64> {
+    let digest = s.client.digest(&request_id, user, &amount, &MAX_DEADLINE);
     BytesN::from_array(&s.env, &s.signing_key.sign(&digest.to_array()).to_bytes())
 }
 
@@ -399,6 +406,115 @@ fn claim_request_cannot_be_claimed_twice() {
         s.client.try_claim_request(&request_id, &sig, &MAX_DEADLINE),
         Err(Ok(RequestQueueError::AlreadyClaimed.into()))
     );
+}
+
+#[test]
+fn claim_request_rejects_frozen_user() {
+    let s = setup();
+    s.share.mock_all_auths().mint(&s.user, &USER_SHARES);
+
+    let requested_amount = 400 * ONE_TOKEN;
+    let (request_id, _) = s
+        .client
+        .mock_all_auths()
+        .request_withdrawal(&s.user, &requested_amount);
+    // The voucher is signed while the user is still whitelisted.
+    let sig = sign(&s, request_id, requested_amount);
+
+    s.share.mock_all_auths().set_authorized(&s.user, &false);
+
+    assert!(!s.client.claimable(&request_id));
+    assert_eq!(
+        s.client.try_claim_request(&request_id, &sig, &MAX_DEADLINE),
+        Err(Ok(WithdrawalQueueError::UserFrozen.into()))
+    );
+    assert!(!s.client.withdrawal_request(&request_id).claimed);
+    assert_eq!(s.client.total_claimed(), 0);
+    assert_eq!(s.asset.balance(&s.user), 0);
+    assert_eq!(s.asset.balance(&s.custodian), CUSTODIAN_FUNDING);
+    assert_eq!(s.share.balance(&s.client.address), requested_amount);
+
+    // Once whitelisted again, the same voucher pays.
+    s.share.mock_all_auths().set_authorized(&s.user, &true);
+    assert!(s.client.claimable(&request_id));
+    assert_eq!(
+        s.client.claim_request(&request_id, &sig, &MAX_DEADLINE),
+        requested_amount
+    );
+    assert_eq!(s.asset.balance(&s.user), requested_amount);
+    assert_eq!(s.share.balance(&s.client.address), 0);
+}
+
+#[test]
+fn frozen_request_keeps_its_reserve_but_does_not_block_others() {
+    let s = setup();
+    let other = Address::generate(&s.env);
+    s.share.mock_all_auths().mint(&s.user, &USER_SHARES);
+    s.share.mock_all_auths().mint(&other, &USER_SHARES);
+
+    let sink = Address::generate(&s.env);
+    s.asset
+        .mock_all_auths()
+        .transfer(&s.custodian, &sink, &s.asset.balance(&s.custodian));
+
+    let frozen_amount = 300 * ONE_TOKEN;
+    let other_amount = 200 * ONE_TOKEN;
+    let (frozen_id, _) = s
+        .client
+        .mock_all_auths()
+        .request_withdrawal(&s.user, &frozen_amount);
+    let (other_id, _) = s
+        .client
+        .mock_all_auths()
+        .request_withdrawal(&other, &other_amount);
+    let frozen_sig = sign(&s, frozen_id, frozen_amount);
+    let other_sig = sign_for(&s, other_id, &other, other_amount);
+
+    s.share.mock_all_auths().set_authorized(&s.user, &false);
+
+    // The frozen request is still queued ahead, so the custodian must also
+    // hold its amount before the later request is funded.
+    s.asset.mock_all_auths().mint(&s.custodian, &other_amount);
+    assert!(!s.client.claimable(&other_id));
+    assert_eq!(
+        s.client
+            .try_claim_request(&other_id, &other_sig, &MAX_DEADLINE),
+        Err(Ok(WithdrawalQueueError::TooEarly.into()))
+    );
+
+    s.asset.mock_all_auths().mint(&s.custodian, &frozen_amount);
+    assert!(s.client.claimable(&other_id));
+    assert_eq!(
+        s.client.claim_request(&other_id, &other_sig, &MAX_DEADLINE),
+        other_amount
+    );
+    assert_eq!(s.asset.balance(&other), other_amount);
+
+    // The frozen request is still refused, and its reserve stays in custody.
+    assert_eq!(
+        s.client
+            .try_claim_request(&frozen_id, &frozen_sig, &MAX_DEADLINE),
+        Err(Ok(WithdrawalQueueError::UserFrozen.into()))
+    );
+    assert_eq!(s.asset.balance(&s.custodian), frozen_amount);
+    assert_eq!(s.share.balance(&s.client.address), frozen_amount);
+}
+
+#[test]
+fn user_without_share_trustline_counts_as_frozen() {
+    let s = setup();
+    // A classic account with no share-token trustline: `authorized` would trap,
+    // and the check must treat it as frozen rather than fail.
+    let account = Address::from_str(
+        &s.env,
+        "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7",
+    );
+    assert!(s.share.try_authorized(&account).is_err());
+
+    let frozen = s.env.as_contract(&s.client.address, || {
+        WithdrawalQueue::is_frozen(&s.env, &account)
+    });
+    assert!(frozen);
 }
 
 #[test]
