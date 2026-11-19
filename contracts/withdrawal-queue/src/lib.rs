@@ -87,14 +87,30 @@ impl WithdrawalQueue {
         request_queue::get_request(e, request_id)
     }
 
+    /// Whether `request_id` can be claimed with a valid voucher: it exists and
+    /// is unclaimed, its user is not frozen on the share token (PLUSD), and the
+    /// custodian holds enough for it and every unclaimed request ahead of it.
+    /// Does not check whether the queue is paused.
     pub fn claimable(e: &Env, request_id: u128) -> bool {
         if request_id >= request_queue::next_request_id(e) {
             return false;
         }
-        if request_queue::get_request(e, request_id).claimed {
+        let request = request_queue::get_request(e, request_id);
+        if request.claimed || Self::is_frozen(e, &request.user) {
             return false;
         }
         Self::is_funded(e, request_id)
+    }
+
+    /// Whether `user` must not be paid out: its share-token (PLUSD) balance is
+    /// not authorized, i.e. `WHITELIST_ADMIN` has frozen it. Fails closed: a
+    /// missing trustline counts as frozen, so a frozen LP cannot get past the
+    /// check by removing its empty trustline.
+    fn is_frozen(e: &Env, user: &Address) -> bool {
+        !matches!(
+            StellarAssetClient::new(e, &share(e)).try_authorized(user),
+            Ok(Ok(true))
+        )
     }
 
     fn is_funded(e: &Env, request_id: u128) -> bool {
@@ -151,6 +167,12 @@ impl WithdrawalQueue {
         extend_instance(e);
         let request = request_queue::claim_request(e, request_id, verifier_signature, deadline);
 
+        // A frozen user is not paid, even with a voucher signed before the
+        // freeze. Panicking undoes the claim recorded above: the request stays
+        // open and its shares stay in escrow here.
+        if Self::is_frozen(e, &request.user) {
+            panic_with_error!(e, WithdrawalQueueError::UserFrozen)
+        }
         if !Self::is_funded(e, request_id) {
             panic_with_error!(e, WithdrawalQueueError::TooEarly)
         }

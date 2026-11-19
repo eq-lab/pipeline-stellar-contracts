@@ -9,4 +9,7 @@ pub enum WithdrawalQueueError {
     InvalidRate = 3,
     InvalidAmount = 4,
     AlreadyInShutdown = 5,
+    /// The request's user is not authorized on the share token (PLUSD): frozen
+    /// by the whitelist admin, or holding no PLUSD trustline.
+    UserFrozen = 6,
 }
