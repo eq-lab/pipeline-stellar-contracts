@@ -459,8 +459,9 @@ impl SecurityRegistry {
     /// entered it. Computes the variances against the record it was entered
     /// for, and flags that record, while it is open, when one is out of
     /// tolerance; only `resolve_flag` clears a flag, and a later breach takes
-    /// it over. An inspection that measures quantity becomes the lot's latest
-    /// unless an approved one has a newer `inspected_at`, so
+    /// it over, failing any pending decision on the earlier one
+    /// (`FlagChanged`). An inspection that measures quantity becomes the lot's
+    /// latest unless an approved one has a newer `inspected_at`, so
     /// `variance_previous_bps` compares against the latest at approval. The
     /// lot's counted goods record can be flagged too, against its own
     /// references: by a count that becomes the lot's latest, and by any
@@ -553,15 +554,29 @@ impl SecurityRegistry {
     /// inspection measured the record's reference and clears the flag.
     /// `TopUpRequired` clears it and opens a margin call if LTV is above
     /// `advance_ratio_bps`, stale price or not. `Escalated` leaves it in place.
+    ///
+    /// `inspection_id` names the flagging inspection the decision was made
+    /// on, which binds a scheduled call to it: if a later breach takes the
+    /// flag over before the call executes, it fails with `FlagChanged`. Such
+    /// a call can never succeed, because an inspection never regains a flag
+    /// it has lost: cancel it, or let it expire.
     #[only_owner]
     #[when_not_paused]
-    pub fn resolve_flag(e: &Env, record_id: u32, outcome: FlagOutcome, reason_hash: BytesN<32>) {
+    pub fn resolve_flag(
+        e: &Env,
+        record_id: u32,
+        inspection_id: u32,
+        outcome: FlagOutcome,
+        reason_hash: BytesN<32>,
+    ) {
         extend_instance(e);
         let mut record = store::get_record(e, record_id);
         Self::ensure_open(e, &record);
-        let inspection_id = record.flagged_by;
-        if inspection_id == 0 {
+        if record.flagged_by == 0 {
             panic_with_error!(e, SecurityRegistryError::NotFlagged);
+        }
+        if record.flagged_by != inspection_id {
+            panic_with_error!(e, SecurityRegistryError::FlagChanged);
         }
 
         match outcome {

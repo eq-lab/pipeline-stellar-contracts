@@ -70,4 +70,8 @@ pub enum SecurityRegistryError {
     SameOperator = 31,
     /// The record has no flag to resolve.
     NotFlagged = 32,
+    /// `inspection_id` is not the inspection that flags the record: a later
+    /// breach has taken the flag over (decide again on that one), or it never
+    /// flagged it.
+    FlagChanged = 33,
 }
