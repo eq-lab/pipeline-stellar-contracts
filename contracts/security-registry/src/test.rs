@@ -14,6 +14,7 @@ use super::*;
 const LOAN_REGISTRY_NAME: &str = "Pipeline Loan Registry";
 const LOAN_REGISTRY_SYMBOL: &str = "PLLR";
 
+const HOUR: u64 = 3_600;
 const DAY: u64 = 86_400;
 const START: u64 = 1_000 * DAY;
 
@@ -2415,7 +2416,7 @@ fn a_lots_latest_inspection_counts_for_its_goods_records_only() {
     let lot_id = s.registry.record(&bl_id).lot_id;
     let elsewhere = active(&s, loan_id, &bl(e, 10_000));
     revalue(&s, elsewhere, 10_000);
-    inspect(
+    let survey = inspect(
         &s,
         bl_id,
         &certificate(&s, InspectionKind::DischargeSurvey, 9_000),
@@ -2423,7 +2424,7 @@ fn a_lots_latest_inspection_counts_for_its_goods_records_only() {
     // The other lot is untouched.
     assert_eq!(s.registry.collateral_value(&loan_id), 19_000_000 * UNIT);
     s.registry
-        .resolve_flag(&bl_id, &FlagOutcome::TopUpRequired, &h(e, 19));
+        .resolve_flag(&bl_id, &survey, &FlagOutcome::TopUpRequired, &h(e, 19));
 
     // The paper that takes over can't count more than was found.
     let warehouse = register(
@@ -2590,11 +2591,11 @@ fn a_count_approved_after_a_handover_flags_the_new_paper() {
     );
     assert_eq!(
         s.registry
-            .try_resolve_flag(&bl_id, &FlagOutcome::Accepted, &h(e, 19)),
+            .try_resolve_flag(&bl_id, &count, &FlagOutcome::Accepted, &h(e, 19)),
         Err(Ok(err(SecurityRegistryError::WrongRecordStatus)))
     );
     s.registry
-        .resolve_flag(&warehouse, &FlagOutcome::Accepted, &h(e, 19));
+        .resolve_flag(&warehouse, &count, &FlagOutcome::Accepted, &h(e, 19));
     assert_eq!(s.registry.record(&warehouse).reference_quantity, 600 * UNIT);
     handover(&s, warehouse, next);
 }
@@ -2904,7 +2905,7 @@ fn a_later_breach_on_another_paper_takes_the_flag_over() {
         &certificate(&s, InspectionKind::StockCount, 6_000),
     );
     s.registry
-        .resolve_flag(&bl_id, &FlagOutcome::Escalated, &h(e, 19));
+        .resolve_flag(&bl_id, &first, &FlagOutcome::Escalated, &h(e, 19));
     assert_eq!(s.registry.record(&bl_id).flagged_by, first);
 
     // Back to 1,000 t: right against both papers, +6,667 against the last
@@ -2935,6 +2936,22 @@ fn flagged_record(s: &Setup, loan_id: u32, tenths: i128) -> (u32, u32) {
     (record_id, inspection_id)
 }
 
+fn flag_resolved(
+    e: &Env,
+    loan_id: u32,
+    record_id: u32,
+    inspection_id: u32,
+    outcome: FlagOutcome,
+) -> event::FlagResolved {
+    event::FlagResolved {
+        loan_id,
+        record_id,
+        inspection_id,
+        outcome,
+        reason_hash: h(e, 19),
+    }
+}
+
 #[test]
 fn accepting_a_flag_updates_the_reference() {
     let s = setup();
@@ -2943,17 +2960,15 @@ fn accepting_a_flag_updates_the_reference() {
     let (record_id, inspection_id) = flagged_record(&s, loan_id, 9_000);
     assert_eq!(s.registry.collateral_value(&loan_id), 7_200_000 * UNIT);
 
-    s.registry
-        .resolve_flag(&record_id, &FlagOutcome::Accepted, &h(e, 19));
+    s.registry.resolve_flag(
+        &record_id,
+        &inspection_id,
+        &FlagOutcome::Accepted,
+        &h(e, 19),
+    );
     assert!(emitted(
         &s,
-        event::FlagResolved {
-            loan_id,
-            record_id,
-            inspection_id,
-            outcome: FlagOutcome::Accepted,
-            reason_hash: h(e, 19),
-        }
+        flag_resolved(e, loan_id, record_id, inspection_id, FlagOutcome::Accepted)
     ));
     let record = s.registry.record(&record_id);
     assert_eq!(record.flagged_by, 0);
@@ -2973,8 +2988,12 @@ fn accepting_a_flag_updates_the_reference() {
 
     // Nothing left to resolve.
     assert_eq!(
-        s.registry
-            .try_resolve_flag(&record_id, &FlagOutcome::Accepted, &h(e, 19)),
+        s.registry.try_resolve_flag(
+            &record_id,
+            &inspection_id,
+            &FlagOutcome::Accepted,
+            &h(e, 19)
+        ),
         Err(Ok(err(SecurityRegistryError::NotFlagged)))
     );
 }
@@ -2985,7 +3004,7 @@ fn accepting_an_assay_updates_the_grade_only() {
     let e = &s.env;
     let loan_id = loan_with_terms(&s);
     let record_id = active(&s, loan_id, &bl(e, 10_000));
-    inspect(
+    let assay = inspect(
         &s,
         record_id,
         &NewInspection {
@@ -2994,7 +3013,7 @@ fn accepting_an_assay_updates_the_grade_only() {
         },
     );
     s.registry
-        .resolve_flag(&record_id, &FlagOutcome::Accepted, &h(e, 19));
+        .resolve_flag(&record_id, &assay, &FlagOutcome::Accepted, &h(e, 19));
     let record = s.registry.record(&record_id);
     assert_eq!(record.reference_grade, 980_000_000);
     assert_eq!(record.reference_quantity, 1_000 * UNIT);
@@ -3006,14 +3025,14 @@ fn a_count_of_nothing_cant_be_accepted() {
     let s = setup();
     let e = &s.env;
     let loan_id = loan_with_terms(&s);
-    let (record_id, _) = flagged_record(&s, loan_id, 0);
+    let (record_id, count) = flagged_record(&s, loan_id, 0);
     assert_eq!(
         s.registry
-            .try_resolve_flag(&record_id, &FlagOutcome::Accepted, &h(e, 19)),
+            .try_resolve_flag(&record_id, &count, &FlagOutcome::Accepted, &h(e, 19)),
         Err(Ok(err(SecurityRegistryError::InvalidQuantity)))
     );
     s.registry
-        .resolve_flag(&record_id, &FlagOutcome::Escalated, &h(e, 19));
+        .resolve_flag(&record_id, &count, &FlagOutcome::Escalated, &h(e, 19));
     assert_ne!(s.registry.record(&record_id).flagged_by, 0);
 }
 
@@ -3028,8 +3047,12 @@ fn top_up_required_opens_a_margin_call_above_the_advance_ratio() {
 
     e.ledger().set_timestamp(START + 3 * DAY);
     let ltv_bps = expected_ltv(&s, loan_id, 7_200_000 * UNIT);
-    s.registry
-        .resolve_flag(&record_id, &FlagOutcome::TopUpRequired, &h(e, 19));
+    s.registry.resolve_flag(
+        &record_id,
+        &inspection_id,
+        &FlagOutcome::TopUpRequired,
+        &h(e, 19),
+    );
     assert!(emitted(
         &s,
         event::MarginCall {
@@ -3041,13 +3064,13 @@ fn top_up_required_opens_a_margin_call_above_the_advance_ratio() {
     ));
     assert!(emitted(
         &s,
-        event::FlagResolved {
+        flag_resolved(
+            e,
             loan_id,
             record_id,
             inspection_id,
-            outcome: FlagOutcome::TopUpRequired,
-            reason_hash: h(e, 19),
-        }
+            FlagOutcome::TopUpRequired
+        )
     ));
     assert_eq!(margin_call_at(&s, loan_id), START + 3 * DAY);
     let record = s.registry.record(&record_id);
@@ -3062,9 +3085,9 @@ fn top_up_required_opens_nothing_at_or_below_the_advance_ratio() {
     let e = &s.env;
     let loan_id = loan_with_terms(&s);
     // 990 t x $8,000 = $7,920,000: 75.8 %.
-    let (record_id, _) = flagged_record(&s, loan_id, 9_900);
+    let (record_id, count) = flagged_record(&s, loan_id, 9_900);
     s.registry
-        .resolve_flag(&record_id, &FlagOutcome::TopUpRequired, &h(e, 19));
+        .resolve_flag(&record_id, &count, &FlagOutcome::TopUpRequired, &h(e, 19));
     assert_eq!(margin_call_at(&s, loan_id), 0);
     assert_eq!(s.registry.record(&record_id).flagged_by, 0);
 }
@@ -3075,12 +3098,12 @@ fn top_up_required_keeps_an_open_margin_call() {
     let e = &s.env;
     let loan_id = loan_with_terms(&s);
     // 800 t x $8,000 = $6,400,000: 93.8 %: the approval opened the call.
-    let (record_id, _) = flagged_record(&s, loan_id, 8_000);
+    let (record_id, count) = flagged_record(&s, loan_id, 8_000);
     assert_eq!(margin_call_at(&s, loan_id), START);
 
     e.ledger().set_timestamp(START + DAY);
     s.registry
-        .resolve_flag(&record_id, &FlagOutcome::TopUpRequired, &h(e, 19));
+        .resolve_flag(&record_id, &count, &FlagOutcome::TopUpRequired, &h(e, 19));
     assert_eq!(margin_call_at(&s, loan_id), START);
 }
 
@@ -3089,14 +3112,14 @@ fn top_up_required_doesnt_wait_for_a_fresh_price() {
     let s = setup();
     let e = &s.env;
     let loan_id = loan_with_terms(&s);
-    let (record_id, _) = flagged_record(&s, loan_id, 9_000);
+    let (record_id, count) = flagged_record(&s, loan_id, 9_000);
 
     // The price is older than its two-day limit.
     let day_3 = START + 3 * DAY;
     e.ledger().set_timestamp(day_3);
     assert!(s.registry.coverage_detail(&loan_id).price_stale);
     s.registry
-        .resolve_flag(&record_id, &FlagOutcome::TopUpRequired, &h(e, 19));
+        .resolve_flag(&record_id, &count, &FlagOutcome::TopUpRequired, &h(e, 19));
     assert_eq!(margin_call_at(&s, loan_id), day_3);
 }
 
@@ -3107,21 +3130,289 @@ fn escalating_keeps_the_flag() {
     let loan_id = loan_with_terms(&s);
     let (record_id, inspection_id) = flagged_record(&s, loan_id, 9_000);
 
-    s.registry
-        .resolve_flag(&record_id, &FlagOutcome::Escalated, &h(e, 19));
+    s.registry.resolve_flag(
+        &record_id,
+        &inspection_id,
+        &FlagOutcome::Escalated,
+        &h(e, 19),
+    );
     assert!(emitted(
         &s,
-        event::FlagResolved {
-            loan_id,
-            record_id,
-            inspection_id,
-            outcome: FlagOutcome::Escalated,
-            reason_hash: h(e, 19),
-        }
+        flag_resolved(e, loan_id, record_id, inspection_id, FlagOutcome::Escalated)
     ));
     let record = s.registry.record(&record_id);
     assert_eq!(record.flagged_by, inspection_id);
     assert_eq!(record.reference_quantity, 1_000 * UNIT);
+
+    // An escalated flag is settled later on the same inspection.
+    s.registry.resolve_flag(
+        &record_id,
+        &inspection_id,
+        &FlagOutcome::Accepted,
+        &h(e, 19),
+    );
+    let record = s.registry.record(&record_id);
+    assert_eq!(record.flagged_by, 0);
+    assert_eq!(record.reference_quantity, 900 * UNIT);
+}
+
+/// A decision names the inspection it was made on, which must be the one
+/// flagging the record: one that never flagged it fails.
+#[test]
+fn a_decision_names_the_inspection_that_flags_the_record() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let (record_id, count) = flagged_record(&s, loan_id, 9_000);
+    // Another lot's record, flagged by its own count.
+    let (_, other_count) = flagged_record(&s, loan_id, 9_000);
+
+    for wrong in [other_count, 0] {
+        assert_eq!(
+            s.registry
+                .try_resolve_flag(&record_id, &wrong, &FlagOutcome::Accepted, &h(e, 19)),
+            Err(Ok(err(SecurityRegistryError::FlagChanged)))
+        );
+    }
+    assert_eq!(s.registry.record(&record_id).flagged_by, count);
+    s.registry
+        .resolve_flag(&record_id, &count, &FlagOutcome::Accepted, &h(e, 19));
+    assert_eq!(s.registry.record(&record_id).flagged_by, 0);
+}
+
+/// Once a later breach takes the flag over, a decision on the earlier one
+/// fails and changes nothing.
+#[test]
+fn a_decision_fails_once_a_later_breach_takes_the_flag_over() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    // 920 t, -800 bps.
+    let (record_id, reviewed) = flagged_record(&s, loan_id, 9_200);
+    // 1,300 t, +3,000 bps against the reference.
+    let later = inspect(
+        &s,
+        record_id,
+        &certificate(&s, InspectionKind::StockCount, 13_000),
+    );
+    assert_eq!(s.registry.record(&record_id).flagged_by, later);
+
+    for outcome in [
+        FlagOutcome::Accepted,
+        FlagOutcome::TopUpRequired,
+        FlagOutcome::Escalated,
+    ] {
+        assert_eq!(
+            s.registry
+                .try_resolve_flag(&record_id, &reviewed, &outcome, &h(e, 19)),
+            Err(Ok(err(SecurityRegistryError::FlagChanged)))
+        );
+    }
+    let record = s.registry.record(&record_id);
+    assert_eq!(record.flagged_by, later);
+    assert_eq!(record.reference_quantity, 1_000 * UNIT);
+    // The count is capped at the reference: 1,000 t x $8,000.
+    assert_eq!(s.registry.collateral_value(&loan_id), 8_000_000 * UNIT);
+
+    s.registry
+        .resolve_flag(&record_id, &later, &FlagOutcome::Escalated, &h(e, 19));
+    assert!(emitted(
+        &s,
+        flag_resolved(e, loan_id, record_id, later, FlagOutcome::Escalated)
+    ));
+}
+
+/// An assay out of grade tolerance takes a count's flag over too, and a
+/// decision on the count fails instead of adopting the assay's grade.
+#[test]
+fn a_decision_on_a_count_fails_once_an_assay_takes_the_flag_over() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let (record_id, count) = flagged_record(&s, loan_id, 9_200);
+    let assay = inspect(&s, record_id, &low_grade_assay(&s));
+    assert_eq!(s.registry.record(&record_id).flagged_by, assay);
+
+    assert_eq!(
+        s.registry
+            .try_resolve_flag(&record_id, &count, &FlagOutcome::Accepted, &h(e, 19)),
+        Err(Ok(err(SecurityRegistryError::FlagChanged)))
+    );
+    let record = s.registry.record(&record_id);
+    assert_eq!(record.reference_grade, 999_900_000);
+    assert_eq!(record.flagged_by, assay);
+}
+
+/// A count of the lot's other paper takes the counted record's flag over too
+/// (see `flag_counted_record`), and a decision on the earlier count fails.
+#[test]
+fn a_decision_fails_once_a_count_of_another_paper_takes_the_flag_over() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let (bl_id, warehouse) = lot_before_handover(&s, loan_id);
+    // 920 t on the B/L, which counts.
+    let reviewed = inspect(
+        &s,
+        bl_id,
+        &certificate(&s, InspectionKind::StockCount, 9_200),
+    );
+    assert_eq!(s.registry.record(&bl_id).flagged_by, reviewed);
+    // 1,300 t on the receipt waiting to take over: the lot's latest count.
+    let later = inspect(
+        &s,
+        warehouse,
+        &certificate(&s, InspectionKind::StockCount, 13_000),
+    );
+    assert_eq!(s.registry.record(&bl_id).flagged_by, later);
+
+    assert_eq!(
+        s.registry
+            .try_resolve_flag(&bl_id, &reviewed, &FlagOutcome::Accepted, &h(e, 19)),
+        Err(Ok(err(SecurityRegistryError::FlagChanged)))
+    );
+    let record = s.registry.record(&bl_id);
+    assert_eq!(record.flagged_by, later);
+    assert_eq!(record.reference_quantity, 1_000 * UNIT);
+}
+
+/// A RISK_COUNCIL member with the deployed 24-hour delay, `resolve_flag`
+/// mapped to the role.
+fn council_member(s: &Setup) -> Address {
+    let e = &s.env;
+    let council = Address::generate(e);
+    let risk_council = Symbol::new(e, "RISK_COUNCIL");
+    s.access_manager.set_target_function_role(
+        &s.registry.address,
+        &vec![e, Symbol::new(e, "resolve_flag")],
+        &risk_council,
+        &s.admin,
+    );
+    s.access_manager
+        .grant_role(&risk_council, &council, &DAY, &s.admin);
+    council
+}
+
+/// `resolve_flag`'s arguments for a decision on `inspection_id`.
+fn decision(e: &Env, record_id: u32, inspection_id: u32, outcome: FlagOutcome) -> Vec<Val> {
+    vec![
+        e,
+        record_id.into_val(e),
+        inspection_id.into_val(e),
+        outcome.into_val(e),
+        h(e, 19).into_val(e),
+    ]
+}
+
+/// RISK_COUNCIL's members act with a 24-hour delay, and the scheduled
+/// operation's id covers the inspection. The audit finding's example (Certora,
+/// 18 Nov 2026): the council accepts a 920 t count, and a 1,300 t count takes
+/// the flag over an hour later. The scheduled decision fails at execution but stays scheduled: the
+/// council cancels it, and a decision on the new count goes through.
+#[test]
+fn a_scheduled_decision_stays_bound_to_its_inspection() {
+    let s = setup();
+    let e = &s.env;
+    let council = council_member(&s);
+    let target = &s.registry.address;
+    let resolve_flag = Symbol::new(e, "resolve_flag");
+
+    let loan_id = loan_with_terms(&s);
+    let (record_id, reviewed) = flagged_record(&s, loan_id, 9_200);
+    let accept_reviewed = decision(e, record_id, reviewed, FlagOutcome::Accepted);
+    let (operation_id, _) =
+        s.access_manager
+            .schedule(target, &resolve_flag, &accept_reviewed, &0, &council);
+
+    e.ledger().set_timestamp(START + HOUR);
+    let later = inspect(
+        &s,
+        record_id,
+        &certificate(&s, InspectionKind::StockCount, 13_000),
+    );
+    assert_eq!(s.registry.record(&record_id).flagged_by, later);
+
+    e.ledger().set_timestamp(START + DAY);
+    assert_eq!(
+        s.access_manager
+            .try_execute(target, &resolve_flag, &accept_reviewed, &council)
+            .err(),
+        Some(Ok(err(SecurityRegistryError::FlagChanged)))
+    );
+    let record = s.registry.record(&record_id);
+    assert_eq!(record.flagged_by, later);
+    assert_eq!(record.reference_quantity, 1_000 * UNIT);
+    assert_eq!(s.registry.collateral_value(&loan_id), 8_000_000 * UNIT);
+
+    assert_eq!(s.access_manager.get_schedule(&operation_id), START + DAY);
+    s.access_manager
+        .cancel(target, &resolve_flag, &accept_reviewed, &council, &council);
+    let escalate_later = decision(e, record_id, later, FlagOutcome::Escalated);
+    s.access_manager
+        .schedule(target, &resolve_flag, &escalate_later, &0, &council);
+    e.ledger().set_timestamp(START + 2 * DAY);
+    s.access_manager
+        .execute(target, &resolve_flag, &escalate_later, &council);
+    assert!(emitted(
+        &s,
+        flag_resolved(e, loan_id, record_id, later, FlagOutcome::Escalated)
+    ));
+}
+
+/// A decision on an inspection that lost the flag can never run, even left
+/// scheduled: once the new flag is settled it fails with `NotFlagged`, the
+/// flag can't return to an inspection approved once, and the operation
+/// expires a week after it became ready.
+#[test]
+fn a_decision_on_an_inspection_that_lost_the_flag_never_runs() {
+    let s = setup();
+    let e = &s.env;
+    let council = council_member(&s);
+    let target = &s.registry.address;
+    let resolve_flag = Symbol::new(e, "resolve_flag");
+
+    let loan_id = loan_with_terms(&s);
+    let (record_id, reviewed) = flagged_record(&s, loan_id, 9_200);
+    let accept_reviewed = decision(e, record_id, reviewed, FlagOutcome::Accepted);
+    let (operation_id, _) =
+        s.access_manager
+            .schedule(target, &resolve_flag, &accept_reviewed, &0, &council);
+
+    // 1,300 t takes the flag over, and the council requires a top-up on it.
+    e.ledger().set_timestamp(START + HOUR);
+    let later = inspect(
+        &s,
+        record_id,
+        &certificate(&s, InspectionKind::StockCount, 13_000),
+    );
+    let top_up_later = decision(e, record_id, later, FlagOutcome::TopUpRequired);
+    s.access_manager
+        .schedule(target, &resolve_flag, &top_up_later, &0, &council);
+    e.ledger().set_timestamp(START + HOUR + DAY);
+    s.access_manager
+        .execute(target, &resolve_flag, &top_up_later, &council);
+    assert_eq!(s.registry.record(&record_id).flagged_by, 0);
+
+    assert_eq!(
+        s.access_manager
+            .try_execute(target, &resolve_flag, &accept_reviewed, &council)
+            .err(),
+        Some(Ok(err(SecurityRegistryError::NotFlagged)))
+    );
+    assert_eq!(
+        s.registry
+            .try_approve_inspection(&s.second_operator, &reviewed),
+        Err(Ok(err(SecurityRegistryError::AlreadyApproved)))
+    );
+    assert_eq!(
+        s.registry.record(&record_id).reference_quantity,
+        1_000 * UNIT
+    );
+    let ready = START + DAY;
+    assert_eq!(s.access_manager.get_schedule(&operation_id), ready);
+    // The access-manager's `EXPIRATION`: a week after it became ready.
+    e.ledger().set_timestamp(ready + 7 * DAY);
+    assert_eq!(s.access_manager.get_schedule(&operation_id), 0);
 }
 
 #[test]
@@ -3145,14 +3436,15 @@ fn a_flag_can_be_resolved_until_the_record_closes() {
     approve(&s, count);
     assert_eq!(s.registry.record(&enforced).flagged_by, count);
     s.registry
-        .resolve_flag(&enforced, &FlagOutcome::Escalated, &h(e, 19));
+        .resolve_flag(&enforced, &count, &FlagOutcome::Escalated, &h(e, 19));
     mark_enforced(&s, enforced);
 
     for record_id in [released, enforced] {
-        assert_ne!(s.registry.record(&record_id).flagged_by, 0);
+        let flagged_by = s.registry.record(&record_id).flagged_by;
+        assert_ne!(flagged_by, 0);
         assert_eq!(
             s.registry
-                .try_resolve_flag(&record_id, &FlagOutcome::Accepted, &h(e, 19)),
+                .try_resolve_flag(&record_id, &flagged_by, &FlagOutcome::Accepted, &h(e, 19)),
             Err(Ok(err(SecurityRegistryError::WrongRecordStatus)))
         );
     }
@@ -3163,16 +3455,16 @@ fn resolve_flag_needs_the_owner_and_an_existing_record() {
     let s = setup();
     let e = &s.env;
     let loan_id = loan_with_terms(&s);
-    let (record_id, _) = flagged_record(&s, loan_id, 9_000);
+    let (record_id, count) = flagged_record(&s, loan_id, 9_000);
     assert_eq!(
         s.registry
-            .try_resolve_flag(&99, &FlagOutcome::Accepted, &h(e, 19)),
+            .try_resolve_flag(&99, &count, &FlagOutcome::Accepted, &h(e, 19)),
         Err(Ok(err(SecurityRegistryError::NonExistentRecord)))
     );
     s.env.mock_auths(&[]);
     assert!(s
         .registry
-        .try_resolve_flag(&record_id, &FlagOutcome::Accepted, &h(e, 19))
+        .try_resolve_flag(&record_id, &count, &FlagOutcome::Accepted, &h(e, 19))
         .is_err());
 }
 
@@ -3520,7 +3812,7 @@ fn inspection_writes_stop_while_paused() {
     );
     assert_eq!(
         s.registry
-            .try_resolve_flag(&record_id, &FlagOutcome::Escalated, &h(e, 19))
+            .try_resolve_flag(&record_id, &flagged, &FlagOutcome::Escalated, &h(e, 19))
             .err(),
         paused
     );
