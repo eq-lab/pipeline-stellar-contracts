@@ -1966,7 +1966,7 @@ fn the_example_deal_inspections() {
             variance_reference_bps: 2,
             variance_previous_bps: 0,
             variance_grade_bps: 0,
-            flagged: false,
+            out_of_tolerance: false,
         }
     ));
     let approved = s.registry.inspection(&loading);
@@ -1996,7 +1996,7 @@ fn the_example_deal_inspections() {
             variance_reference_bps: -16,
             variance_previous_bps: -18,
             variance_grade_bps: 0,
-            flagged: false,
+            out_of_tolerance: false,
         }
     ));
     assert_eq!(s.registry.record(&bl_id).flagged_by, 0);
@@ -2233,9 +2233,10 @@ fn a_shortfall_flags_the_record_and_counts_at_once() {
             variance_reference_bps: -284,
             variance_previous_bps: 0,
             variance_grade_bps: 0,
-            flagged: true,
+            out_of_tolerance: true,
         }
     ));
+    assert!(emitted(&s, record_flagged(loan_id, warehouse, count)));
     assert_eq!(s.registry.record(&warehouse).flagged_by, count);
     assert_eq!(s.registry.collateral_value(&loan_id), 9_700_000 * UNIT);
 
@@ -2492,6 +2493,432 @@ fn a_shortfall_can_open_a_margin_call_and_block_a_release() {
     assert_eq!(s.registry.record(&warehouse).flagged_by, count);
 }
 
+// ################## FLAGS FOLLOW THE COUNT ##################
+
+/// A lot with a B/L of 1,000 t at $10,000 that counts, and a warehouse receipt
+/// of 1,000 t waiting to take over. Returns `(B/L, receipt)`.
+fn lot_before_handover(s: &Setup, loan_id: u32) -> (u32, u32) {
+    let e = &s.env;
+    let bl_id = active(s, loan_id, &bl(e, 10_000));
+    revalue(s, bl_id, 10_000);
+    let lot_id = s.registry.record(&bl_id).lot_id;
+    let warehouse = register(
+        s,
+        loan_id,
+        lot_id,
+        &goods_record(e, Protection::WarehousePledge, 10_000),
+    );
+    (bl_id, warehouse)
+}
+
+/// Hands the lot over from the B/L to the receipt, then approves
+/// `inspection_id`, entered for the B/L before.
+fn approve_after_handover(s: &Setup, bl_id: u32, warehouse: u32, inspection_id: u32) {
+    handover(s, bl_id, warehouse);
+    approve(s, inspection_id);
+}
+
+fn record_flagged(loan_id: u32, record_id: u32, inspection_id: u32) -> event::RecordFlagged {
+    event::RecordFlagged {
+        loan_id,
+        record_id,
+        inspection_id,
+    }
+}
+
+/// An assay at 98.00 % against the 99.99 % reference: -199 bps against a 1 %
+/// limit.
+fn low_grade_assay(s: &Setup) -> NewInspection {
+    NewInspection {
+        grade: 980_000_000,
+        ..certificate(s, InspectionKind::SamplingAssay, 1)
+    }
+}
+
+/// A count entered for the B/L is approved after the papers changed. The count
+/// values the warehouse receipt, so the receipt takes the flag, not the
+/// released B/L.
+#[test]
+fn a_count_approved_after_a_handover_flags_the_new_paper() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let (bl_id, warehouse) = lot_before_handover(&s, loan_id);
+
+    let count = enter(
+        &s,
+        bl_id,
+        &certificate(&s, InspectionKind::StockCount, 6_000),
+    );
+    approve_after_handover(&s, bl_id, warehouse, count);
+    assert!(emitted(
+        &s,
+        event::InspectionApproved {
+            loan_id,
+            record_id: bl_id,
+            inspection_id: count,
+            approved_by: s.second_operator.clone(),
+            variance_reference_bps: -4_000,
+            variance_previous_bps: 0,
+            variance_grade_bps: 0,
+            out_of_tolerance: true,
+        }
+    ));
+    assert!(emitted(&s, record_flagged(loan_id, warehouse, count)));
+    assert!(!emitted(&s, record_flagged(loan_id, bl_id, count)));
+    assert_eq!(s.registry.record(&bl_id).flagged_by, 0);
+    assert_eq!(s.registry.record(&warehouse).flagged_by, count);
+
+    // 600 t x $10,000: the value, now shown as flagged too.
+    let detail = s.registry.coverage_detail(&loan_id);
+    assert_eq!(detail.value, 6_000_000 * UNIT);
+    assert_eq!(detail.flagged_value, 6_000_000 * UNIT);
+    assert_eq!(margin_call_at(&s, loan_id), START);
+
+    // The papers can't change again until the Risk Council rules on the
+    // record that counts; the released B/L has nothing to resolve.
+    let next = register(
+        &s,
+        loan_id,
+        s.registry.record(&warehouse).lot_id,
+        &goods_record(e, Protection::CollateralManagement, 10_000),
+    );
+    assert_eq!(
+        s.registry
+            .try_handover(&s.agent, &warehouse, &next, &h(e, 12)),
+        Err(Ok(err(SecurityRegistryError::Flagged)))
+    );
+    assert_eq!(
+        s.registry
+            .try_resolve_flag(&bl_id, &FlagOutcome::Accepted, &h(e, 19)),
+        Err(Ok(err(SecurityRegistryError::WrongRecordStatus)))
+    );
+    s.registry
+        .resolve_flag(&warehouse, &FlagOutcome::Accepted, &h(e, 19));
+    assert_eq!(s.registry.record(&warehouse).reference_quantity, 600 * UNIT);
+    handover(&s, warehouse, next);
+}
+
+/// A count entered for the paper still waiting to take over values the paper
+/// that counts, so it flags both.
+#[test]
+fn a_count_for_a_pending_paper_flags_the_counted_one_too() {
+    let s = setup();
+    let loan_id = loan_with_terms(&s);
+    let (bl_id, warehouse) = lot_before_handover(&s, loan_id);
+
+    let survey = inspect(
+        &s,
+        warehouse,
+        &certificate(&s, InspectionKind::DischargeSurvey, 6_000),
+    );
+    for record_id in [warehouse, bl_id] {
+        assert!(emitted(&s, record_flagged(loan_id, record_id, survey)));
+    }
+    assert_eq!(s.registry.record(&warehouse).flagged_by, survey);
+    assert_eq!(s.registry.record(&bl_id).flagged_by, survey);
+    assert_eq!(
+        s.registry.coverage_detail(&loan_id).flagged_value,
+        6_000_000 * UNIT
+    );
+
+    // Releasing the pending paper leaves the flag on the one that counts.
+    release(&s, warehouse);
+    assert_eq!(s.registry.record(&bl_id).flagged_by, survey);
+    assert_eq!(
+        s.registry.coverage_detail(&loan_id).flagged_value,
+        6_000_000 * UNIT
+    );
+}
+
+/// Papers of one lot can state different quantities: the counted one is
+/// measured against its own.
+#[test]
+fn the_counted_paper_is_measured_against_its_own_reference() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+
+    // The receipt states the 600 t that arrived: only the B/L is short.
+    let bl_id = active(&s, loan_id, &bl(e, 10_000));
+    revalue(&s, bl_id, 10_000);
+    let lot_id = s.registry.record(&bl_id).lot_id;
+    let receipt = register(
+        &s,
+        loan_id,
+        lot_id,
+        &goods_record(e, Protection::WarehousePledge, 6_000),
+    );
+    let survey = inspect(
+        &s,
+        receipt,
+        &certificate(&s, InspectionKind::DischargeSurvey, 6_000),
+    );
+    assert!(emitted(
+        &s,
+        event::InspectionApproved {
+            loan_id,
+            record_id: receipt,
+            inspection_id: survey,
+            approved_by: s.second_operator.clone(),
+            variance_reference_bps: 0,
+            variance_previous_bps: 0,
+            variance_grade_bps: 0,
+            out_of_tolerance: false,
+        }
+    ));
+    assert!(emitted(&s, record_flagged(loan_id, bl_id, survey)));
+    assert_eq!(s.registry.record(&receipt).flagged_by, 0);
+    assert_eq!(s.registry.record(&bl_id).flagged_by, survey);
+
+    // A receipt that overstates: only the receipt is off.
+    let other_bl = active(&s, loan_id, &bl(e, 10_000));
+    let other_lot = s.registry.record(&other_bl).lot_id;
+    let overstated = register(
+        &s,
+        loan_id,
+        other_lot,
+        &goods_record(e, Protection::WarehousePledge, 12_000),
+    );
+    let count = inspect(
+        &s,
+        overstated,
+        &certificate(&s, InspectionKind::StockCount, 10_000),
+    );
+    assert_eq!(s.registry.record(&overstated).flagged_by, count);
+    assert_eq!(s.registry.record(&other_bl).flagged_by, 0);
+}
+
+/// A receivable that took the lot over stands at face and never reads a
+/// count, so a count approved late leaves it alone: accepting a flag on it
+/// would make the tonnage its face amount.
+#[test]
+fn a_count_never_flags_a_counted_receivable() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let warehouse = active(
+        &s,
+        loan_id,
+        &goods_record(e, Protection::WarehousePledge, 10_000),
+    );
+    revalue(&s, warehouse, 10_000);
+    let lot_id = s.registry.record(&warehouse).lot_id;
+    let receivable = register(
+        &s,
+        loan_id,
+        lot_id,
+        &usd_record(e, Protection::AssignedReceivable, 10_500_000),
+    );
+
+    let count = enter(
+        &s,
+        warehouse,
+        &certificate(&s, InspectionKind::StockCount, 6_000),
+    );
+    handover(&s, warehouse, receivable);
+    approve(&s, count);
+    for record_id in [receivable, warehouse] {
+        assert!(!emitted(&s, record_flagged(loan_id, record_id, count)));
+    }
+    let record = s.registry.record(&receivable);
+    assert_eq!(record.flagged_by, 0);
+    assert_eq!(record.reference_quantity, 10_500_000 * UNIT);
+    assert_eq!(s.registry.record(&warehouse).flagged_by, 0);
+    assert_eq!(s.registry.collateral_value(&loan_id), 10_500_000 * UNIT);
+}
+
+/// Only a count that becomes the lot's latest values the counted paper: an
+/// older count, or an assay, flags only the paper it was entered for.
+#[test]
+fn only_the_lots_latest_count_flags_the_counted_paper() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let (bl_id, warehouse) = lot_before_handover(&s, loan_id);
+
+    e.ledger().set_timestamp(START + DAY);
+    inspect(
+        &s,
+        bl_id,
+        &certificate(&s, InspectionKind::StockCount, 10_000),
+    );
+    let older = inspect(
+        &s,
+        warehouse,
+        &NewInspection {
+            inspected_at: START,
+            ..certificate(&s, InspectionKind::StockCount, 6_000)
+        },
+    );
+    assert_eq!(s.registry.record(&warehouse).flagged_by, older);
+    assert_eq!(s.registry.record(&bl_id).flagged_by, 0);
+    assert_eq!(s.registry.collateral_value(&loan_id), 10_000_000 * UNIT);
+
+    let assay = inspect(&s, warehouse, &low_grade_assay(&s));
+    assert_eq!(s.registry.record(&warehouse).flagged_by, assay);
+    assert_eq!(s.registry.record(&bl_id).flagged_by, 0);
+}
+
+/// An assay of a paper closed since entry flags the paper that counts now, as
+/// it would have flagged the closed one before the handover: the papers can't
+/// change again until the Risk Council rules.
+#[test]
+fn an_assay_of_a_paper_closed_since_entry_flags_the_counted_one() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let (bl_id, warehouse) = lot_before_handover(&s, loan_id);
+
+    let assay = enter(&s, bl_id, &low_grade_assay(&s));
+    approve_after_handover(&s, bl_id, warehouse, assay);
+    assert!(emitted(&s, record_flagged(loan_id, warehouse, assay)));
+    assert!(!emitted(&s, record_flagged(loan_id, bl_id, assay)));
+    assert_eq!(s.registry.record(&warehouse).flagged_by, assay);
+    assert_eq!(s.registry.record(&bl_id).flagged_by, 0);
+
+    let next = register(
+        &s,
+        loan_id,
+        s.registry.record(&warehouse).lot_id,
+        &goods_record(e, Protection::CollateralManagement, 10_000),
+    );
+    assert_eq!(
+        s.registry
+            .try_handover(&s.agent, &warehouse, &next, &h(e, 12)),
+        Err(Ok(err(SecurityRegistryError::Flagged)))
+    );
+}
+
+/// A count of a paper closed since entry, right on quantity and off on grade,
+/// flags the paper that counts now.
+#[test]
+fn an_off_grade_count_of_a_paper_closed_since_entry_flags_the_counted_one() {
+    let s = setup();
+    let loan_id = loan_with_terms(&s);
+    let (bl_id, warehouse) = lot_before_handover(&s, loan_id);
+
+    let count = enter(
+        &s,
+        bl_id,
+        &NewInspection {
+            grade: 980_000_000,
+            ..certificate(&s, InspectionKind::StockCount, 10_000)
+        },
+    );
+    approve_after_handover(&s, bl_id, warehouse, count);
+    assert!(emitted(&s, record_flagged(loan_id, warehouse, count)));
+    assert!(!emitted(&s, record_flagged(loan_id, bl_id, count)));
+    assert_eq!(s.registry.record(&warehouse).flagged_by, count);
+}
+
+/// A 600 t count of a paper closed since entry, dated before the lot's latest
+/// 1,000 t: it values nothing, and still flags the paper that counts now.
+#[test]
+fn an_older_count_of_a_paper_closed_since_entry_flags_the_counted_one() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let (bl_id, warehouse) = lot_before_handover(&s, loan_id);
+
+    e.ledger().set_timestamp(START + DAY);
+    inspect(
+        &s,
+        bl_id,
+        &certificate(&s, InspectionKind::StockCount, 10_000),
+    );
+    let older = enter(
+        &s,
+        bl_id,
+        &NewInspection {
+            inspected_at: START,
+            ..certificate(&s, InspectionKind::StockCount, 6_000)
+        },
+    );
+    approve_after_handover(&s, bl_id, warehouse, older);
+    assert!(emitted(&s, record_flagged(loan_id, warehouse, older)));
+    assert!(!emitted(&s, record_flagged(loan_id, bl_id, older)));
+    let detail = s.registry.coverage_detail(&loan_id);
+    assert_eq!(detail.value, 10_000_000 * UNIT);
+    assert_eq!(detail.flagged_value, 10_000_000 * UNIT);
+}
+
+/// An inspection of a paper closed since entry that is within tolerance flags
+/// nothing.
+#[test]
+fn a_clean_inspection_of_a_paper_closed_since_entry_flags_nothing() {
+    let s = setup();
+    let loan_id = loan_with_terms(&s);
+    let (bl_id, warehouse) = lot_before_handover(&s, loan_id);
+
+    let clean = enter(
+        &s,
+        bl_id,
+        &NewInspection {
+            grade: 999_000_000,
+            ..certificate(&s, InspectionKind::StockCount, 10_000)
+        },
+    );
+    approve_after_handover(&s, bl_id, warehouse, clean);
+    for record_id in [warehouse, bl_id] {
+        assert!(!emitted(&s, record_flagged(loan_id, record_id, clean)));
+    }
+    assert_eq!(s.registry.record(&warehouse).flagged_by, 0);
+}
+
+/// A paper that states no grade has none to compare an assay against, and an
+/// assay's quantity is never compared.
+#[test]
+fn an_ungraded_counted_paper_takes_no_flag_from_an_assay() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let bl_id = active(&s, loan_id, &bl(e, 10_000));
+    let ungraded = register(
+        &s,
+        loan_id,
+        s.registry.record(&bl_id).lot_id,
+        &NewRecord {
+            reference_grade: 0,
+            ..goods_record(e, Protection::WarehousePledge, 10_000)
+        },
+    );
+
+    let assay = enter(&s, bl_id, &low_grade_assay(&s));
+    approve_after_handover(&s, bl_id, ungraded, assay);
+    assert!(!emitted(&s, record_flagged(loan_id, ungraded, assay)));
+    assert_eq!(s.registry.record(&ungraded).flagged_by, 0);
+}
+
+/// A later breach takes the flag over, whichever paper of the lot it was
+/// entered for, an escalated flag included.
+#[test]
+fn a_later_breach_on_another_paper_takes_the_flag_over() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let (bl_id, warehouse) = lot_before_handover(&s, loan_id);
+    let first = inspect(
+        &s,
+        bl_id,
+        &certificate(&s, InspectionKind::StockCount, 6_000),
+    );
+    s.registry
+        .resolve_flag(&bl_id, &FlagOutcome::Escalated, &h(e, 19));
+    assert_eq!(s.registry.record(&bl_id).flagged_by, first);
+
+    // Back to 1,000 t: right against both papers, +6,667 against the last
+    // count.
+    let survey = inspect(
+        &s,
+        warehouse,
+        &certificate(&s, InspectionKind::DischargeSurvey, 10_000),
+    );
+    assert_eq!(s.registry.inspection(&survey).variance_previous_bps, 6_667);
+    assert_eq!(s.registry.record(&bl_id).flagged_by, survey);
+    assert_eq!(s.registry.record(&warehouse).flagged_by, survey);
+}
+
 // ################## resolve_flag ##################
 
 /// A flagged record: 1,000 t at $8,000 ($8,000,000 against $6,000,000 owed),
@@ -2695,6 +3122,40 @@ fn escalating_keeps_the_flag() {
     let record = s.registry.record(&record_id);
     assert_eq!(record.flagged_by, inspection_id);
     assert_eq!(record.reference_quantity, 1_000 * UNIT);
+}
+
+#[test]
+fn a_flag_can_be_resolved_until_the_record_closes() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let (released, _) = flagged_record(&s, loan_id, 9_000);
+    s.registry.release_with_consent(&released, &h(e, 20));
+
+    // A count entered before enforcement started flags the record under
+    // enforcement, which is still open: the flag can be resolved there.
+    let enforced = active(&s, loan_id, &bl(e, 10_000));
+    let count = enter(
+        &s,
+        enforced,
+        &certificate(&s, InspectionKind::StockCount, 9_000),
+    );
+    set_default(&s, loan_id);
+    s.registry.start_enforcement(&s.agent, &enforced);
+    approve(&s, count);
+    assert_eq!(s.registry.record(&enforced).flagged_by, count);
+    s.registry
+        .resolve_flag(&enforced, &FlagOutcome::Escalated, &h(e, 19));
+    mark_enforced(&s, enforced);
+
+    for record_id in [released, enforced] {
+        assert_ne!(s.registry.record(&record_id).flagged_by, 0);
+        assert_eq!(
+            s.registry
+                .try_resolve_flag(&record_id, &FlagOutcome::Accepted, &h(e, 19)),
+            Err(Ok(err(SecurityRegistryError::WrongRecordStatus)))
+        );
+    }
 }
 
 #[test]
