@@ -785,6 +785,81 @@ fn perfect_keeps_one_counting_record_per_lot() {
     assert_eq!(s.registry.active_records(&loan_id).len(), 2);
 }
 
+/// Once the lot's counted paper is under enforcement its goods are being
+/// sold: a later paper for them may not count, during the sale or after it,
+/// so it cannot cure the margin call or free the cash cover.
+#[test]
+fn perfect_refuses_a_lot_under_enforcement() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let bl_id = active(&s, loan_id, &bl(e, 10_000));
+    revalue(&s, bl_id, 10_000);
+    let lot_id = s.registry.record(&bl_id).lot_id;
+    let warehouse = register(
+        &s,
+        loan_id,
+        lot_id,
+        &goods_record(e, Protection::WarehousePledge, 10_000),
+    );
+    let cash = active(
+        &s,
+        loan_id,
+        &usd_record(e, Protection::CashCover, 3_000_000),
+    );
+    assert_eq!(s.registry.collateral_value(&loan_id), 13_000_000 * UNIT);
+
+    set_default(&s, loan_id);
+    s.registry.start_enforcement(&s.agent, &bl_id);
+    assert_eq!(s.registry.collateral_value(&loan_id), 3_000_000 * UNIT);
+    assert_eq!(margin_call_at(&s, loan_id), START);
+    let under_enforcement = Err(Ok(err(SecurityRegistryError::LotEnforcementStarted)));
+    assert_eq!(
+        s.registry.try_perfect(&s.agent, &warehouse, &h(e, 9)),
+        under_enforcement
+    );
+    // Nor can it take the lot over: the enforced paper is not `Active`.
+    assert_eq!(
+        s.registry
+            .try_handover(&s.agent, &bl_id, &warehouse, &h(e, 12)),
+        Err(Ok(err(SecurityRegistryError::WrongRecordStatus)))
+    );
+    // A paper registered after enforcement started is refused alike.
+    let late = register(
+        &s,
+        loan_id,
+        lot_id,
+        &goods_record(e, Protection::CollateralManagement, 10_000),
+    );
+    assert_eq!(
+        s.registry.try_perfect(&s.agent, &late, &h(e, 9)),
+        under_enforcement
+    );
+    assert_eq!(
+        s.registry.try_release(&s.agent, &cash, &h(e, 10)),
+        Err(Ok(err(SecurityRegistryError::LtvTooHigh)))
+    );
+
+    // The sale closes the record but not the lot.
+    mark_enforced(&s, bl_id);
+    assert_eq!(
+        s.registry.try_perfect(&s.agent, &warehouse, &h(e, 9)),
+        under_enforcement
+    );
+    // Insurance never counts; the pending papers are released freely.
+    let insurance = register(
+        &s,
+        loan_id,
+        lot_id,
+        &usd_record(e, Protection::InsuranceLossPayee, 10_000_000),
+    );
+    perfect(&s, insurance);
+    release(&s, warehouse);
+    release(&s, late);
+    assert_eq!(s.registry.collateral_value(&loan_id), 3_000_000 * UNIT);
+    assert_eq!(margin_call_at(&s, loan_id), START);
+}
+
 #[test]
 fn documents_cap_at_sixteen_with_the_evidence_on_top() {
     let s = setup();
@@ -1115,6 +1190,94 @@ fn enforcement_needs_a_defaulted_loan_and_an_active_record() {
         s.registry
             .try_mark_enforced(&s.agent, &record_id, &h(e, 13)),
         wrong_status
+    );
+}
+
+/// Enforcing the loss-payee record (an insurance claim) leaves the lot's
+/// counted paper counting, and its handover open.
+#[test]
+fn enforcing_a_non_counting_record_keeps_the_lot() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let bl_id = active(&s, loan_id, &bl(e, 10_000));
+    let lot_id = s.registry.record(&bl_id).lot_id;
+    let insurance = register(
+        &s,
+        loan_id,
+        lot_id,
+        &usd_record(e, Protection::InsuranceLossPayee, 10_000_000),
+    );
+    perfect(&s, insurance);
+
+    set_default(&s, loan_id);
+    s.registry.start_enforcement(&s.agent, &insurance);
+    let warehouse = register(
+        &s,
+        loan_id,
+        lot_id,
+        &goods_record(e, Protection::WarehousePledge, 9_984),
+    );
+    handover(&s, bl_id, warehouse);
+    assert_eq!(s.registry.record(&warehouse).status, RecordStatus::Active);
+}
+
+/// The agent may release the paper under enforcement while LTV allows, but
+/// that does not reopen its lot.
+#[test]
+fn releasing_the_enforced_record_keeps_the_lot_shut() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    // $10,000,000 of cash cover keeps LTV at 60 % without the B/L.
+    active(
+        &s,
+        loan_id,
+        &usd_record(e, Protection::CashCover, 10_000_000),
+    );
+    let bl_id = active(&s, loan_id, &bl(e, 10_000));
+    let lot_id = s.registry.record(&bl_id).lot_id;
+    set_default(&s, loan_id);
+    s.registry.start_enforcement(&s.agent, &bl_id);
+    release(&s, bl_id);
+
+    let warehouse = register(
+        &s,
+        loan_id,
+        lot_id,
+        &goods_record(e, Protection::WarehousePledge, 10_000),
+    );
+    assert_eq!(
+        s.registry.try_perfect(&s.agent, &warehouse, &h(e, 9)),
+        Err(Ok(err(SecurityRegistryError::LotEnforcementStarted)))
+    );
+}
+
+/// A USD record under enforcement shuts its lot too: the receivable being
+/// collected cannot be replaced by an LC for the same money.
+#[test]
+fn enforcing_a_usd_record_shuts_its_lot() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let receivable = active(
+        &s,
+        loan_id,
+        &usd_record(e, Protection::AssignedReceivable, 10_500_000),
+    );
+    let lot_id = s.registry.record(&receivable).lot_id;
+    set_default(&s, loan_id);
+    s.registry.start_enforcement(&s.agent, &receivable);
+
+    let lc = register(
+        &s,
+        loan_id,
+        lot_id,
+        &usd_record(e, Protection::LcProceeds, 10_500_000),
+    );
+    assert_eq!(
+        s.registry.try_perfect(&s.agent, &lc, &h(e, 9)),
+        Err(Ok(err(SecurityRegistryError::LotEnforcementStarted)))
     );
 }
 
@@ -1672,6 +1835,14 @@ fn separate_lots_add_up_and_enforcement_stops_counting() {
     set_default(&s, loan_id);
     s.registry.start_enforcement(&s.agent, &first);
     assert_eq!(s.registry.collateral_value(&loan_id), 11_000_000 * UNIT);
+
+    // Enforcement shuts `first`'s lot only: new cover in another lot counts.
+    active(
+        &s,
+        loan_id,
+        &usd_record(e, Protection::CashCover, 1_000_000),
+    );
+    assert_eq!(s.registry.collateral_value(&loan_id), 12_000_000 * UNIT);
 }
 
 #[test]
@@ -1881,6 +2052,10 @@ fn per_record_state_stays_out_of_instance_storage() {
     );
     s.registry
         .record_extension_consent(&loan_id, &(START + DAY), &h(e, 18));
+    // After the inspection, which needs a pending or active record.
+    perfect(&s, record_id);
+    set_default(&s, loan_id);
+    s.registry.start_enforcement(&s.agent, &record_id);
 
     // The instance is loaded on every call: per-record keys would grow it
     // without bound.
@@ -1893,6 +2068,7 @@ fn per_record_state_stays_out_of_instance_storage() {
             storage::DataKey::Inspection(inspection_id),
             storage::DataKey::RecordInspections(record_id),
             storage::DataKey::LotLatestInspection(lot_id),
+            storage::DataKey::LotEnforcementStarted(lot_id),
             storage::DataKey::ExtensionConsents(loan_id),
         ] {
             assert!(!e.storage().instance().has(&key));
