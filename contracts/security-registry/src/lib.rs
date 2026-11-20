@@ -78,6 +78,36 @@ fn variance_bps(found: i128, base: i128) -> i32 {
     }
 }
 
+/// `inspection`'s variances against `record`'s references, in bps, as
+/// `(quantity, grade)`: quantity unless it is an assay, grade when both
+/// sides have one; 0 otherwise.
+fn reference_variances(inspection: &Inspection, record: &Record) -> (i32, i32) {
+    let quantity = if inspection.kind.measures_quantity() {
+        variance_bps(inspection.quantity, record.reference_quantity)
+    } else {
+        0
+    };
+    let grade = if inspection.grade != 0 && record.reference_grade != 0 {
+        variance_bps(inspection.grade, record.reference_grade)
+    } else {
+        0
+    };
+    (quantity, grade)
+}
+
+/// Whether a variance is above its tolerance: quantity against the
+/// reference or the previous count, grade against the reference.
+fn is_out_of_tolerance(
+    terms: &Terms,
+    reference_bps: i32,
+    previous_bps: i32,
+    grade_bps: i32,
+) -> bool {
+    reference_bps.unsigned_abs() > terms.tolerance_bps
+        || previous_bps.unsigned_abs() > terms.tolerance_bps
+        || grade_bps.unsigned_abs() > terms.grade_tolerance_bps
+}
+
 #[contract]
 pub struct SecurityRegistry;
 
@@ -426,11 +456,15 @@ impl SecurityRegistry {
     }
 
     /// Approves an entered inspection. The caller may not be the operator who
-    /// entered it. Computes the variances, and flags the record when one is
-    /// above its tolerance; only `resolve_flag` clears a flag, and a later
-    /// breach takes it over. An inspection that measures quantity becomes the
-    /// lot's latest unless an approved one has a newer `inspected_at`, so
-    /// `variance_previous_bps` compares against the latest at approval.
+    /// entered it. Computes the variances against the record it was entered
+    /// for, and flags that record, while it is open, when one is out of
+    /// tolerance; only `resolve_flag` clears a flag, and a later breach takes
+    /// it over. An inspection that measures quantity becomes the lot's latest
+    /// unless an approved one has a newer `inspected_at`, so
+    /// `variance_previous_bps` compares against the latest at approval. The
+    /// lot's counted goods record can be flagged too, against its own
+    /// references: by a count that becomes the lot's latest, and by any
+    /// inspection of a record closed since entry. See `RecordFlagged`.
     #[when_not_paused]
     pub fn approve_inspection(e: &Env, caller: Address, inspection_id: u32) {
         Self::ensure_can_call(e, &caller, "approve_inspection");
@@ -445,43 +479,40 @@ impl SecurityRegistry {
         let mut record = store::get_record(e, inspection.record_id);
         let terms = Self::loan_terms(e, record.loan_id);
         let latest = store::latest_inspection(e, inspection.lot_id);
+        let measures_quantity = inspection.kind.measures_quantity();
 
-        if inspection.kind.measures_quantity() {
-            inspection.variance_reference_bps =
-                variance_bps(inspection.quantity, record.reference_quantity);
-            if let Some(previous) = &latest {
-                inspection.variance_previous_bps =
-                    variance_bps(inspection.quantity, previous.quantity);
-            }
-            if latest
-                .as_ref()
-                .is_none_or(|previous| inspection.inspected_at >= previous.inspected_at)
-            {
-                store::set_latest_inspection(
-                    e,
-                    inspection.lot_id,
-                    &LatestInspection {
-                        inspection_id,
-                        inspected_at: inspection.inspected_at,
-                        quantity: inspection.quantity,
-                    },
-                );
-            }
+        (
+            inspection.variance_reference_bps,
+            inspection.variance_grade_bps,
+        ) = reference_variances(&inspection, &record);
+        if let Some(previous) = latest.as_ref().filter(|_| measures_quantity) {
+            inspection.variance_previous_bps = variance_bps(inspection.quantity, previous.quantity);
         }
-        if inspection.grade != 0 && record.reference_grade != 0 {
-            inspection.variance_grade_bps = variance_bps(inspection.grade, record.reference_grade);
+        let became_latest = measures_quantity
+            && latest
+                .as_ref()
+                .is_none_or(|previous| inspection.inspected_at >= previous.inspected_at);
+        if became_latest {
+            store::set_latest_inspection(
+                e,
+                inspection.lot_id,
+                &LatestInspection {
+                    inspection_id,
+                    inspected_at: inspection.inspected_at,
+                    quantity: inspection.quantity,
+                },
+            );
         }
         inspection.approved_by = Some(caller.clone());
         inspection.approved_at = e.ledger().timestamp();
         store::set_inspection(e, &inspection);
 
-        let flagged = inspection.variance_reference_bps.unsigned_abs() > terms.tolerance_bps
-            || inspection.variance_previous_bps.unsigned_abs() > terms.tolerance_bps
-            || inspection.variance_grade_bps.unsigned_abs() > terms.grade_tolerance_bps;
-        if flagged {
-            record.flagged_by = inspection_id;
-            store::set_record(e, &record);
-        }
+        let out_of_tolerance = is_out_of_tolerance(
+            &terms,
+            inspection.variance_reference_bps,
+            inspection.variance_previous_bps,
+            inspection.variance_grade_bps,
+        );
 
         event::InspectionApproved {
             loan_id: record.loan_id,
@@ -491,9 +522,18 @@ impl SecurityRegistry {
             variance_reference_bps: inspection.variance_reference_bps,
             variance_previous_bps: inspection.variance_previous_bps,
             variance_grade_bps: inspection.variance_grade_bps,
-            flagged,
+            out_of_tolerance,
         }
         .publish(e);
+        // A record released or enforced since entry takes no flag, which
+        // nothing would read: the lot's counted record stands in for it.
+        let stands_in = !record.status.is_open();
+        if out_of_tolerance && !stands_in {
+            Self::flag(e, &mut record, inspection_id);
+        }
+        if became_latest || stands_in {
+            Self::flag_counted_record(e, &record, &inspection, &terms, stands_in);
+        }
         Self::update_margin_call(e, record.loan_id);
     }
 
@@ -509,15 +549,16 @@ impl SecurityRegistry {
         Self::release_record(e, record, consent_hash, true);
     }
 
-    /// Settles a flagged record. `Accepted` makes what the flagging inspection
-    /// measured the record's reference and clears the flag. `TopUpRequired`
-    /// clears it and opens a margin call if LTV is above `advance_ratio_bps`,
-    /// stale price or not. `Escalated` leaves it in place.
+    /// Settles a flagged open record. `Accepted` makes what the flagging
+    /// inspection measured the record's reference and clears the flag.
+    /// `TopUpRequired` clears it and opens a margin call if LTV is above
+    /// `advance_ratio_bps`, stale price or not. `Escalated` leaves it in place.
     #[only_owner]
     #[when_not_paused]
     pub fn resolve_flag(e: &Env, record_id: u32, outcome: FlagOutcome, reason_hash: BytesN<32>) {
         extend_instance(e);
         let mut record = store::get_record(e, record_id);
+        Self::ensure_open(e, &record);
         let inspection_id = record.flagged_by;
         if inspection_id == 0 {
             panic_with_error!(e, SecurityRegistryError::NotFlagged);
@@ -856,6 +897,14 @@ impl SecurityRegistry {
         counted
     }
 
+    /// The lot's counted record: at most one, as `perfect` and `handover`
+    /// see to.
+    fn counted_record_of_lot(e: &Env, loan_id: u32, lot_id: u32) -> Option<Record> {
+        Self::counted_records(e, loan_id)
+            .iter()
+            .find(|record| record.lot_id == lot_id)
+    }
+
     /// The latest inspection of a goods record's lot. Other records are never
     /// inspected and don't read it.
     fn lot_latest(e: &Env, record: &Record) -> Option<LatestInspection> {
@@ -1089,6 +1138,51 @@ impl SecurityRegistry {
         }
     }
 
+    /// Flags `record` with `inspection_id`, replacing any earlier flag.
+    fn flag(e: &Env, record: &mut Record, inspection_id: u32) {
+        record.flagged_by = inspection_id;
+        store::set_record(e, record);
+        event::RecordFlagged {
+            loan_id: record.loan_id,
+            record_id: record.record_id,
+            inspection_id,
+        }
+        .publish(e);
+    }
+
+    /// Flags the lot's counted goods record, when it is not `inspected` and
+    /// the inspection is out of tolerance of that record's own references: on
+    /// quantity (against the reference or the previous count), and on grade
+    /// too when the counted record `stands_in` for `inspected`, which closed
+    /// since entry, as if the inspection had been approved before the papers
+    /// changed. Goods records of one lot share a unit; any other counted record
+    /// is valued at face, never reads an inspection, and is left alone.
+    fn flag_counted_record(
+        e: &Env,
+        inspected: &Record,
+        inspection: &Inspection,
+        terms: &Terms,
+        stands_in: bool,
+    ) {
+        let Some(mut counted) = Self::counted_record_of_lot(e, inspected.loan_id, inspected.lot_id)
+            .filter(|counted| {
+                counted.record_id != inspected.record_id && counted.protection.is_goods()
+            })
+        else {
+            return;
+        };
+        let (reference_bps, grade_bps) = reference_variances(inspection, &counted);
+        let grade_bps = if stands_in { grade_bps } else { 0 };
+        if is_out_of_tolerance(
+            terms,
+            reference_bps,
+            inspection.variance_previous_bps,
+            grade_bps,
+        ) {
+            Self::flag(e, &mut counted, inspection.inspection_id);
+        }
+    }
+
     /// What the flagging inspection measured becomes the record's reference:
     /// its quantity unless it is an assay, its grade if it took one. A count of
     /// nothing can't be accepted: a reference stays above zero, so the record is
@@ -1245,9 +1339,7 @@ impl SecurityRegistry {
     /// counting record of its lot.
     fn ensure_lot_uncounted(e: &Env, record: &Record) {
         if record.protection.counts()
-            && Self::counted_records(e, record.loan_id)
-                .iter()
-                .any(|counted| counted.lot_id == record.lot_id)
+            && Self::counted_record_of_lot(e, record.loan_id, record.lot_id).is_some()
         {
             panic_with_error!(e, SecurityRegistryError::LotAlreadyCounted);
         }

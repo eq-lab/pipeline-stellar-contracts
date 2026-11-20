@@ -246,10 +246,12 @@ pub struct InspectionRecorded {
     pub kind: InspectionKind,
 }
 
-/// `flagged` marks a variance above its tolerance: the record is flagged.
+/// The variances are against `record_id`; `out_of_tolerance` marks one above
+/// its tolerance. The records the approval flagged are the [`RecordFlagged`]
+/// events that follow.
 ///
 /// * topics - `["inspection_approved", loan_id: u32, record_id: u32, inspection_id: u32]`
-/// * data - `[approved_by: Address, variance_reference_bps: i32, variance_previous_bps: i32, variance_grade_bps: i32, flagged: bool]`
+/// * data - `[approved_by: Address, variance_reference_bps: i32, variance_previous_bps: i32, variance_grade_bps: i32, out_of_tolerance: bool]`
 #[contractevent]
 #[derive(Clone)]
 pub struct InspectionApproved {
@@ -263,7 +265,25 @@ pub struct InspectionApproved {
     pub variance_reference_bps: i32,
     pub variance_previous_bps: i32,
     pub variance_grade_bps: i32,
-    pub flagged: bool,
+    pub out_of_tolerance: bool,
+}
+
+/// The approval of `inspection_id` flagged `record_id`: the record it was
+/// entered for, or the lot's counted goods record. Replaces any earlier flag
+/// on the record. The flag stays until [`FlagResolved`] with `Accepted` or
+/// `TopUpRequired`; a record that closes keeps it, but it can no longer be
+/// resolved.
+///
+/// * topics - `["record_flagged", loan_id: u32, record_id: u32]`
+/// * data - `[inspection_id: u32]`
+#[contractevent]
+#[derive(Clone)]
+pub struct RecordFlagged {
+    #[topic]
+    pub loan_id: u32,
+    #[topic]
+    pub record_id: u32,
+    pub inspection_id: u32,
 }
 
 /// `inspection_id` is the inspection that flagged the record.
