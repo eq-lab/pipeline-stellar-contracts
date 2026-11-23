@@ -30,6 +30,9 @@ pub enum DataKey {
     RecordInspections(u32),
     /// lot_id -> its latest approved inspection, `SamplingAssay` excluded.
     LotLatestInspection(u32),
+    /// lot_id -> `true` once a counting record of the lot has gone under
+    /// enforcement; never cleared.
+    LotEnforcementStarted(u32),
     /// loan_id -> the buyer's extension consent hashes, oldest first.
     ExtensionConsents(u32),
 }
@@ -116,6 +119,16 @@ pub fn get_lot(e: &Env, lot_id: u32) -> Lot {
 
 pub fn set_lot(e: &Env, lot_id: u32, lot: &Lot) {
     set(e, &DataKey::SecurityLot(lot_id), lot);
+}
+
+/// Whether a counting record of the lot went under enforcement: its goods are
+/// being sold, or have been.
+pub fn is_lot_enforcement_started(e: &Env, lot_id: u32) -> bool {
+    get(e, &DataKey::LotEnforcementStarted(lot_id)).unwrap_or(false)
+}
+
+pub fn set_lot_enforcement_started(e: &Env, lot_id: u32) {
+    set(e, &DataKey::LotEnforcementStarted(lot_id), &true);
 }
 
 pub fn open_records(e: &Env, loan_id: u32) -> Vec<u32> {

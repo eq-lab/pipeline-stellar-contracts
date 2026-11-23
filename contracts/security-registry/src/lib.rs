@@ -197,14 +197,16 @@ impl SecurityRegistry {
     /// `PendingPerfection` -> `Active`: the security is legally effective.
     /// Adds `evidence_hash` as a `Perfection` doc; counts as the agent's
     /// first confirmation. A counting record's lot must have no `Active`
-    /// counting record: replacing one is a `handover`.
+    /// counting record (replacing one is a `handover`), and must never have
+    /// had one go under enforcement: those goods are being sold, so a
+    /// later paper for them stays `PendingPerfection` until released.
     #[when_not_paused]
     pub fn perfect(e: &Env, caller: Address, record_id: u32, evidence_hash: BytesN<32>) {
         Self::ensure_can_call(e, &caller, "perfect");
         extend_instance(e);
         let mut record = store::get_record(e, record_id);
         Self::ensure_status(e, &record, RecordStatus::PendingPerfection);
-        Self::ensure_lot_uncounted(e, &record);
+        Self::ensure_lot_can_count(e, &record);
         Self::activate(e, &mut record, caller, evidence_hash.clone());
         store::set_record(e, &record);
 
@@ -335,7 +337,9 @@ impl SecurityRegistry {
         .publish(e);
     }
 
-    /// `Active` -> `UnderEnforcement`, on a `Default` loan.
+    /// `Active` -> `UnderEnforcement`, on a `Default` loan. A counting record
+    /// takes its lot out of value for good: no other record of the lot may
+    /// be perfected to count (`LotEnforcementStarted`).
     #[when_not_paused]
     pub fn start_enforcement(e: &Env, caller: Address, record_id: u32) {
         Self::ensure_can_call(e, &caller, "start_enforcement");
@@ -348,6 +352,9 @@ impl SecurityRegistry {
 
         record.status = RecordStatus::UnderEnforcement;
         store::set_record(e, &record);
+        if record.protection.counts() {
+            store::set_lot_enforcement_started(e, record.lot_id);
+        }
 
         event::EnforcementStarted {
             loan_id: record.loan_id,
@@ -1350,12 +1357,18 @@ impl SecurityRegistry {
         }
     }
 
-    /// A counting record may not become `Active` beside another `Active`
-    /// counting record of its lot.
-    fn ensure_lot_uncounted(e: &Env, record: &Record) {
-        if record.protection.counts()
-            && Self::counted_record_of_lot(e, record.loan_id, record.lot_id).is_some()
-        {
+    /// A counting record may become `Active` only in a lot where no counting
+    /// record ever went under enforcement (that record has left
+    /// `counted_records`, so the second check alone would miss it) and no
+    /// other counting record is `Active`.
+    fn ensure_lot_can_count(e: &Env, record: &Record) {
+        if !record.protection.counts() {
+            return;
+        }
+        if store::is_lot_enforcement_started(e, record.lot_id) {
+            panic_with_error!(e, SecurityRegistryError::LotEnforcementStarted);
+        }
+        if Self::counted_record_of_lot(e, record.loan_id, record.lot_id).is_some() {
             panic_with_error!(e, SecurityRegistryError::LotAlreadyCounted);
         }
     }

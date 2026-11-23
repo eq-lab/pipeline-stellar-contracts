@@ -193,7 +193,8 @@ pub struct NewRecord {
 }
 
 /// A batch of goods, or the money that stands for it, keyed by `lot_id`. At
-/// most one of its records counts at a time. Internal: there is no lot view.
+/// most one of its records counts at a time, and none once a counting one
+/// has gone under enforcement. Internal: there is no lot view.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Lot {

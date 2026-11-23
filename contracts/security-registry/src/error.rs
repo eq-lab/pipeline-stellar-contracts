@@ -74,4 +74,7 @@ pub enum SecurityRegistryError {
     /// breach has taken the flag over (decide again on that one), or it never
     /// flagged it.
     FlagChanged = 33,
+    /// Enforcement has started on a counting record of the lot: its goods are
+    /// being sold, or have been, so no other record of the lot may count.
+    LotEnforcementStarted = 34,
 }
