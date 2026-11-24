@@ -63,7 +63,10 @@ impl Pocket {
     /// Opens the loan's pocket with the `amount` of PLUSD sPLUSD just moved
     /// here, owned by the share holders at the end of `snapshot_ledger`.
     /// sPLUSD passes its total supply at that ledger (the pocket cannot call
-    /// back into it mid-`carve_out`: Soroban forbids re-entry).
+    /// back into it mid-`carve_out`: Soroban forbids re-entry). With a zero
+    /// supply it must be empty: it has no holders (see `has_holders`), but
+    /// still takes part in write-downs. Such a pocket never holds or releases
+    /// PLUSD, so a re-default of the loan replaces it.
     pub fn open(
         e: &Env,
         loan_id: u32,
@@ -76,8 +79,11 @@ impl Pocket {
         extend_instance(e);
         require_non_negative(e, amount);
         require_non_negative(e, supply_at_snapshot);
-        if store::has_pocket(e, loan_id) {
+        if store::try_pocket(e, loan_id).is_some_and(|p| p.has_holders()) {
             panic_with_error!(e, PocketError::PocketExists);
+        }
+        if supply_at_snapshot == 0 && amount > 0 {
+            panic_with_error!(e, PocketError::NoHolders);
         }
 
         store::set_pocket(
@@ -105,7 +111,8 @@ impl Pocket {
     /// `interest` PLUSD the minter just minted here, become claimable.
     /// Principal beyond what the pocket holds (the part of the loan the vault
     /// could not cover at default) has no PLUSD here to release. Returns the
-    /// principal released, which `unrelease` must be given back.
+    /// principal released, which `unrelease` must be given back. Refused for
+    /// a pocket without holders: nobody could claim it.
     pub fn release(e: &Env, loan_id: u32, principal: i128, interest: i128) -> i128 {
         store::reporters(e).minter.require_auth();
         extend_instance(e);
@@ -113,6 +120,9 @@ impl Pocket {
         require_non_negative(e, interest);
 
         let mut pocket = store::pocket(e, loan_id);
+        if !pocket.has_holders() {
+            panic_with_error!(e, PocketError::NoHolders);
+        }
         let released = principal.min(pocket.held);
         pocket.held -= released;
         pocket.released_total += released + interest;
@@ -247,7 +257,7 @@ impl Pocket {
     /// balance_at(holder, snapshot) / supply_at_snapshot − claimed`.
     pub fn claimable(e: &Env, holder: Address, loan_id: u32) -> i128 {
         let pocket = store::pocket(e, loan_id);
-        if pocket.supply_at_snapshot <= 0 {
+        if !pocket.has_holders() {
             return 0;
         }
         let balance: i128 = e.invoke_contract(
@@ -271,6 +281,15 @@ impl Pocket {
 
     pub fn pocket(e: &Env, loan_id: u32) -> PocketData {
         store::pocket(e, loan_id)
+    }
+
+    /// Whether anyone can claim from the loan's pocket: false if it opened
+    /// with no shares outstanding. The loan registry then has the loan
+    /// repaid like a live one instead of releasing to the pocket, and carves
+    /// it out again if it re-defaults. Fails with `NoPocket` if the loan has
+    /// no pocket.
+    pub fn has_holders(e: &Env, loan_id: u32) -> bool {
+        store::pocket(e, loan_id).has_holders()
     }
 
     pub fn claimed(e: &Env, holder: Address, loan_id: u32) -> i128 {

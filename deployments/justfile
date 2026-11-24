@@ -253,7 +253,9 @@ deploy-withdrawal-queue: build
     save_addr withdrawal_queue "$id"
 
 # Deploy Staked Pipeline USD vault.
-# name/symbol/decimals_offset from config `staked_pl_usd.*`; the constructor's
+# name/symbol/decimals_offset from config `staked_pl_usd.*`; decimals_offset
+# is required (it is fixed at deploy, and the vault's pricing with no shares
+# outstanding relies on it: 6 on every network). The constructor's
 # `access_manager` is the vault owner, so the vault is governed through it.
 [group('core contracts')]
 deploy-staked-pl-usd: build
@@ -265,7 +267,8 @@ deploy-staked-pl-usd: build
     access_manager=$(addr access_manager); [ -z "$access_manager" ] && access_manager=access-manager
     name=$(cfg staked_pl_usd.name "Staked Pipeline USD")
     symbol=$(cfg staked_pl_usd.symbol sPLUSD)
-    offset=$(cfg staked_pl_usd.decimals_offset 0)
+    offset=$(cfg staked_pl_usd.decimals_offset)
+    [ -n "$offset" ] || { echo "config staked_pl_usd.decimals_offset is required" >&2; exit 1; }
     asset=$(addr plusd); [ -z "$asset" ] && asset=$(stellar contract id asset --asset "$code:$issuer" --network "$NETWORK")
     echo "staked-pl-usd: owner(access-manager)=$access_manager name='$name' symbol=$symbol asset(PLUSD)=$asset decimals_offset=$offset"
     id=$(submit stellar contract deploy \

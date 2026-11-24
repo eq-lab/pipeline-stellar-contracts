@@ -302,9 +302,9 @@ impl Minter {
 
     /// Books a loan repayment: the cash, the registry record, the interest
     /// (yield vesting into the vault over the next epoch, or PLUSD minted to
-    /// the Pocket for a carved-out loan) and the fees (pending for
-    /// `FEE_DELAY`, then minted and staked for the treasury by `stake_fee`).
-    /// Returns the registry's repayment id.
+    /// the Pocket for a carved-out loan whose Pocket has holders) and the
+    /// fees (pending for `FEE_DELAY`, then minted and staked for the treasury
+    /// by `stake_fee`). Returns the registry's repayment id.
     #[when_not_paused]
     pub fn repay(
         e: &Env,
@@ -334,8 +334,8 @@ impl Minter {
             Self::apply_budget(e, interest + fees);
         }
         Self::add_bank_cash(e, cash);
-        let (repayment_id, carved_out) = ext::registry_record_payment(e, loan_id, &repayment);
-        let principal = if carved_out {
+        let (repayment_id, to_pocket) = ext::registry_record_payment(e, loan_id, &repayment);
+        let principal = if to_pocket {
             if interest > 0 {
                 ext::plusd_mint(e, &store::pocket(e), interest);
             }
@@ -362,7 +362,7 @@ impl Minter {
                 principal,
                 interest_minted: interest,
                 fee_shares: 0,
-                carved_out,
+                to_pocket,
                 sale_id,
                 reversed: false,
             },
@@ -409,7 +409,7 @@ impl Minter {
                 .unwrap_or_else(|| panic_with_error!(e, MinterError::ReversalWindowClosed));
             Self::unbook_fee(e, loan_id, repayment_id, &fee);
         }
-        if rec.carved_out {
+        if rec.to_pocket {
             ext::pocket_unrelease(e, loan_id, rec.principal, rec.interest_minted);
         } else {
             let released = match store::yield_epoch(e, loan_id, repayment_id) {
@@ -898,7 +898,7 @@ impl Minter {
     }
 
     /// The epoch a repayment's interest was booked in as vault yield; `None`
-    /// if it wasn't (carved out, or recorded before vesting).
+    /// if it wasn't (paid to the Pocket, or recorded before vesting).
     pub fn repayment_yield_epoch(e: &Env, loan_id: u32, repayment_id: u32) -> Option<u64> {
         store::yield_epoch(e, loan_id, repayment_id)
     }

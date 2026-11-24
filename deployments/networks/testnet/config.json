@@ -25,7 +25,7 @@
   "staked_pl_usd": {
     "name": "Staked Pipeline USD",
     "symbol": "sPLUSD",
-    "decimals_offset": "0"
+    "decimals_offset": "6"
   },
   "loan_registry": {
     "name": "Pipeline Loan Registry",

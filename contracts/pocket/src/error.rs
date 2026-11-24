@@ -4,7 +4,7 @@ use soroban_sdk::contracterror;
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
 pub enum PocketError {
-    /// The loan already has a pocket.
+    /// The loan already has a pocket with holders.
     PocketExists = 1,
     /// The loan has no pocket.
     NoPocket = 2,
@@ -16,4 +16,7 @@ pub enum PocketError {
     HolderNotAuthorized = 5,
     /// `unrelease` exceeds what was released.
     ExceedsReleased = 6,
+    /// The pocket opened with no shares outstanding: nobody could claim
+    /// PLUSD put in it or released from it.
+    NoHolders = 7,
 }

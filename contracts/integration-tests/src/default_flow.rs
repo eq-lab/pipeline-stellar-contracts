@@ -13,7 +13,7 @@ use loan_registry::{
     ClosureReason, ImmutableLoanData, LoanRegistry, LoanRegistryClient, LoanStatus,
     MAX_RESTORE_EPOCHS, ONE,
 };
-use minter::{Minter, MinterClient, RateLimitConfig, RepaymentData, FEE_DELAY};
+use minter::{Minter, MinterClient, RateLimitConfig, RepaymentData, FEE_DELAY, YIELD_EPOCH};
 use pocket::{Pocket, PocketClient};
 use security_registry::{
     Control, ControlKind, NewRecord, PaymentTerm, Perfection, Protection, RecordStatus,
@@ -22,7 +22,7 @@ use security_registry::{
 use staked_pipeline_usd::{StakedPipelineUSD, StakedPipelineUSDClient};
 use stellar_contract_utils::pausable::PausableError;
 
-use crate::constants::DAY;
+use crate::constants::{DAY, VAULT_DECIMALS_OFFSET};
 
 use soroban_sdk::{
     testutils::{Address as _, IssuerFlags, Ledger as _},
@@ -147,7 +147,7 @@ fn setup<'a>() -> Setup<'a> {
             String::from_str(e, "Staked Pipeline USD"),
             String::from_str(e, "sPLUSD"),
             plusd_addr.clone(),
-            0u32,
+            VAULT_DECIMALS_OFFSET,
         ),
     );
     // The pocket names the registry and the minter, which both take the pocket
@@ -954,5 +954,177 @@ fn a_write_down_beyond_its_pocket_is_taken_from_the_older_pocket() {
     assert_eq!(s.plusd.balance(&b), 400 * UNIT);
     assert_eq!(s.minter.unabsorbed_total(), 0);
     assert_eq!(s.registry.unabsorbed_total(), 0);
+    s.assert_invariant();
+}
+
+/// Certora: every LP redeemed before the default, so the pocket opens with
+/// no holders. The recovery is paid like a live loan's: the interest vests
+/// into the vault for whoever stakes next, instead of being minted to a
+/// pocket nobody can claim from.
+#[test]
+fn a_loan_whose_pocket_has_no_holders_is_repaid_like_a_live_loan() {
+    let mut s = setup();
+    let e = s.env.clone();
+    let a = holder_outside_vault(&mut s, 1_000 * UNIT, 1);
+    let loan_id = draw_and_disburse(&s, 1_000 * UNIT);
+    assert_eq!(s.vault.total_supply(), 0);
+
+    e.ledger().set_sequence_number(200);
+    e.ledger().set_timestamp(YEAR);
+    loan_call(&s, "set_default", loan_id, None);
+    let p = s.pocket.pocket(&loan_id);
+    assert_eq!((p.supply_at_snapshot, p.held), (0, 0));
+    assert!(!s.pocket.has_holders(&loan_id));
+    s.assert_invariant();
+
+    e.ledger().set_sequence_number(300);
+    let repayment_id = s.minter.repay(
+        &s.admin,
+        &loan_id,
+        &recovery(1_000 * UNIT, 10 * UNIT),
+        &0,
+        &h(&e, 3),
+        &0,
+    );
+    assert!(!s.minter.repayment(&loan_id, &repayment_id).to_pocket);
+    assert_eq!(s.pocket.pocket(&loan_id).released_total, 0);
+    assert_eq!(s.plusd.balance(&s.pocket.address), 0);
+    assert_eq!(s.pocket.claimable(&a, &loan_id), 0);
+    assert_eq!(s.minter.pending_yield(), 10 * UNIT);
+    assert_eq!(s.registry.outstanding(&loan_id), 0);
+    s.assert_invariant();
+    s.assert_debt_mirrors(loan_id);
+
+    // A new staker gets the interest as it vests.
+    let b = s.lp();
+    s.wire_in(&b, 1_000 * UNIT, 4);
+    e.ledger().set_timestamp(YEAR + 2 * YIELD_EPOCH);
+    assert_eq!(s.minter.release_yield(), 10 * UNIT);
+    assert_eq!(s.vault.total_assets(), 1_010 * UNIT);
+    s.assert_invariant();
+}
+
+/// The review's M1: as above, but nobody stakes until the interest has
+/// vested into the vault, which has no shares. The first staker takes it,
+/// rather than the vault's virtual shares (where nobody could claim it, and
+/// the inflated share price would round later deposits down to nothing).
+#[test]
+fn interest_vested_into_a_vault_with_no_shares_goes_to_the_next_staker() {
+    let mut s = setup();
+    let e = s.env.clone();
+    holder_outside_vault(&mut s, 1_000 * UNIT, 1);
+    let loan_id = draw_and_disburse(&s, 1_000 * UNIT);
+    e.ledger().set_sequence_number(200);
+    e.ledger().set_timestamp(YEAR);
+    loan_call(&s, "set_default", loan_id, None);
+    s.minter.repay(
+        &s.admin,
+        &loan_id,
+        &recovery(1_000 * UNIT, 10 * UNIT),
+        &0,
+        &h(&e, 3),
+        &0,
+    );
+
+    e.ledger().set_sequence_number(300);
+    e.ledger().set_timestamp(YEAR + 2 * YIELD_EPOCH);
+    assert_eq!(s.minter.release_yield(), 10 * UNIT);
+    assert_eq!(
+        (s.vault.total_supply(), s.vault.total_assets()),
+        (0, 10 * UNIT)
+    );
+
+    let b = s.lp();
+    s.wire_in(&b, 1_000 * UNIT, 4);
+    let c = s.lp();
+    s.wire_in(&c, 5 * UNIT, 5);
+
+    // Each gets what they put in, b the stranded interest too, less at most
+    // a unit of rounding.
+    let worth = |lp: &Address| s.vault.preview_redeem(&s.vault.balance(lp));
+    assert!((1_010 * UNIT - 1..=1_010 * UNIT).contains(&worth(&b)));
+    assert!((5 * UNIT - 1..=5 * UNIT).contains(&worth(&c)));
+    s.assert_invariant();
+}
+
+#[test]
+fn reversing_a_recovery_for_a_pocket_with_no_holders_unbooks_the_yield() {
+    let mut s = setup();
+    let e = s.env.clone();
+    holder_outside_vault(&mut s, 1_000 * UNIT, 1);
+    let loan_id = draw_and_disburse(&s, 1_000 * UNIT);
+    e.ledger().set_sequence_number(200);
+    e.ledger().set_timestamp(YEAR);
+    loan_call(&s, "set_default", loan_id, None);
+
+    let repayment_id = s.minter.repay(
+        &s.admin,
+        &loan_id,
+        &recovery(200 * UNIT, 10 * UNIT),
+        &0,
+        &h(&e, 3),
+        &0,
+    );
+    reverse_repay(&s, loan_id, repayment_id, h(&e, 4));
+
+    assert_eq!(s.minter.pending_yield(), 0);
+    assert_eq!(s.pocket.pocket(&loan_id).released_total, 0);
+    assert_eq!(s.registry.outstanding(&loan_id), 1_000 * UNIT as u128);
+    assert_eq!(s.minter.unabsorbed_total(), 0);
+    s.assert_invariant();
+    s.assert_debt_mirrors(loan_id);
+}
+
+/// The review's M2: a loan defaults while no shares exist, is cured, and
+/// pays interest to the vault's new stakers. When it defaults again it is
+/// carved out of them: they took its income, so they take its risk, rather
+/// than the write-down going to older pockets and `unabsorbed_total`.
+#[test]
+fn a_cured_loan_with_no_holders_is_carved_out_on_redefault() {
+    let mut s = setup();
+    let e = s.env.clone();
+    holder_outside_vault(&mut s, 1_000 * UNIT, 1);
+    let loan_id = draw_and_disburse(&s, 1_000 * UNIT);
+
+    e.ledger().set_sequence_number(200);
+    e.ledger().set_timestamp(YEAR);
+    loan_call(&s, "set_default", loan_id, None);
+    assert!(!s.pocket.has_holders(&loan_id));
+    e.ledger().set_sequence_number(210);
+    loan_call(&s, "cure", loan_id, None);
+
+    let b = s.lp();
+    s.wire_in(&b, 1_000 * UNIT, 2);
+    let repayment_id = s.minter.repay(
+        &s.admin,
+        &loan_id,
+        &recovery(0, 50 * UNIT),
+        &0,
+        &h(&e, 3),
+        &0,
+    );
+    assert!(!s.minter.repayment(&loan_id, &repayment_id).to_pocket);
+    assert_eq!(s.minter.pending_yield(), 50 * UNIT);
+
+    e.ledger().set_sequence_number(300);
+    loan_call(&s, "set_default", loan_id, None);
+    let p = s.pocket.pocket(&loan_id);
+    assert_eq!(
+        (p.snapshot_ledger, p.supply_at_snapshot, p.held),
+        (300, s.vault.balance(&b), 1_000 * UNIT)
+    );
+    assert_eq!(s.vault.total_assets(), 0);
+    s.assert_invariant();
+
+    e.ledger().set_sequence_number(301);
+    loan_call(
+        &s,
+        "write_down",
+        loan_id,
+        Some((1_000 * UNIT as u128).into_val(&e)),
+    );
+    assert_eq!(s.pocket.pocket(&loan_id).burned_total, 1_000 * UNIT);
+    assert_eq!(s.registry.unabsorbed_total(), 0);
+    assert_eq!(s.minter.unabsorbed_total(), 0);
     s.assert_invariant();
 }

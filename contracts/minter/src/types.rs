@@ -130,15 +130,18 @@ pub struct CashEntry {
 pub struct Repayment {
     /// Added to `bank_cash`: `offtaker_received - equity_distributed`.
     pub cash: i128,
-    /// Principal repaid; for a carved-out loan, what the Pocket released.
+    /// Principal repaid; if `to_pocket`, what the Pocket released.
     pub principal: i128,
-    /// Senior interest: minted to the Pocket if carved out, else booked as
+    /// Senior interest: minted to the Pocket if `to_pocket`, else booked as
     /// yield for the vault (in the epoch kept under `YieldEpoch`).
     pub interest_minted: i128,
     /// Vault shares minted to the treasury for the fees by `stake_fee`; 0
     /// until then.
     pub fee_shares: i128,
-    pub carved_out: bool,
+    /// Paid to the loan's Pocket: the loan is carved out, and its Pocket has
+    /// holders. A carved-out loan whose Pocket has none is repaid like a
+    /// live one.
+    pub to_pocket: bool,
     /// Zero = not a sale.
     pub sale_id: u32,
     pub reversed: bool,

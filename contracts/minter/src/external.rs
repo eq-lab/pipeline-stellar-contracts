@@ -144,6 +144,9 @@ pub fn registry_undisburse(e: &Env, loan_id: u32, amount: u128) {
     );
 }
 
+/// `registry.record_payment(loan_id, repayment) -> (repayment_id, to_pocket)`:
+/// `to_pocket` if the loan is carved out to a pocket with holders, so the
+/// repayment goes there; otherwise it is booked like a live loan's.
 pub fn registry_record_payment(
     e: &Env,
     loan_id: u32,

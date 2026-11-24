@@ -399,6 +399,23 @@ fn carve_out_moves_at_most_what_the_vault_holds() {
 }
 
 #[test]
+fn carve_out_with_no_shares_moves_nothing() {
+    // Every LP has left, but the vault still holds PLUSD (here a transfer;
+    // in practice dust, or yield vesting in after the last exit). Nobody
+    // would own the pocket: the PLUSD stays and the pocket opens empty.
+    let r = setup_reported();
+    let lp = staker(&r, 10 * UNIT);
+    r.vault.redeem(&r.vault.balance(&lp), &lp, &lp, &lp);
+    r.pl_usd.transfer(&r.funder, &r.vault.address, &(3 * UNIT));
+    assert_eq!(r.vault.total_supply(), 0);
+
+    assert_eq!(r.vault.carve_out(&r.loan_registry, &7, &(25 * UNIT)), 0);
+    assert_eq!(r.pl_usd.balance(&r.pocket.address), 0);
+    assert_eq!(r.vault.total_assets(), 3 * UNIT);
+    assert_eq!(r.pocket.opened(), Some((7, 0, 100, 0)));
+}
+
+#[test]
 fn share_balances_are_frozen_for_the_rest_of_the_carve_out_ledger() {
     let r = setup_reported();
     let lp = staker(&r, 100 * UNIT);
@@ -502,6 +519,88 @@ fn assert_rounded_down(actual: i128, expected: i128) {
 }
 
 #[test]
+fn the_first_deposit_into_a_vault_with_no_shares_takes_what_it_holds() {
+    // Every LP left, then yield vested in: nobody owns it. The next deposit
+    // is priced at 10^offset shares per unit, so it takes it, instead of the
+    // virtual shares keeping it and inflating the share price.
+    let r = setup_reported();
+    let lp = staker(&r, 10 * UNIT);
+    r.vault.redeem(&r.vault.balance(&lp), &lp, &lp, &lp);
+    vest(&r, 4 * UNIT);
+    MockMinterClient::new(&r.e, &r.minter).release_yield();
+    assert_eq!(
+        (r.vault.total_supply(), r.vault.total_assets()),
+        (0, 4 * UNIT)
+    );
+
+    let per_unit = 10i128.pow(DECIMALS_OFFSET);
+    assert_eq!(
+        r.vault.preview_deposit(&(100 * UNIT)),
+        100 * UNIT * per_unit
+    );
+    assert_eq!(r.vault.convert_to_shares(&UNIT), UNIT * per_unit);
+    assert_eq!(r.vault.convert_to_assets(&(UNIT * per_unit + 1)), UNIT);
+    assert_eq!(r.vault.preview_mint(&(UNIT * per_unit + 1)), UNIT + 1);
+    // Negative amounts fail with OZ's errors, as they do with shares out.
+    assert_eq!(
+        r.vault.try_preview_deposit(&-1),
+        Err(Ok(VaultTokenError::VaultInvalidAssetsAmount.into()))
+    );
+    assert_eq!(
+        r.vault.try_preview_mint(&-1),
+        Err(Ok(VaultTokenError::VaultInvalidSharesAmount.into()))
+    );
+
+    let b = staker(&r, 100 * UNIT);
+    assert_eq!(r.vault.balance(&b), 100 * UNIT * per_unit);
+    assert_rounded_down(r.vault.convert_to_assets(&r.vault.balance(&b)), 104 * UNIT);
+    // Later deposits are priced as usual.
+    let c = staker(&r, 5 * UNIT);
+    assert_rounded_down(r.vault.convert_to_assets(&r.vault.balance(&c)), 5 * UNIT);
+}
+
+#[test]
+fn mint_into_a_vault_with_no_shares_takes_what_it_holds() {
+    let r = setup_reported();
+    r.pl_usd.transfer(&r.funder, &r.vault.address, &(4 * UNIT));
+    let per_unit = 10i128.pow(DECIMALS_OFFSET);
+
+    let lp = Address::generate(&r.e);
+    r.pl_usd.transfer(&r.funder, &lp, &(10 * UNIT));
+    assert_eq!(
+        r.vault.mint(&(10 * UNIT * per_unit), &lp, &lp, &lp),
+        10 * UNIT
+    );
+    assert_rounded_down(r.vault.convert_to_assets(&r.vault.balance(&lp)), 14 * UNIT);
+}
+
+#[test]
+fn a_deposit_too_small_for_a_share_is_refused() {
+    let r = setup_reported();
+    let err = Err(Ok(StakedPlusdError::ZeroShares.into()));
+    let lp = Address::generate(&r.e);
+    r.pl_usd.transfer(&r.funder, &lp, &UNIT);
+    assert_eq!(r.vault.try_deposit(&0, &lp, &lp, &lp), err);
+
+    // One unit staked, then 10 PLUSD sent in: a share costs ~50 units.
+    r.vault.deposit(&1, &lp, &lp, &lp);
+    r.pl_usd.transfer(&r.funder, &r.vault.address, &(10 * UNIT));
+    assert_eq!(r.vault.preview_deposit(&1), 0);
+    assert_eq!(r.vault.try_deposit(&1, &lp, &lp, &lp), err);
+    assert!(r.vault.deposit(&100, &lp, &lp, &lp) > 0);
+}
+
+#[test]
+fn a_mint_of_no_shares_is_refused() {
+    let r = setup_reported();
+    let lp = Address::generate(&r.e);
+    assert_eq!(
+        r.vault.try_mint(&0, &lp, &lp, &lp),
+        Err(Ok(StakedPlusdError::ZeroShares.into()))
+    );
+}
+
+#[test]
 fn deposit_release_redeem_takes_no_vested_yield() {
     let r = setup_reported();
     let minter = MockMinterClient::new(&r.e, &r.minter);
@@ -574,7 +673,7 @@ fn the_minter_staking_is_not_called_back() {
 }
 
 /// The attacker signs the call, naming the minter as `operator` (and `from`)
-/// to skip the release; `Vault` refuses without the minter's own auth. With
+/// to skip the release; `deposit` refuses without the minter's own auth. With
 /// it, the same call goes through: see `the_minter_staking_is_not_called_back`.
 ///
 /// Asserted through the panic rather than `try_deposit`: across the call
