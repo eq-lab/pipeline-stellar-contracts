@@ -42,8 +42,9 @@ pub struct Pocket;
 #[contractimpl]
 impl Pocket {
     /// * `owner` - The access-manager.
-    /// * `staked_plusd` - The sPLUSD vault: opens pockets, and its balance
-    ///   history decides the claims. Its underlying asset is taken as PLUSD.
+    /// * `staked_plusd` - The sPLUSD vault: opens pockets, and its share
+    ///   balances at each carve-out decide the claims. Its underlying asset is
+    ///   taken as PLUSD.
     /// * `loan_registry` - Burns from pockets on write-down.
     /// * `minter` - Releases recoveries.
     pub fn __constructor(

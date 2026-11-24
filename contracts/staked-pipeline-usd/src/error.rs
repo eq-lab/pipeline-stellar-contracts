@@ -15,4 +15,7 @@ pub enum StakedPlusdError {
     CarveOutLedger = 4,
     /// A deposit too small to buy a single share.
     ZeroShares = 5,
+    /// `balance_at` was asked about a ledger with no carve-out: share
+    /// balances are kept only for carve-out ledgers.
+    NotCarveOutLedger = 6,
 }

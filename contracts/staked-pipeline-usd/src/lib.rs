@@ -22,7 +22,7 @@ mod event;
 mod storage;
 
 pub use error::StakedPlusdError;
-pub use storage::{Checkpoint, Reporters};
+pub use storage::Reporters;
 
 use storage as store;
 
@@ -70,7 +70,7 @@ impl StakedPipelineUSD {
             0
         };
         let snapshot_ledger = e.ledger().sequence();
-        store::set_carve_ledger(e, snapshot_ledger);
+        store::add_carve_out(e, snapshot_ledger);
         e.invoke_contract::<()>(
             &reporters.pocket,
             &Symbol::new(e, "open"),
@@ -127,16 +127,13 @@ impl StakedPipelineUSD {
 
     // ################## VIEWS ##################
 
-    /// `holder`'s share balance at the end of `ledger`: the last checkpoint at
-    /// or before it; 0 if none.
+    /// `holder`'s share balance at the end of `ledger`, the one a pocket
+    /// opened in that ledger pays `holder` by. Only carve-out ledgers are
+    /// kept: fails with `NotCarveOutLedger` for any other. The supply at a
+    /// carve-out is the pocket's `supply_at_snapshot`.
     pub fn balance_at(e: &Env, holder: Address, ledger: u32) -> i128 {
         let current = Base::balance(e, &holder);
         store::holder_at(e, &holder, ledger, current)
-    }
-
-    /// Total share supply at the end of `ledger`.
-    pub fn total_supply_at(e: &Env, ledger: u32) -> i128 {
-        store::supply_at(e, ledger, Base::total_supply(e))
     }
 
     pub fn reporters(e: &Env) -> Reporters {
@@ -253,32 +250,29 @@ impl StakedPipelineUSD {
         sent
     }
 
-    /// Runs `op`, then checkpoints the share balances of `a` and `b` and the
-    /// total supply wherever they changed. Refused in a ledger with a
-    /// carve-out, whose snapshot is the end of that ledger.
+    /// Runs `op`, then snapshots the share balances `a` and `b` had before it
+    /// at the latest carve-out, if `op` changed them (see `storage`). Refused
+    /// in a ledger with a carve-out, whose snapshot is the end of that ledger.
     fn tracked<R>(e: &Env, a: &Address, b: Option<&Address>, op: impl FnOnce() -> R) -> R {
-        if store::carve_ledger(e) == Some(e.ledger().sequence()) {
+        let latest = store::latest_carve_out(e);
+        if latest.is_some_and(|(_, ledger)| ledger == e.ledger().sequence()) {
             panic_with_error!(e, StakedPlusdError::CarveOutLedger);
         }
         let a_before = Base::balance(e, a);
-        let b_before = b.map(|b| Base::balance(e, b));
-        let supply_before = Base::total_supply(e);
+        let b_before = b.map(|b| (b, Base::balance(e, b)));
 
         let result = op();
 
-        let a_after = Base::balance(e, a);
-        if a_after != a_before {
-            store::write_holder(e, a, a_before, a_after);
-        }
-        if let (Some(b), Some(b_before)) = (b, b_before) {
-            let b_after = Base::balance(e, b);
-            if b_after != b_before {
-                store::write_holder(e, b, b_before, b_after);
+        if let Some((carve_out, _)) = latest {
+            let snapshot_if_moved = |holder: &Address, before: i128| {
+                if Base::balance(e, holder) != before {
+                    store::snapshot_holder(e, holder, carve_out, before);
+                }
+            };
+            snapshot_if_moved(a, a_before);
+            if let Some((b, b_before)) = b_before {
+                snapshot_if_moved(b, b_before);
             }
-        }
-        let supply_after = Base::total_supply(e);
-        if supply_after != supply_before {
-            store::write_supply(e, supply_before, supply_after);
         }
         result
     }

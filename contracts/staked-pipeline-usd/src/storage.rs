@@ -1,14 +1,14 @@
-use soroban_sdk::{contracttype, panic_with_error, Address, Env};
+use soroban_sdk::{contracttype, panic_with_error, Address, Env, Vec};
 use ttl::extend_persistent;
 
 use crate::error::StakedPlusdError;
 
-/// A share balance (of one holder, or the total supply) as of the end of
-/// `ledger`.
+/// A holder's share balance at carve-out number `carve_out`: what it held
+/// when its first share change after that carve-out began.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Checkpoint {
-    pub ledger: u32,
+pub struct Snapshot {
+    pub carve_out: u32,
     pub balance: i128,
 }
 
@@ -26,13 +26,12 @@ pub struct Reporters {
 #[contracttype]
 pub enum DataKey {
     Reporters,
-    /// Ledger of the last `carve_out`.
-    CarveLedger,
-    /// Number of checkpoints written for a holder.
-    HolderCount(Address),
-    HolderCheckpoint(Address, u32),
-    SupplyCount,
-    SupplyCheckpoint(u32),
+    /// The ledgers with a carve-out, ascending, each once. Carve-outs are
+    /// numbered from 1: number n is the one at index n - 1. Only
+    /// `latest_carve_out` and `carve_out_in` translate between the two.
+    CarveOutLedgers,
+    /// A holder's snapshots, ascending by carve-out.
+    HolderSnapshots(Address),
 }
 
 // ################## REPORTERS ##################
@@ -48,139 +47,87 @@ pub fn set_reporters(e: &Env, reporters: &Reporters) {
     e.storage().instance().set(&DataKey::Reporters, reporters);
 }
 
-// ################## CARVE-OUT ##################
-
-pub fn carve_ledger(e: &Env) -> Option<u32> {
-    e.storage().instance().get(&DataKey::CarveLedger)
-}
-
-pub fn set_carve_ledger(e: &Env, ledger: u32) {
-    e.storage().instance().set(&DataKey::CarveLedger, &ledger);
-}
-
-// ################## CHECKPOINTS ##################
+// ################## SNAPSHOTS ##################
 //
-// Checkpoints are persistent, append-only and never deleted. The first one
-// written for a series seeds it with the balance it had before the change,
-// at ledger 0, so balances that predate this upgrade read back correctly.
+// A pocket reads share balances only at the ledger of its carve-out, so the
+// vault keeps one balance per holder per carve-out, not a history.
+//
+// The keys a share operation touches must not depend on what other accounts
+// did since its transaction was simulated: a transaction can only touch the
+// keys its simulation found, and fails otherwise. That failure leaves the
+// holder's signed auth entry unused, so it can be run again after the holder
+// signs the payment a second time. So a holder's snapshots share one entry
+// keyed by the holder, and what is appended to it depends only on the
+// carve-out count, which only `carve_out` moves. Another account's share
+// move can append the current carve-out first, but then the operation finds
+// it there and writes nothing.
 
-fn count(e: &Env, key: &DataKey) -> u32 {
+fn carve_out_ledgers(e: &Env) -> Vec<u32> {
+    e.storage()
+        .instance()
+        .get(&DataKey::CarveOutLedgers)
+        .unwrap_or_else(|| Vec::new(e))
+}
+
+/// The latest carve-out, as `(number, ledger)`; `None` before the first.
+pub fn latest_carve_out(e: &Env) -> Option<(u32, u32)> {
+    let ledgers = carve_out_ledgers(e);
+    ledgers.last().map(|ledger| (ledgers.len(), ledger))
+}
+
+/// The number of the carve-out in `ledger`, if it had one.
+fn carve_out_in(e: &Env, ledger: u32) -> Option<u32> {
+    carve_out_ledgers(e)
+        .binary_search(ledger)
+        .ok()
+        .map(|index| index + 1)
+}
+
+/// Records a carve-out in `ledger`. Several in one ledger count as one:
+/// share balances can't change between them.
+pub fn add_carve_out(e: &Env, ledger: u32) {
+    let mut ledgers = carve_out_ledgers(e);
+    if ledgers.last() != Some(ledger) {
+        ledgers.push_back(ledger);
+        e.storage()
+            .instance()
+            .set(&DataKey::CarveOutLedgers, &ledgers);
+    }
+}
+
+fn snapshots(e: &Env, holder: &Address) -> Vec<Snapshot> {
+    let key = DataKey::HolderSnapshots(holder.clone());
     e.storage()
         .persistent()
-        .get(key)
-        .inspect(|_| extend_persistent(e, key))
-        .unwrap_or(0)
+        .get(&key)
+        .inspect(|_| extend_persistent(e, &key))
+        .unwrap_or_else(|| Vec::new(e))
 }
 
-fn get(e: &Env, key: &DataKey) -> Checkpoint {
-    let checkpoint = e.storage().persistent().get(key).unwrap();
-    extend_persistent(e, key);
-    checkpoint
-}
-
-fn put(e: &Env, key: &DataKey, checkpoint: &Checkpoint) {
-    e.storage().persistent().set(key, checkpoint);
-    extend_persistent(e, key);
-}
-
-/// Appends `{now, after}` to a series (or overwrites the last checkpoint if it
-/// is from this ledger), seeding an empty series with `{0, before}`.
-fn write(e: &Env, count_key: DataKey, item: impl Fn(u32) -> DataKey, before: i128, after: i128) {
-    let ledger = e.ledger().sequence();
-    let mut n = count(e, &count_key);
-    if n == 0 && before != 0 {
-        put(
-            e,
-            &item(0),
-            &Checkpoint {
-                ledger: 0,
-                balance: before,
-            },
-        );
-        n = 1;
+/// Records `before` as `holder`'s balance at `carve_out`, the latest
+/// carve-out, unless its balance already changed since then.
+pub fn snapshot_holder(e: &Env, holder: &Address, carve_out: u32, before: i128) {
+    let mut snapshots = snapshots(e, holder);
+    if snapshots.last().is_some_and(|s| s.carve_out == carve_out) {
+        return;
     }
-    if n > 0 && get(e, &item(n - 1)).ledger == ledger {
-        n -= 1;
-    }
-    put(
-        e,
-        &item(n),
-        &Checkpoint {
-            ledger,
-            balance: after,
-        },
-    );
-    e.storage().persistent().set(&count_key, &(n + 1));
-    extend_persistent(e, &count_key);
+    snapshots.push_back(Snapshot {
+        carve_out,
+        balance: before,
+    });
+    let key = DataKey::HolderSnapshots(holder.clone());
+    e.storage().persistent().set(&key, &snapshots);
+    extend_persistent(e, &key);
 }
 
-/// The balance of the last checkpoint at or before `ledger`; 0 if none.
-/// `fallback` is the current value, returned for a series that was never
-/// written (it has not changed since before this upgrade).
-fn read(
-    e: &Env,
-    count_key: DataKey,
-    item: impl Fn(u32) -> DataKey,
-    ledger: u32,
-    fallback: i128,
-) -> i128 {
-    let n = count(e, &count_key);
-    if n == 0 {
-        return fallback;
-    }
-    // Binary search for the first checkpoint after `ledger`.
-    let (mut lo, mut hi) = (0u32, n);
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        if get(e, &item(mid)).ledger <= ledger {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    if lo == 0 {
-        0
-    } else {
-        get(e, &item(lo - 1)).balance
-    }
-}
-
-pub fn write_holder(e: &Env, holder: &Address, before: i128, after: i128) {
-    write(
-        e,
-        DataKey::HolderCount(holder.clone()),
-        |i| DataKey::HolderCheckpoint(holder.clone(), i),
-        before,
-        after,
-    );
-}
-
-pub fn write_supply(e: &Env, before: i128, after: i128) {
-    write(
-        e,
-        DataKey::SupplyCount,
-        DataKey::SupplyCheckpoint,
-        before,
-        after,
-    );
-}
-
+/// `holder`'s balance at the end of `ledger`, which must have a carve-out,
+/// `current` being its balance now. With no snapshot at that carve-out, the
+/// holder's balance did not change until the next one it has, or until now.
 pub fn holder_at(e: &Env, holder: &Address, ledger: u32, current: i128) -> i128 {
-    read(
-        e,
-        DataKey::HolderCount(holder.clone()),
-        |i| DataKey::HolderCheckpoint(holder.clone(), i),
-        ledger,
-        current,
-    )
-}
-
-pub fn supply_at(e: &Env, ledger: u32, current: i128) -> i128 {
-    read(
-        e,
-        DataKey::SupplyCount,
-        DataKey::SupplyCheckpoint,
-        ledger,
-        current,
-    )
+    let carve_out = carve_out_in(e, ledger)
+        .unwrap_or_else(|| panic_with_error!(e, StakedPlusdError::NotCarveOutLedger));
+    snapshots(e, holder)
+        .iter()
+        .find(|s| s.carve_out >= carve_out)
+        .map_or(current, |s| s.balance)
 }

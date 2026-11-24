@@ -1,10 +1,13 @@
 #![cfg(test)]
 extern crate std;
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use access_manager::AccessManager;
 use soroban_sdk::{
     contract, contractimpl, symbol_short,
     testutils::{Address as _, Ledger as _, MockAuth, MockAuthInvoke},
+    xdr::{LedgerEntry, LedgerKey, ScVal},
     Address, BytesN, Env, MuxedAddress, String,
 };
 use stellar_contract_utils::pausable::PausableError;
@@ -243,7 +246,7 @@ fn pause_blocks_mutations_and_unpause_restores_them() {
     assert_eq!(staked_pl_usd.balance(&user), shares + new_shares);
 }
 
-// ################## HISTORY / REPORTERS ##################
+// ################## SNAPSHOTS / REPORTERS ##################
 
 /// Records the `open` call sPLUSD makes on `carve_out`.
 #[contract]
@@ -301,69 +304,119 @@ fn staker(r: &Reported, amount: i128) -> Address {
 
 const UNIT: i128 = 10i128.pow(ASSET_DECIMALS);
 
+/// Carves out an empty pocket for `loan_id` at `ledger`.
+fn carve_at(r: &Reported, ledger: u32, loan_id: u32) {
+    r.e.ledger().set_sequence_number(ledger);
+    r.vault.carve_out(&r.loan_registry, &loan_id, &0);
+}
+
+/// `holder`'s stored snapshots, as `(carve, balance)`.
+fn snapshots_of(r: &Reported, holder: &Address) -> std::vec::Vec<(u32, i128)> {
+    r.e.as_contract(&r.vault.address, || {
+        r.e.storage()
+            .persistent()
+            .get::<_, soroban_sdk::Vec<storage::Snapshot>>(&storage::DataKey::HolderSnapshots(
+                holder.clone(),
+            ))
+            .map(|v| v.iter().map(|s| (s.carve_out, s.balance)).collect())
+            .unwrap_or_default()
+    })
+}
+
 #[test]
-fn balance_history_follows_deposits_transfers_and_withdrawals() {
+fn balance_at_reads_the_balance_at_each_carve_out() {
     let r = setup_reported();
     let lp = staker(&r, 100 * UNIT); // ledger 100
     let shares = r.vault.balance(&lp);
     let other = Address::generate(&r.e);
 
-    r.e.ledger().set_sequence_number(110);
+    carve_at(&r, 110, 1);
+    r.e.ledger().set_sequence_number(120);
     r.vault
         .transfer(&lp, MuxedAddress::from(other.clone()), &(shares / 4));
-    r.e.ledger().set_sequence_number(120);
+    carve_at(&r, 130, 2);
+    r.e.ledger().set_sequence_number(140);
     r.vault.redeem(&(shares / 4), &lp, &lp, &lp);
+    carve_at(&r, 150, 3);
+    // `other` moves next only after carve-out 3.
+    r.e.ledger().set_sequence_number(160);
+    r.vault
+        .transfer(&other, MuxedAddress::from(lp.clone()), &(shares / 8));
 
-    assert_eq!(r.vault.balance_at(&lp, &99), 0);
-    assert_eq!(r.vault.balance_at(&lp, &100), shares);
-    assert_eq!(r.vault.balance_at(&lp, &109), shares);
-    assert_eq!(r.vault.balance_at(&lp, &110), shares - shares / 4);
-    assert_eq!(r.vault.balance_at(&lp, &120), shares / 2);
-    assert_eq!(r.vault.balance_at(&lp, &1_000), shares / 2);
-    assert_eq!(r.vault.balance_at(&other, &109), 0);
-    assert_eq!(r.vault.balance_at(&other, &110), shares / 4);
-
-    assert_eq!(r.vault.total_supply_at(&99), 0);
-    assert_eq!(r.vault.total_supply_at(&110), shares);
-    assert_eq!(r.vault.total_supply_at(&120), shares - shares / 4);
+    assert_eq!(r.vault.balance_at(&lp, &110), shares);
+    assert_eq!(r.vault.balance_at(&lp, &130), shares - shares / 4);
+    assert_eq!(r.vault.balance_at(&lp, &150), shares / 2);
+    assert_eq!(r.vault.balance_at(&other, &110), 0);
+    // Unchanged from carve-out 2 to 3: read from carve-out 3's snapshot.
+    assert_eq!(r.vault.balance_at(&other, &130), shares / 4);
+    assert_eq!(r.vault.balance_at(&other, &150), shares / 4);
 }
 
 #[test]
-fn several_changes_in_one_ledger_keep_the_last_balance() {
+fn only_the_first_change_after_a_carve_out_is_snapshotted() {
     let r = setup_reported();
     let lp = staker(&r, 100 * UNIT);
+    let at_carve = r.vault.balance(&lp);
+    carve_at(&r, 110, 1);
+
+    r.e.ledger().set_sequence_number(120);
     r.pl_usd.transfer(&r.funder, &lp, &(50 * UNIT));
     r.vault.deposit(&(50 * UNIT), &lp, &lp, &lp);
+    r.e.ledger().set_sequence_number(125);
+    r.vault.redeem(&UNIT, &lp, &lp, &lp);
 
-    assert_eq!(r.vault.balance_at(&lp, &100), r.vault.balance(&lp));
-    assert_eq!(r.vault.balance_at(&lp, &99), 0);
+    assert_eq!(snapshots_of(&r, &lp), std::vec![(1, at_carve)]);
+    assert_eq!(r.vault.balance_at(&lp, &110), at_carve);
 }
 
 #[test]
-fn balances_from_before_the_upgrade_read_back() {
+fn nothing_is_snapshotted_before_the_first_carve_out() {
     let r = setup_reported();
-    // Shares minted without checkpoints, as they were before this upgrade.
-    let legacy = Address::generate(&r.e);
-    let untouched = Address::generate(&r.e);
+    let lp = staker(&r, 100 * UNIT);
+    let other = Address::generate(&r.e);
+    r.e.ledger().set_sequence_number(110);
+    r.vault
+        .transfer(&lp, MuxedAddress::from(other.clone()), &UNIT);
+
+    assert_eq!(snapshots_of(&r, &lp), std::vec![]);
+    assert_eq!(snapshots_of(&r, &other), std::vec![]);
+}
+
+#[test]
+fn a_holder_that_has_not_moved_since_a_carve_out_reads_its_current_balance() {
+    let r = setup_reported();
+    // Shares minted outside `tracked`, as by a build before snapshots.
+    let mover = Address::generate(&r.e);
+    let receiver = Address::generate(&r.e);
+    let dormant = Address::generate(&r.e);
     r.e.as_contract(&r.vault.address, || {
-        Base::mint(&r.e, &legacy, 1_000);
-        Base::mint(&r.e, &untouched, 500);
+        Base::mint(&r.e, &mover, 1_000);
+        Base::mint(&r.e, &receiver, 500);
+        Base::mint(&r.e, &dormant, 77);
     });
+    carve_at(&r, 150, 1);
+    assert_eq!(r.vault.balance_at(&mover, &150), 1_000);
 
     r.e.ledger().set_sequence_number(200);
     r.vault
-        .transfer(&legacy, MuxedAddress::from(untouched.clone()), &400);
+        .transfer(&mover, MuxedAddress::from(receiver.clone()), &400);
 
-    assert_eq!(r.vault.balance_at(&legacy, &150), 1_000);
-    assert_eq!(r.vault.balance_at(&legacy, &200), 600);
-    assert_eq!(r.vault.balance_at(&untouched, &150), 500);
-    assert_eq!(r.vault.balance_at(&untouched, &200), 900);
-    assert_eq!(r.vault.total_supply_at(&150), 1_500);
-
-    // A holder never touched since the upgrade reads its current balance.
-    let dormant = Address::generate(&r.e);
-    r.e.as_contract(&r.vault.address, || Base::mint(&r.e, &dormant, 77));
+    assert_eq!(r.vault.balance_at(&mover, &150), 1_000);
+    assert_eq!(r.vault.balance_at(&receiver, &150), 500);
     assert_eq!(r.vault.balance_at(&dormant, &150), 77);
+}
+
+#[test]
+fn balance_at_refuses_a_ledger_without_a_carve_out() {
+    let r = setup_reported();
+    let lp = staker(&r, 100 * UNIT);
+    let err = Err(Ok(StakedPlusdError::NotCarveOutLedger.into()));
+    assert_eq!(r.vault.try_balance_at(&lp, &100), err);
+
+    carve_at(&r, 110, 1);
+    assert_eq!(r.vault.try_balance_at(&lp, &109), err);
+    assert_eq!(r.vault.try_balance_at(&lp, &111), err);
+    assert_eq!(r.vault.balance_at(&lp, &110), r.vault.balance(&lp));
 }
 
 #[test]
@@ -455,6 +508,102 @@ fn share_balances_are_frozen_for_the_rest_of_the_carve_out_ledger() {
     r.vault.redeem(&UNIT, &lp, &lp, &lp);
     assert_eq!(r.vault.balance_at(&lp, &150), at_snapshot);
     assert_eq!(r.vault.balance(&lp), at_snapshot - UNIT);
+}
+
+/// Every ledger entry, by key.
+fn ledger_entries(e: &Env) -> BTreeMap<LedgerKey, LedgerEntry> {
+    e.to_ledger_snapshot()
+        .ledger_entries
+        .into_iter()
+        .map(|(key, (entry, _))| (*key, *entry))
+        .collect()
+}
+
+/// Whether `key` is an auth nonce (random per signature).
+fn is_nonce(key: &LedgerKey) -> bool {
+    matches!(key, LedgerKey::ContractData(data) if matches!(data.key, ScVal::LedgerKeyNonce(_)))
+}
+
+/// The keys whose entry `after` adds or changes relative to `before`, less
+/// auth nonces.
+fn written_keys(
+    before: &BTreeMap<LedgerKey, LedgerEntry>,
+    after: &BTreeMap<LedgerKey, LedgerEntry>,
+) -> BTreeSet<LedgerKey> {
+    after
+        .iter()
+        .filter(|(key, entry)| before.get(*key) != Some(*entry) && !is_nonce(key))
+        .map(|(key, _)| key.clone())
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Payment {
+    /// `transfer(w, a)`.
+    Transfer,
+    /// `redeem` of `w`'s shares, paying `a` the PLUSD.
+    Redeem,
+}
+
+/// What a payment from `w` at ledger 113 does after a carve-out at ledger
+/// 105: the keys whose value it changes, and its footprint as recorded by
+/// the host, `(entries, entries written)`, where a write of an unchanged
+/// value counts. With `other_moves_first`, someone sends one share at ledger
+/// 111, between the payment's simulation and its apply, to a holder whose
+/// shares the payment moves: the recipient `a` for a transfer, `w` for a
+/// redeem.
+fn payment_effects(payment: Payment, other_moves_first: bool) -> (BTreeSet<LedgerKey>, (u32, u32)) {
+    let r = setup_reported();
+    let w = staker(&r, 1_000 * UNIT);
+    let a = staker(&r, 10 * UNIT);
+    let other = staker(&r, UNIT);
+    carve_at(&r, 105, 1);
+
+    if other_moves_first {
+        r.e.ledger().set_sequence_number(111);
+        let target = match payment {
+            Payment::Transfer => &a,
+            Payment::Redeem => &w,
+        };
+        r.vault
+            .transfer(&other, MuxedAddress::from(target.clone()), &1);
+    }
+
+    r.e.ledger().set_sequence_number(113);
+    let amount = r.vault.balance(&w) * 2 / 5;
+    let before = ledger_entries(&r.e);
+    match payment {
+        Payment::Transfer => r.vault.transfer(&w, MuxedAddress::from(a.clone()), &amount),
+        Payment::Redeem => {
+            r.vault.redeem(&amount, &a, &w, &w);
+        }
+    }
+    let used = r.e.cost_estimate().resources();
+    (
+        written_keys(&before, &ledger_entries(&r.e)),
+        (
+            used.memory_read_entries + used.disk_read_entries,
+            used.write_entries,
+        ),
+    )
+}
+
+/// A prepared transaction can touch only the keys its simulation found. A
+/// share move by anyone between the simulation and the apply must not make
+/// the payment write a key, or touch more keys, than it would without it,
+/// or the payment fails, and its signed auth entry can be run again later.
+#[test]
+fn a_share_move_by_someone_else_adds_no_key_to_a_payment() {
+    for payment in [Payment::Transfer, Payment::Redeem] {
+        let (keys, footprint) = payment_effects(payment, false);
+        let (keys_after_move, footprint_after_move) = payment_effects(payment, true);
+        let new_keys: std::vec::Vec<_> = keys_after_move.difference(&keys).collect();
+        assert!(new_keys.is_empty(), "{payment:?}: new keys {new_keys:?}");
+        assert!(
+            footprint_after_move.0 <= footprint.0 && footprint_after_move.1 <= footprint.1,
+            "{payment:?}: footprint {footprint_after_move:?} exceeds {footprint:?}"
+        );
+    }
 }
 
 #[test]
