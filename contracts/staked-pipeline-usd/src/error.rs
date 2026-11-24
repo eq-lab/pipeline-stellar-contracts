@@ -13,4 +13,6 @@ pub enum StakedPlusdError {
     /// Share balances are frozen for the rest of a ledger with a carve-out,
     /// so the pocket's snapshot at that ledger stays exact.
     CarveOutLedger = 4,
+    /// A deposit too small to buy a single share.
+    ZeroShares = 5,
 }

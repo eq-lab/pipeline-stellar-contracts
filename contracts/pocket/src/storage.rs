@@ -10,6 +10,7 @@ pub struct PocketData {
     /// The ledger `set_default` executed in; claims pay by the sPLUSD
     /// balances at its end (sPLUSD freezes them after the carve-out).
     pub snapshot_ledger: u32,
+    /// sPLUSD's total supply at the snapshot; 0 if the pocket has no holders.
     pub supply_at_snapshot: i128,
     /// PLUSD still backing the loan's outstanding.
     pub held: i128,
@@ -21,6 +22,14 @@ pub struct PocketData {
     pub burned_total: i128,
     /// PLUSD paid out by `claim`, cumulative.
     pub claimed_total: i128,
+}
+
+impl PocketData {
+    /// Whether anyone can claim from the pocket: false if it opened with no
+    /// shares outstanding.
+    pub fn has_holders(&self) -> bool {
+        self.supply_at_snapshot > 0
+    }
 }
 
 /// The contracts allowed to call `open`, `burn`, `cover` and `release` /
@@ -59,18 +68,18 @@ pub fn set_plusd(e: &Env, plusd: &Address) {
     e.storage().instance().set(&DataKey::Plusd, plusd);
 }
 
-pub fn has_pocket(e: &Env, loan_id: u32) -> bool {
-    e.storage().persistent().has(&DataKey::Pocket(loan_id))
-}
-
-/// Panics with [`PocketError::NoPocket`] if the loan has none.
-pub fn pocket(e: &Env, loan_id: u32) -> PocketData {
+/// The loan's pocket, if it has one.
+pub fn try_pocket(e: &Env, loan_id: u32) -> Option<PocketData> {
     let key = DataKey::Pocket(loan_id);
     e.storage()
         .persistent()
         .get(&key)
         .inspect(|_| extend_persistent(e, &key))
-        .unwrap_or_else(|| panic_with_error!(e, PocketError::NoPocket))
+}
+
+/// Panics with [`PocketError::NoPocket`] if the loan has none.
+pub fn pocket(e: &Env, loan_id: u32) -> PocketData {
+    try_pocket(e, loan_id).unwrap_or_else(|| panic_with_error!(e, PocketError::NoPocket))
 }
 
 /// Saves the pocket and keeps [`holding`] in step with whether it holds PLUSD.

@@ -225,8 +225,8 @@ pub fn set_yield_schedule(e: &Env, v: &YieldSchedule) {
     instance_set(e, &DataKey::YieldSchedule, v);
 }
 
-/// `None` for a repayment whose interest was not booked as vault yield: a
-/// carved-out loan's, or one recorded before vesting existed (minted to the
+/// `None` for a repayment whose interest was not booked as vault yield: one
+/// paid to the Pocket, or one recorded before vesting existed (minted to the
 /// vault in full at once).
 pub fn yield_epoch(e: &Env, loan_id: u32, repayment_id: u32) -> Option<u64> {
     let key = DataKey::YieldEpoch(loan_id, repayment_id);

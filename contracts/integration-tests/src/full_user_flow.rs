@@ -26,7 +26,8 @@ use soroban_sdk::{
 };
 
 use crate::constants::{
-    DAY, DEPOSIT, MAX_DEADLINE, MIN_DEPOSIT, SHIFT, TX_LIMIT, WINDOW, WINDOW_LIMIT,
+    DAY, DEPOSIT, MAX_DEADLINE, MIN_DEPOSIT, SHIFT, TX_LIMIT, VAULT_DECIMALS_OFFSET, WINDOW,
+    WINDOW_LIMIT,
 };
 
 struct Setup<'a> {
@@ -144,7 +145,7 @@ fn setup<'a>() -> Setup<'a> {
                 String::from_str(&env, "Staked Pipeline USD"),
                 String::from_str(&env, "sPLUSD"),
                 plusd.clone(),
-                0u32,
+                VAULT_DECIMALS_OFFSET,
             ),
         ),
     );
@@ -359,7 +360,8 @@ fn full_user_flow() {
     s.assert_invariant();
 
     let shares = s.s_plusd.deposit(&DEPOSIT, &s.user, &s.user, &s.user);
-    assert_eq!(shares, DEPOSIT);
+    // The first deposit: 10^offset shares per PLUSD unit.
+    assert_eq!(shares, DEPOSIT * 10i128.pow(VAULT_DECIMALS_OFFSET));
     assert_eq!(s.plusd_token.balance(&s.user), 0);
     assert_eq!(s.s_plusd.total_assets(), DEPOSIT);
 

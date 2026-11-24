@@ -118,6 +118,18 @@ impl MockPocket {
     pub fn set_coverable(e: &Env, amount: i128) {
         e.storage().instance().set(&symbol_short!("cov"), &amount);
     }
+    /// True unless `set_no_holders` was called for the loan.
+    pub fn has_holders(e: &Env, loan_id: u32) -> bool {
+        !e.storage()
+            .persistent()
+            .has(&(symbol_short!("noh"), loan_id))
+    }
+    /// The loan's pocket opened with no shares outstanding.
+    pub fn set_no_holders(e: &Env, loan_id: u32) {
+        e.storage()
+            .persistent()
+            .set(&(symbol_short!("noh"), loan_id), &true);
+    }
     pub fn released(e: &Env, loan_id: u32) -> Option<(i128, i128)> {
         e.storage().persistent().get(&(symbol_short!("r"), loan_id))
     }
@@ -1159,12 +1171,7 @@ fn repay_a_live_loan_books_interest_as_yield_and_fees_as_pending() {
 
     let rec = s.minter.repayment(&loan_id, &repayment_id);
     assert_eq!(
-        (
-            rec.cash,
-            rec.interest_minted,
-            rec.fee_shares,
-            rec.carved_out
-        ),
+        (rec.cash, rec.interest_minted, rec.fee_shares, rec.to_pocket),
         (100_000_000, 50_000_000, 0, false)
     );
 
@@ -1193,6 +1200,59 @@ fn repay_a_carved_out_loan_mints_interest_to_the_pocket() {
         s.minter.repayment_yield_epoch(&loan_id, &repayment_id),
         None
     );
+    assert!(s.minter.repayment(&loan_id, &repayment_id).to_pocket);
+}
+
+#[test]
+fn repay_a_carved_out_loan_whose_pocket_has_no_holders_books_yield() {
+    // Defaulted while no shares existed: nobody could claim from the pocket,
+    // so the interest goes to the vault like a live loan's.
+    let s = setup();
+    let loan_id = loan_ready_to_repay(&s);
+    carve_out(&s, loan_id);
+    s.pocket.set_no_holders(&loan_id);
+    let vault_before = s.plusd.balance(&s.vault_addr);
+
+    let repayment_id = do_repay(&s, loan_id, 3);
+
+    assert_eq!(s.pocket.released(&loan_id), None);
+    assert_eq!(s.plusd.balance(&s.pocket.address), 0);
+    assert_eq!(s.minter.pending_yield(), 50_000_000);
+    assert_eq!(
+        s.minter.repayment_yield_epoch(&loan_id, &repayment_id),
+        Some(YEAR / YIELD_EPOCH)
+    );
+    let rec = s.minter.repayment(&loan_id, &repayment_id);
+    assert_eq!((rec.principal, rec.to_pocket), (44_000_000, false));
+
+    s.env.ledger().set_timestamp(YEAR + 2 * YIELD_EPOCH);
+    assert_eq!(s.minter.release_yield(), 50_000_000);
+    assert_eq!(s.plusd.balance(&s.vault_addr), vault_before + 50_000_000);
+}
+
+#[test]
+fn reverse_repay_of_a_pocket_without_holders_unbooks_the_yield() {
+    let s = setup();
+    let loan_id = loan_ready_to_repay(&s);
+    carve_out(&s, loan_id);
+    s.pocket.set_no_holders(&loan_id);
+    let repayment_id = do_repay(&s, loan_id, 3);
+
+    ops(
+        &s,
+        "reverse_repay",
+        vec![
+            &s.env,
+            loan_id.into_val(&s.env),
+            repayment_id.into_val(&s.env),
+            h(&s.env, 4).into_val(&s.env),
+        ],
+    );
+
+    assert_eq!(s.pocket.unreleased(&loan_id), None);
+    assert_eq!(s.minter.pending_yield(), 0);
+    assert_eq!(s.plusd.balance(&s.minter.address), 0);
+    assert_eq!(s.minter.unabsorbed_total(), 0);
 }
 
 #[test]

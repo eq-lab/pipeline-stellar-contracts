@@ -27,7 +27,9 @@ use soroban_sdk::{
     vec, Address, BytesN, Env, IntoVal, String, Symbol, Val, Vec,
 };
 
-use crate::constants::{EXECUTION_DELAY, MIN_DEPOSIT, SHIFT, TX_LIMIT, WINDOW, WINDOW_LIMIT};
+use crate::constants::{
+    EXECUTION_DELAY, MIN_DEPOSIT, SHIFT, TX_LIMIT, VAULT_DECIMALS_OFFSET, WINDOW, WINDOW_LIMIT,
+};
 
 /// A contract governed by the access-manager: its dedicated role over its full
 /// privileged-method list, plus the two accounts holding that role.
@@ -167,7 +169,7 @@ fn setup<'a>() -> Setup<'a> {
                 String::from_str(&env, "V"),
                 String::from_str(&env, "V"),
                 plusd,
-                0u32,
+                VAULT_DECIMALS_OFFSET,
             ),
         ),
     );

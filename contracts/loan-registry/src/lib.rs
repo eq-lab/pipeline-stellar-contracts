@@ -226,7 +226,7 @@ impl LoanRegistry {
     }
 
     /// Reverses `amount` of disbursed principal. Status is unchanged. Refused
-    /// once the loan is carved out: the pocket holds PLUSD for the outstanding
+    /// once the loan is carved out: the pocket may hold PLUSD for the outstanding
     /// at default, which could then never be released or burned.
     #[when_not_paused]
     pub fn undisburse(e: &Env, loan_id: u32, amount: u128) {
@@ -272,7 +272,8 @@ impl LoanRegistry {
 
     /// Records a repayment against a loan (recoveries included, on
     /// `Default`), capitalizing interest accrued so far. Returns the
-    /// repayment ID and whether the loan is carved out.
+    /// repayment ID and whether the repayment goes to the loan's pocket
+    /// (see `pays_to_pocket`); the minter books it accordingly.
     #[when_not_paused]
     pub fn record_payment(e: &Env, loan_id: u32, repayment: RepaymentData) -> (u32, bool) {
         let minter = store::minter(e);
@@ -295,7 +296,7 @@ impl LoanRegistry {
         mutable.repaid += repayment.senior_principal_repaid;
 
         let repayment_id = mutable.next_repayment_id;
-        let carved_out = mutable.carved_out;
+        let to_pocket = Self::pays_to_pocket(e, loan_id, &mutable);
         mutable.next_repayment_id += 1;
         store::set_mutable(e, loan_id, &mutable);
         store::decrease_outstanding_total(e, repayment.senior_principal_repaid);
@@ -322,7 +323,7 @@ impl LoanRegistry {
             outstanding,
         }
         .publish(e);
-        (repayment_id, carved_out)
+        (repayment_id, to_pocket)
     }
 
     /// Reverses a previously recorded repayment (once only), as if it had
@@ -444,7 +445,9 @@ impl LoanRegistry {
     /// (owned by the share holders at the end of this ledger). What the vault
     /// cannot cover is not a loss yet (it may still be recovered): it counts
     /// only if written down (see `write_down`). A cured loan defaulted again
-    /// keeps its original pocket.
+    /// keeps its original pocket, unless that pocket has no holders (it
+    /// opened while no shares existed): then the vault has been taking the
+    /// loan's interest since the cure, and the loan is carved out again.
     #[only_owner]
     #[when_not_paused]
     pub fn set_default(e: &Env, loan_id: u32) {
@@ -460,12 +463,12 @@ impl LoanRegistry {
         );
 
         let outstanding = store::outstanding(e, loan_id);
-        let first_default = !mutable.carved_out;
+        let carve = !Self::pays_to_pocket(e, loan_id, &mutable);
         mutable.status = LoanStatus::Default;
         mutable.carved_out = true;
         store::set_mutable(e, loan_id, &mutable);
 
-        let moved = if first_default {
+        let moved = if carve {
             Self::carve_out(e, loan_id, outstanding)
         } else {
             0
@@ -557,7 +560,8 @@ impl LoanRegistry {
     }
 
     /// Cures a defaulted loan back to `WatchList`. The pocket stays open:
-    /// every later repayment of this loan still goes to it.
+    /// every later repayment of this loan still goes to it, unless it has no
+    /// holders (see `pays_to_pocket`).
     #[only_owner]
     #[when_not_paused]
     pub fn cure(e: &Env, loan_id: u32) {
@@ -841,6 +845,24 @@ impl LoanRegistry {
             ],
         );
         Self::reported_within(e, moved, amount)
+    }
+
+    /// Whether the loan's repayments go to its pocket: it is carved out and
+    /// its pocket has holders. A pocket that opened while no shares existed
+    /// has nobody to release to, so the loan is repaid like a live one (its
+    /// interest is vault yield) and `set_default` carves it out again.
+    fn pays_to_pocket(e: &Env, loan_id: u32, mutable: &MutableLoanData) -> bool {
+        mutable.carved_out && Self::pocket_has_holders(e, loan_id)
+    }
+
+    /// `Pocket.has_holders(loan_id)`: false if the loan's pocket opened with
+    /// no shares outstanding.
+    fn pocket_has_holders(e: &Env, loan_id: u32) -> bool {
+        e.invoke_contract(
+            &store::pocket(e),
+            &Symbol::new(e, "has_holders"),
+            vec![e, loan_id.into_val(e)],
+        )
     }
 
     /// `Pocket.burn(loan_id, amount) -> (burned, covered)`: burns up to
