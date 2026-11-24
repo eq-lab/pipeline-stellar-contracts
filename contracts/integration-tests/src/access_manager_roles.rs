@@ -423,27 +423,23 @@ fn deposit_manager_role_governs_execution() {
 #[test]
 fn withdrawal_queue_role_governs_execution() {
     let s = setup();
+    let function = into_symbol(&s.env, "set_rate");
 
-    // `set_rate` shuts the queue down permanently once called, so the immediate
-    // and delayed paths are each exercised through a distinct governed call.
-    let set_rate = into_symbol(&s.env, "set_rate");
     s.access_manager.execute(
         &s.withdrawal_queue_role_setup.target,
-        &set_rate,
+        &function,
         &into_args(&s.env, &[100i128]),
         &s.withdrawal_queue_role_setup.immediate,
     );
     assert_eq!(s.withdrawal_queue.rate(), 100);
 
-    let set_custodian = into_symbol(&s.env, "set_custodian");
-    let new_custodian = Address::generate(&s.env);
     schedule_and_execute(
         &s,
         &s.withdrawal_queue_role_setup,
-        &set_custodian,
-        &into_args(&s.env, core::slice::from_ref(&new_custodian)),
+        &function,
+        &into_args(&s.env, &[200i128]),
     );
-    assert_eq!(s.withdrawal_queue.custodian(), new_custodian);
+    assert_eq!(s.withdrawal_queue.rate(), 200);
 }
 
 #[test]
