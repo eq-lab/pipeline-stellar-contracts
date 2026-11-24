@@ -894,9 +894,9 @@ decrease-window-limit contract amount:
     submit stellar contract invoke --id "$access_manager" --source-account "$account" --network "$NETWORK" \
         -- execute --target "{{ contract }}" --function decrease_window_limit --args "$args" --caller "$admin"
 
-# Put the withdrawal-queue into shutdown by setting its redemption rate below par
-# (raw i128; 0 < rate < RATE_ONE = 1_000_000). One-way: it can only be set once —
-# any later call fails with AlreadyInShutdown.
+# Set the withdrawal-queue redemption rate (raw i128; 0 < rate <= RATE_ONE =
+# 1_000_000). Below par puts the queue into shutdown; RATE_ONE ends it. Can be
+# called any number of times, in either direction.
 [group('manager admin')]
 set-rate contract rate:
     #!/usr/bin/env bash
