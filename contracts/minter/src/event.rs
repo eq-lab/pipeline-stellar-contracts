@@ -167,7 +167,11 @@ pub struct YieldBooked {
     pub amount: i128,
 }
 
-/// Vested yield moved from the minter into the vault.
+/// Vested yield moved from the minter into the vault. Emitted by every
+/// release: `release_yield` (so every sPLUSD deposit, mint, withdraw and
+/// redeem), and every yield booking or cancellation, stake (fees, wires in)
+/// and loss absorption. `amount` is 0 when nothing was due. Each comes with
+/// a PLUSD `transfer` of the same amount from the minter to the vault.
 ///
 /// * topics - `["yield_released"]`
 #[contractevent]

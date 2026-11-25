@@ -503,3 +503,89 @@ fn vault_entries_and_exits_wait_for_a_paused_minter() {
         DEPOSIT
     );
 }
+
+// ################## RELEASE: SIMULATED VS APPLIED ##################
+//
+// A vault call must need no more storage entries or event bytes when it
+// applies than its simulation found, whether or not yield is due by then
+// (see `Minter::release` for why). Each test runs the same redeem twice from
+// the same start, once as simulated and once as applied later, and compares
+// what the host recorded for each (`Usage`): counts, not keys, which is all
+// the test env exposes.
+
+/// The ledger of the release, when a test has one, and of the first run.
+const RELEASE_LEDGER: u32 = 100;
+
+/// What the host recorded for one call: the entries in its footprint, those
+/// it wrote (a write of an unchanged value counts), and its event bytes.
+#[derive(Debug)]
+struct Usage {
+    entries: u32,
+    written: u32,
+    event_bytes: u32,
+}
+
+/// What an LP's redeem of half its shares uses at ledger `seq` and time
+/// `now`, with `DEPOSIT / 100` of yield booked at time 0 (epoch 0, so it
+/// vests over epoch 1). With `release_at`, someone calls `release_yield`
+/// first, at `RELEASE_LEDGER` and that time.
+fn redeem_usage(release_at: Option<u64>, seq: u32, now: u64) -> Usage {
+    let s = setup();
+    let lp = s.user.clone();
+    let shares = s.stake(&lp, DEPOSIT);
+    s.add_yield(DEPOSIT / 100);
+    if let Some(at) = release_at {
+        s.env.ledger().set_sequence_number(RELEASE_LEDGER);
+        s.env.ledger().set_timestamp(at);
+        s.minter.release_yield();
+    }
+    s.env.ledger().set_sequence_number(seq);
+    s.env.ledger().set_timestamp(now);
+    s.s_plusd.redeem(&(shares / 2), &lp, &lp, &lp);
+    let used = s.env.cost_estimate().resources();
+    Usage {
+        entries: used.memory_read_entries + used.disk_read_entries,
+        written: used.write_entries,
+        event_bytes: used.contract_events_size_bytes,
+    }
+}
+
+fn assert_within_simulation(simulated: &Usage, applied: &Usage) {
+    assert!(
+        applied.entries <= simulated.entries
+            && applied.written <= simulated.written
+            && applied.event_bytes <= simulated.event_bytes,
+        "applied {applied:?} exceeds the simulated {simulated:?}"
+    );
+}
+
+/// Simulated in a later ledger than the last release: yield is due both at
+/// the simulation and at the apply.
+#[test]
+fn a_redeem_simulated_after_the_last_release_ledger_stays_within_its_simulation() {
+    let t = YIELD_EPOCH + 10 * DAY;
+    let simulated = redeem_usage(Some(t), RELEASE_LEDGER + 1, t + 5);
+    let applied = redeem_usage(Some(t), RELEASE_LEDGER + 2, t + 10);
+    assert_within_simulation(&simulated, &applied);
+}
+
+/// Someone released in the simulation ledger: `release_yield` (callable by
+/// anyone), or any vault entry or exit. At that ledger's close time nothing
+/// is due, a ledger later some is.
+#[test]
+fn a_release_in_the_simulation_ledger_keeps_a_redeem_within_its_simulation() {
+    let t = YIELD_EPOCH + 10 * DAY;
+    let simulated = redeem_usage(Some(t), RELEASE_LEDGER, t);
+    let applied = redeem_usage(Some(t), RELEASE_LEDGER + 1, t + 5);
+    assert_within_simulation(&simulated, &applied);
+}
+
+/// Nothing vests in epoch 0, so nothing is due to a redeem simulated just
+/// before its end. Applied just after, the yield booked in epoch 0 starts
+/// vesting.
+#[test]
+fn an_epoch_boundary_after_the_simulation_keeps_a_redeem_within_its_simulation() {
+    let simulated = redeem_usage(None, RELEASE_LEDGER, YIELD_EPOCH - 3);
+    let applied = redeem_usage(None, RELEASE_LEDGER + 1, YIELD_EPOCH + 2);
+    assert_within_simulation(&simulated, &applied);
+}
