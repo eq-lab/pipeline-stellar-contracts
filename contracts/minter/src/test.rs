@@ -5,9 +5,9 @@ use access_manager::{AccessManager, AccessManagerClient};
 use loan_registry::{ImmutableLoanData, LoanRegistry, LoanRegistryClient};
 use soroban_sdk::{
     contract, contractimpl, symbol_short,
-    testutils::{Address as _, IssuerFlags, Ledger as _},
+    testutils::{Address as _, Events as _, IssuerFlags, Ledger as _},
     token::{StellarAssetClient, TokenClient},
-    vec, Address, BytesN, Env, IntoVal, String, Symbol, TryFromVal, Val, Vec,
+    vec, Address, BytesN, Env, Event, IntoVal, String, Symbol, TryFromVal, Val, Vec,
 };
 use stellar_contract_utils::pausable::PausableError;
 
@@ -1893,6 +1893,42 @@ fn release_yield_catches_up_after_a_gap() {
     assert_eq!(s.minter.release_yield(), 890);
     assert_eq!(s.plusd.balance(&s.vault_addr), 900);
     assert_eq!(s.minter.release_yield(), 0);
+}
+
+/// With nothing due, a release still makes its PLUSD transfer to the vault,
+/// of 0, and emits `YieldReleased { amount: 0 }`, so a vault call touches
+/// the same entries and emits the same events whether or not yield is due
+/// when it applies (see `release`).
+#[test]
+fn a_release_with_nothing_due_still_transfers_and_emits() {
+    let s = setup();
+    // Booked in epoch 0: none of it is due before epoch 1.
+    s.minter
+        .record_income(&s.mint_caller, &300, &0, &h(&s.env, 1));
+
+    assert_eq!(s.minter.release_yield(), 0);
+    let events = s.env.events().all();
+
+    let released = event::YieldReleased { amount: 0 }.to_xdr(&s.env, &s.minter.address);
+    assert_eq!(
+        events.filter_by_contract(&s.minter.address).events(),
+        [released]
+    );
+    let transfer = (
+        s.plusd_addr.clone(),
+        vec![
+            &s.env,
+            Symbol::new(&s.env, "transfer").into_val(&s.env),
+            s.minter.address.into_val(&s.env),
+            s.vault_addr.into_val(&s.env),
+            s.plusd.name().into_val(&s.env),
+        ],
+        0i128.into_val(&s.env),
+    );
+    assert_eq!(
+        events.filter_by_contract(&s.plusd_addr),
+        vec![&s.env, transfer]
+    );
 }
 
 #[test]

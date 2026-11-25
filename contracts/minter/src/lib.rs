@@ -687,6 +687,11 @@ impl Minter {
     ///
     /// sPLUSD calls it before every deposit, mint, withdraw and redeem, so
     /// those revert while this contract is paused.
+    ///
+    /// Always makes the PLUSD transfer to the vault and emits
+    /// `YieldReleased`, with 0 when nothing is due: a call simulated with
+    /// nothing due then needs no more storage or event fee when it applies
+    /// with some due.
     #[when_not_paused]
     pub fn release_yield(e: &Env) -> i128 {
         extend_instance(e);
@@ -1099,18 +1104,26 @@ impl Minter {
     /// A transfer of PLUSD `book_yield` minted, not a mint: minting goes
     /// through `AccessManager::execute`, and the owner-gated calls that reach
     /// here already run inside it (Soroban forbids re-entry).
+    ///
+    /// Transfers and emits `YieldReleased` even when nothing is due, so every
+    /// release writes this contract's PLUSD balance and emits the same
+    /// events. RPC simulates at the close time of the latest ledger: after a
+    /// release in that ledger nothing is due at simulation, but some is a
+    /// ledger later. A transaction can touch only the keys its simulation
+    /// found, and its event fee may exceed the simulated one by 15% at most,
+    /// so a release that wrote the balance or emitted the event only when
+    /// something was due would fail every vault entry and exit simulated
+    /// right after another.
     fn release(e: &Env) -> i128 {
         let (schedule, due) = Self::yield_now(e);
         store::set_yield_schedule(e, &schedule);
-        if due > 0 {
-            ext::plusd_transfer(
-                e,
-                &e.current_contract_address(),
-                &store::staked_plusd(e),
-                due,
-            );
-            event::YieldReleased { amount: due }.publish(e);
-        }
+        ext::plusd_transfer(
+            e,
+            &e.current_contract_address(),
+            &store::staked_plusd(e),
+            due,
+        );
+        event::YieldReleased { amount: due }.publish(e);
         due
     }
 
