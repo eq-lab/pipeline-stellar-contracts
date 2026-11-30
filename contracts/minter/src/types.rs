@@ -150,17 +150,34 @@ pub struct Repayment {
 /// Yield for the vault that is booked but not yet fully released into it.
 /// What is booked during an epoch (see `YIELD_EPOCH`) is minted to the minter
 /// then and released into the vault linearly over the next one.
+///
+/// A loss takes part of the yield held before it reaches the vault (see the
+/// minter's `release_for_loss`). It shrinks `accruing` and `vesting` by the
+/// same share, so what is left of each vests as before. The `_booked` fields
+/// keep what was booked, which is what `cancel_yield` can take back.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct YieldSchedule {
     /// The epoch the fields below are as of.
     pub epoch: u64,
-    /// Booked during `epoch`; vests over `epoch + 1`.
+    /// Booked during `epoch`, less what losses took; vests over `epoch + 1`.
     pub accruing: i128,
-    /// Booked during `epoch - 1`; vesting over `epoch`.
+    /// Booked during `epoch - 1`, less what losses took; vesting over
+    /// `epoch`.
     pub vesting: i128,
     /// The part of `vesting` already released.
     pub released: i128,
+    /// Booked during `epoch`, less what was taken back.
+    pub accruing_booked: i128,
+    /// Booked during `epoch - 1`, less what was taken back.
+    pub vesting_booked: i128,
+}
+
+impl YieldSchedule {
+    /// The yield held for the vault, not released yet.
+    pub fn held(&self) -> i128 {
+        self.accruing + self.vesting - self.released
+    }
 }
 
 /// A repayment's fees, not minted yet. Until `unlocks_at` the repayment can

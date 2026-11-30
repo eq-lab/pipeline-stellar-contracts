@@ -23,6 +23,7 @@ use staked_pipeline_usd::{StakedPipelineUSD, StakedPipelineUSDClient};
 use stellar_contract_utils::pausable::PausableError;
 
 use crate::constants::{DAY, VAULT_DECIMALS_OFFSET};
+use crate::full_user_flow::{assert_within_simulation, Usage};
 
 use soroban_sdk::{
     testutils::{Address as _, IssuerFlags, Ledger as _},
@@ -271,13 +272,18 @@ fn setup<'a>() -> Setup<'a> {
 }
 
 fn draw_and_disburse(s: &Setup, amount: i128) -> u32 {
+    draw_and_disburse_sized(s, TRANCHE, amount)
+}
+
+/// A loan with a senior tranche of `tranche`, `amount` of it disbursed.
+fn draw_and_disburse_sized(s: &Setup, tranche: u128, amount: i128) -> u32 {
     let e = &s.env;
     let economics = ImmutableLoanData {
         borrower_ref: h(e, 9),
-        original_facility_size: TRANCHE,
-        original_senior_tranche: TRANCHE,
+        original_facility_size: tranche,
+        original_senior_tranche: tranche,
         original_equity_tranche: 0,
-        original_offtaker_price: 2 * TRANCHE,
+        original_offtaker_price: 2 * tranche,
         senior_interest_rate: RATE,
         origination_date: 0,
         original_maturity_date: YEAR,
@@ -1113,7 +1119,10 @@ fn a_cured_loan_with_no_holders_is_carved_out_on_redefault() {
         (p.snapshot_ledger, p.supply_at_snapshot, p.held),
         (300, s.vault.balance(&b), 1_000 * UNIT)
     );
-    assert_eq!(s.vault.total_assets(), 0);
+    // The carve-out empties the vault, so the 50 of interest still vesting
+    // goes in first: `b`'s now, not a later staker's.
+    assert_eq!(s.vault.total_assets(), 50 * UNIT);
+    assert_eq!(s.minter.pending_yield(), 0);
     s.assert_invariant();
 
     e.ledger().set_sequence_number(301);
@@ -1127,4 +1136,305 @@ fn a_cured_loan_with_no_holders_is_carved_out_on_redefault() {
     assert_eq!(s.registry.unabsorbed_total(), 0);
     assert_eq!(s.minter.unabsorbed_total(), 0);
     s.assert_invariant();
+}
+
+// ################## HELD YIELD AT A DEFAULT OR A LOSS ##################
+//
+// Certora's pending-yield finding: the yield the minter holds for the vault
+// (booked, vesting over the next epoch) is the share holders' too. A loss
+// takes it before the vault's PLUSD, and a default takes the same share of
+// it as of the vault, so PLUSD outside the vault is touched only past both.
+
+/// `a` stakes 1_000, `b` holds 1_000 outside the vault, a loan of `loan`
+/// (if any) is disbursed, and 300 of income is booked on day 10: it vests
+/// over epoch 1. Returns `a`, `b` and the loan.
+fn staked_with_held_yield(s: &mut Setup, loan: Option<i128>) -> (Address, Address, Option<u32>) {
+    let a = s.lp();
+    s.wire_in(&a, 1_000 * UNIT, 1);
+    let b = holder_outside_vault(s, 1_000 * UNIT, 2);
+    let loan_id = loan.map(|amount| draw_and_disburse_sized(s, 2 * TRANCHE, amount));
+    s.env.ledger().set_timestamp(10 * DAY);
+    s.minter
+        .record_income(&s.admin, &(300 * UNIT), &0, &h(&s.env, 3));
+    (a, b, loan_id)
+}
+
+/// Ledger `ledger`, half way through epoch 1: 150 of the 300 has vested.
+fn mid_epoch_1(s: &Setup, ledger: u32) {
+    s.env.ledger().set_sequence_number(ledger);
+    s.env.ledger().set_timestamp(YIELD_EPOCH + YIELD_EPOCH / 2);
+}
+
+fn expense(s: &Setup, amount: i128, ref_n: u32) {
+    let e = &s.env;
+    s.exec(
+        &s.minter.address,
+        "record_expense",
+        vec![
+            e,
+            amount.into_val(e),
+            0u64.into_val(e),
+            h(e, ref_n).into_val(e),
+        ],
+    );
+}
+
+/// What `holder`'s shares redeem for.
+fn worth(s: &Setup, holder: &Address) -> i128 {
+    s.vault.preview_redeem(&s.vault.balance(holder))
+}
+
+/// `actual` is `expected`, less at most a unit of rounding.
+fn assert_about(actual: i128, expected: i128) {
+    assert!(
+        (expected - 1..=expected).contains(&actual),
+        "{actual} is not about {expected}"
+    );
+}
+
+/// Certora's case 1 and a sweep over loan sizes. At the default the vault
+/// holds 1_000 and the 150 vested, and 150 is still held.
+#[test]
+fn a_default_takes_its_share_of_the_vault_of_the_held_yield() {
+    // (loan, pocket, left in the vault, still held, unabsorbed once written
+    // down in full)
+    for (loan, pocket, vault, held, unabsorbed) in [
+        // Four fifths of the 1_150: 120 of the 150 goes in first.
+        (920, 920, 350, 30, 0),
+        // All of the vault: all the yield goes in first.
+        (1_150, 1_150, 150, 0, 0),
+        (1_200, 1_200, 100, 0, 0),
+        // Beyond the vault and all its yield: only the rest is unabsorbed.
+        (1_500, 1_300, 0, 0, 200),
+    ] {
+        let mut s = setup();
+        let (a, _, loan_id) = staked_with_held_yield(&mut s, Some(loan * UNIT));
+        let loan_id = loan_id.unwrap();
+        mid_epoch_1(&s, 200);
+        loan_call(&s, "set_default", loan_id, None);
+        assert_eq!(s.pocket.pocket(&loan_id).held, pocket * UNIT, "loan {loan}");
+        assert_eq!(s.vault.total_assets(), vault * UNIT, "loan {loan}");
+        assert_eq!(s.minter.pending_yield(), held * UNIT, "loan {loan}");
+        s.assert_invariant();
+
+        s.env.ledger().set_sequence_number(201);
+        loan_call(
+            &s,
+            "write_down",
+            loan_id,
+            Some(((loan * UNIT) as u128).into_val(&s.env)),
+        );
+        assert_eq!(
+            s.registry.unabsorbed_total(),
+            (unabsorbed * UNIT) as u128,
+            "loan {loan}"
+        );
+        // `a` keeps what the vault and its yield held beyond the loan.
+        s.env.ledger().set_timestamp(2 * YIELD_EPOCH + 1);
+        s.minter.release_yield();
+        assert_about(worth(&s, &a), (vault + held) * UNIT);
+    }
+}
+
+/// Certora's late stake: someone releases the vested yield just before the
+/// default, which then empties the vault. A stake of 1 PLUSD in the next
+/// ledger used to buy nearly every share, and with them the 150 not vested.
+#[test]
+fn a_stake_after_a_default_takes_no_part_of_the_held_yield() {
+    let mut s = setup();
+    let (a, _, loan_id) = staked_with_held_yield(&mut s, Some(1_200 * UNIT));
+    mid_epoch_1(&s, 200);
+    s.minter.release_yield();
+    loan_call(&s, "set_default", loan_id.unwrap(), None);
+    assert_eq!(s.vault.total_assets(), 100 * UNIT);
+    assert_eq!(s.minter.pending_yield(), 0);
+
+    s.env.ledger().set_sequence_number(201);
+    let c = s.lp();
+    s.wire_in(&c, UNIT, 4);
+    s.env.ledger().set_timestamp(2 * YIELD_EPOCH + 1);
+    s.minter.release_yield();
+
+    assert_about(worth(&s, &c), UNIT);
+    assert_about(worth(&s, &a), 100 * UNIT);
+    s.assert_invariant();
+}
+
+/// The review's case: `m` sees the default of a 1_160 loan coming, gives
+/// the vault 11 just before it, and stakes 100 just after. When only a
+/// default that took the whole vault released the held yield, the 11 kept
+/// the vault 1 above that, and the 100 bought most of the 150 still to
+/// vest. Now the default takes nearly all of the 150 too, and the 11 is
+/// `a`'s.
+#[test]
+fn a_gift_to_the_vault_before_a_default_does_not_pay() {
+    let mut s = setup();
+    let (a, _, loan_id) = staked_with_held_yield(&mut s, Some(1_160 * UNIT));
+    let loan_id = loan_id.unwrap();
+    let m = holder_outside_vault(&mut s, 111 * UNIT, 4);
+    mid_epoch_1(&s, 200);
+    s.plusd.transfer(&m, &s.vault.address, &(11 * UNIT));
+    loan_call(&s, "set_default", loan_id, None);
+    assert_eq!(s.pocket.pocket(&loan_id).held, 1_160 * UNIT);
+
+    s.env.ledger().set_sequence_number(201);
+    s.vault.deposit(&(100 * UNIT), &m, &m, &m);
+    s.env.ledger().set_timestamp(2 * YIELD_EPOCH + 1);
+    s.minter.release_yield();
+
+    // Without the gift `a` would keep 140.
+    let gain = worth(&s, &m) - 111 * UNIT;
+    assert!(gain < -10 * UNIT, "{gain}");
+    assert!(worth(&s, &a) > 150 * UNIT);
+    s.assert_invariant();
+}
+
+/// Why a default doesn't take the held yield first, as a loss does: the
+/// Pocket goes to the share holders at the default, so `m` could stake just
+/// before it and redeem just after at an unchanged share price, keeping a
+/// Pocket claim on yield still to vest (about 90 of the 100 loan here).
+/// Taking the default's share of the vault, `m`'s own 10_000 makes that
+/// share small: `m` comes out about 1 ahead, in a full recovery.
+#[test]
+fn a_stake_just_before_a_default_gets_little_of_the_held_yield() {
+    let mut s = setup();
+    let (_, _, loan_id) = staked_with_held_yield(&mut s, Some(100 * UNIT));
+    let loan_id = loan_id.unwrap();
+    let m = holder_outside_vault(&mut s, 10_000 * UNIT, 4);
+    mid_epoch_1(&s, 200);
+    s.vault.deposit(&(10_000 * UNIT), &m, &m, &m);
+    loan_call(&s, "set_default", loan_id, None);
+
+    s.env.ledger().set_sequence_number(201);
+    s.vault.redeem(&s.vault.balance(&m), &m, &m, &m);
+    // What the Pocket would pay `m` once the loan is recovered in full.
+    let pocket = s.pocket.pocket(&loan_id);
+    let claim = pocket.held * s.vault.balance_at(&m, &200) / pocket.supply_at_snapshot;
+    let gain = s.plusd.balance(&m) + claim - 10_000 * UNIT;
+    assert!(0 < gain && gain < 2 * UNIT, "{gain}");
+}
+
+/// Certora's case 2: a 1_200 expense 3 days into epoch 1, with 30 of the
+/// yield vested and 270 not. A stake in the next ledger is priced against
+/// what the loss left.
+#[test]
+fn an_expense_that_would_empty_the_vault_takes_the_held_yield_first() {
+    let mut s = setup();
+    let (a, b, _) = staked_with_held_yield(&mut s, None);
+    s.env.ledger().set_sequence_number(200);
+    s.env.ledger().set_timestamp(YIELD_EPOCH + 3 * DAY);
+    expense(&s, 1_200 * UNIT, 5);
+
+    assert_eq!(s.vault.total_assets(), 100 * UNIT);
+    assert_eq!(s.minter.pending_yield(), 0);
+    assert_eq!(s.minter.unabsorbed_total(), 0);
+    assert_eq!(s.plusd.balance(&b), 1_000 * UNIT);
+    s.assert_invariant();
+
+    s.env.ledger().set_sequence_number(201);
+    let m = s.lp();
+    s.wire_in(&m, UNIT, 6);
+    assert_about(worth(&s, &m), UNIT);
+    assert_about(worth(&s, &a), 100 * UNIT);
+}
+
+/// A 200 expense the 270 held covers: the share price stays where the
+/// vested 30 put it, and 70 is left to vest.
+#[test]
+fn an_expense_the_held_yield_covers_leaves_the_share_price_alone() {
+    let mut s = setup();
+    let (a, _, _) = staked_with_held_yield(&mut s, None);
+    s.env.ledger().set_sequence_number(200);
+    s.env.ledger().set_timestamp(YIELD_EPOCH + 3 * DAY);
+    expense(&s, 200 * UNIT, 5);
+
+    assert_eq!(s.vault.total_assets(), 1_030 * UNIT);
+    assert_about(worth(&s, &a), 1_030 * UNIT);
+    assert_eq!(s.minter.pending_yield(), 70 * UNIT);
+    s.assert_invariant();
+
+    s.env.ledger().set_timestamp(2 * YIELD_EPOCH + 1);
+    s.minter.release_yield();
+    assert_about(worth(&s, &a), 1_100 * UNIT);
+}
+
+#[test]
+fn a_default_takes_the_held_yield_with_the_minter_paused() {
+    let mut s = setup();
+    let (_, _, loan_id) = staked_with_held_yield(&mut s, Some(1_200 * UNIT));
+    let loan_id = loan_id.unwrap();
+    mid_epoch_1(&s, 200);
+    let e = s.env.clone();
+    s.exec(
+        &s.minter.address,
+        "pause",
+        vec![&e, s.admin.clone().into_val(&e)],
+    );
+
+    loan_call(&s, "set_default", loan_id, None);
+
+    assert_eq!(s.pocket.pocket(&loan_id).held, 1_200 * UNIT);
+    assert_eq!(s.vault.total_assets(), 100 * UNIT);
+    assert_eq!(s.minter.pending_yield(), 0);
+    s.assert_invariant();
+}
+
+// How much of the held yield a loss or a default takes can change between
+// its simulation and its apply: with time, as the yield vests, or with the
+// vault (here another staker, `d`, leaves in between). Either way it must
+// need the same entries, bytes written and event bytes (see the minter's
+// `release_early`). Each helper returns what the call used and the yield
+// still held after it, to show which case ran.
+
+/// A 265 expense at `now`, with 300 vesting over epoch 1.
+fn expense_usage(now: u64) -> (Usage, i128) {
+    let mut s = setup();
+    staked_with_held_yield(&mut s, None);
+    s.env.ledger().set_sequence_number(200);
+    s.env.ledger().set_timestamp(now);
+    expense(&s, 265 * UNIT, 5);
+    (Usage::of_last_call(&s.env), s.minter.pending_yield())
+}
+
+/// The default of a 1_200 loan, half way through epoch 1.
+fn default_usage(d_left_first: bool) -> (Usage, i128) {
+    let mut s = setup();
+    let (_, _, loan_id) = staked_with_held_yield(&mut s, Some(1_200 * UNIT));
+    let d = s.lp();
+    s.wire_in(&d, 200 * UNIT, 4);
+    mid_epoch_1(&s, 200);
+    if d_left_first {
+        s.vault.redeem(&s.vault.balance(&d), &d, &d, &d);
+    }
+    s.env.ledger().set_sequence_number(201);
+    loan_call(&s, "set_default", loan_id.unwrap(), None);
+    (Usage::of_last_call(&s.env), s.minter.pending_yield())
+}
+
+#[test]
+fn an_expense_needs_the_same_footprint_whatever_it_takes_of_the_held_yield() {
+    // 3 days into epoch 1, 270 is held: the 265 takes part of it.
+    let (part, held) = expense_usage(YIELD_EPOCH + 3 * DAY);
+    assert_eq!(held, 5 * UNIT);
+    // A day later 260 is: the 265 takes all of it.
+    let (all, held) = expense_usage(YIELD_EPOCH + 4 * DAY);
+    assert_eq!(held, 0);
+    // Once it has all vested, none is held.
+    let (none, _) = expense_usage(2 * YIELD_EPOCH + 1);
+    for (simulated, applied) in [(&part, &all), (&all, &part), (&part, &none), (&none, &part)] {
+        assert_within_simulation(simulated, applied);
+    }
+}
+
+#[test]
+fn a_default_needs_the_same_footprint_whatever_it_takes_of_the_held_yield() {
+    // With `d`'s 200 the vault and the vested 150 make 1_350: the loan
+    // takes part of the 150 held.
+    let (part, held) = default_usage(false);
+    assert!(0 < held && held < 150 * UNIT, "{held}");
+    // Without, 1_150: the loan takes all of it.
+    let (all, held) = default_usage(true);
+    assert_eq!(held, 0);
+    assert_within_simulation(&part, &all);
+    assert_within_simulation(&all, &part);
 }

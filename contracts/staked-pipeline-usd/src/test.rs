@@ -41,7 +41,9 @@ impl FungibleToken for PLUsdMock {
 }
 
 /// Stands in for the minter's `release_yield`: moves into the vault the
-/// PLUSD `vest` marked as vested yield, and counts the calls. Other PLUSD it
+/// PLUSD `vest` marked as vested yield, and counts the calls. Its
+/// `release_for_carve_out` also moves what `hold` marked for it (how much of
+/// the held yield a carve-out takes is the minter's to test). Other PLUSD it
 /// holds (e.g. from `pull`) stays put.
 #[contract]
 pub struct MockMinter;
@@ -91,6 +93,37 @@ impl MockMinter {
             .instance()
             .get(&symbol_short!("calls"))
             .unwrap_or(0)
+    }
+
+    /// Marks `amount` of the PLUSD this contract holds as yield not vested,
+    /// for the next `release_for_carve_out` to move.
+    pub fn hold(e: &Env, amount: i128) {
+        let store = e.storage().instance();
+        let held: i128 = store.get(&symbol_short!("held")).unwrap_or(0);
+        store.set(&symbol_short!("held"), &(held + amount));
+    }
+
+    /// Moves the vested yield and what `hold` marked. Ignores `set_paused`,
+    /// as the minter's works while paused. Records `amount`.
+    pub fn release_for_carve_out(e: &Env, caller: Address, amount: i128) -> i128 {
+        let store = e.storage().instance();
+        let plusd: Address = store.get(&symbol_short!("plusd")).unwrap();
+        let vault: Address = store.get(&symbol_short!("vault")).unwrap();
+        assert_eq!(caller, vault);
+        caller.require_auth();
+        store.set(&symbol_short!("carve"), &amount);
+
+        let due: i128 = store.get(&symbol_short!("due")).unwrap_or(0);
+        let held: i128 = store.get(&symbol_short!("held")).unwrap_or(0);
+        store.set(&symbol_short!("due"), &0i128);
+        store.set(&symbol_short!("held"), &0i128);
+        TokenClient::new(e, &plusd).transfer(&e.current_contract_address(), &vault, &(due + held));
+        due + held
+    }
+
+    /// The `amount` of the last `release_for_carve_out`.
+    pub fn carve_requested(e: &Env) -> Option<i128> {
+        e.storage().instance().get(&symbol_short!("carve"))
     }
 }
 
@@ -462,10 +495,51 @@ fn carve_out_with_no_shares_moves_nothing() {
     r.pl_usd.transfer(&r.funder, &r.vault.address, &(3 * UNIT));
     assert_eq!(r.vault.total_supply(), 0);
 
+    // Nor is the minter asked to release: with nobody to own it, the
+    // yield it holds would go to whoever stakes next.
+    hold(&r, 5 * UNIT);
     assert_eq!(r.vault.carve_out(&r.loan_registry, &7, &(25 * UNIT)), 0);
     assert_eq!(r.pl_usd.balance(&r.pocket.address), 0);
     assert_eq!(r.vault.total_assets(), 3 * UNIT);
     assert_eq!(r.pocket.opened(), Some((7, 0, 100, 0)));
+    let minter = MockMinterClient::new(&r.e, &r.minter);
+    assert_eq!(minter.carve_requested(), None);
+    assert_eq!(r.pl_usd.balance(&r.minter), 5 * UNIT);
+}
+
+/// The minter is asked for the carve-out's `amount` before the vault
+/// moves anything: the 14 is more than the 10 staked, and all of it moves.
+#[test]
+fn carve_out_moves_what_the_minter_releases_for_it() {
+    let r = setup_reported();
+    staker(&r, 10 * UNIT);
+    vest(&r, 2 * UNIT);
+    hold(&r, 3 * UNIT);
+
+    let moved = r.vault.carve_out(&r.loan_registry, &7, &(14 * UNIT));
+
+    let minter = MockMinterClient::new(&r.e, &r.minter);
+    assert_eq!(minter.carve_requested(), Some(14 * UNIT));
+    assert_eq!(moved, 14 * UNIT);
+    assert_eq!(r.pl_usd.balance(&r.pocket.address), 14 * UNIT);
+    assert_eq!(r.vault.total_assets(), UNIT);
+    assert_eq!(r.pl_usd.balance(&r.minter), 0);
+}
+
+#[test]
+fn carve_out_has_the_yield_released_with_the_minter_paused() {
+    let r = setup_reported();
+    staker(&r, 10 * UNIT);
+    vest(&r, 2 * UNIT);
+    hold(&r, 5 * UNIT);
+    MockMinterClient::new(&r.e, &r.minter).set_paused(&true);
+
+    let moved = r.vault.carve_out(&r.loan_registry, &7, &(25 * UNIT));
+
+    assert_eq!(moved, 17 * UNIT);
+    assert_eq!(r.pl_usd.balance(&r.pocket.address), 17 * UNIT);
+    assert_eq!(r.vault.total_assets(), 0);
+    assert_eq!(r.pl_usd.balance(&r.minter), 0);
 }
 
 #[test]
@@ -500,7 +574,8 @@ fn share_balances_are_frozen_for_the_rest_of_the_carve_out_ledger() {
         r.vault.try_deposit(&UNIT, &other, &other, &other).err(),
         frozen
     );
-    // Another loan can still default in the same ledger.
+    // Another loan can still default in the same ledger, with the minter
+    // paused.
     r.vault.carve_out(&r.loan_registry, &8, &UNIT);
 
     minter.set_paused(&false);
@@ -656,6 +731,12 @@ fn set_reporters_requires_owner_auth() {
 fn vest(r: &Reported, amount: i128) {
     r.pl_usd.transfer(&r.funder, &r.minter, &amount);
     MockMinterClient::new(&r.e, &r.minter).vest(&amount);
+}
+
+/// Gives the minter `amount` of PLUSD held for the vault, not vested yet.
+fn hold(r: &Reported, amount: i128) {
+    r.pl_usd.transfer(&r.funder, &r.minter, &amount);
+    MockMinterClient::new(&r.e, &r.minter).hold(&amount);
 }
 
 /// `actual` is `expected` rounded down by at most one unit (the vault's

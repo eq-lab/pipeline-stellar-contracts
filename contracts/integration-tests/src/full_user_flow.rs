@@ -517,12 +517,27 @@ fn vault_entries_and_exits_wait_for_a_paused_minter() {
 const RELEASE_LEDGER: u32 = 100;
 
 /// What the host recorded for one call: the entries in its footprint, those
-/// it wrote (a write of an unchanged value counts), and its event bytes.
+/// it wrote (a write of an unchanged value counts), the bytes it wrote, and
+/// its event bytes.
 #[derive(Debug)]
-struct Usage {
+pub(crate) struct Usage {
     entries: u32,
     written: u32,
+    write_bytes: u32,
     event_bytes: u32,
+}
+
+impl Usage {
+    /// What the last call made through `env` used.
+    pub(crate) fn of_last_call(env: &Env) -> Self {
+        let used = env.cost_estimate().resources();
+        Usage {
+            entries: used.memory_read_entries + used.disk_read_entries,
+            written: used.write_entries,
+            write_bytes: used.write_bytes,
+            event_bytes: used.contract_events_size_bytes,
+        }
+    }
 }
 
 /// What an LP's redeem of half its shares uses at ledger `seq` and time
@@ -542,18 +557,14 @@ fn redeem_usage(release_at: Option<u64>, seq: u32, now: u64) -> Usage {
     s.env.ledger().set_sequence_number(seq);
     s.env.ledger().set_timestamp(now);
     s.s_plusd.redeem(&(shares / 2), &lp, &lp, &lp);
-    let used = s.env.cost_estimate().resources();
-    Usage {
-        entries: used.memory_read_entries + used.disk_read_entries,
-        written: used.write_entries,
-        event_bytes: used.contract_events_size_bytes,
-    }
+    Usage::of_last_call(&s.env)
 }
 
-fn assert_within_simulation(simulated: &Usage, applied: &Usage) {
+pub(crate) fn assert_within_simulation(simulated: &Usage, applied: &Usage) {
     assert!(
         applied.entries <= simulated.entries
             && applied.written <= simulated.written
+            && applied.write_bytes <= simulated.write_bytes
             && applied.event_bytes <= simulated.event_bytes,
         "applied {applied:?} exceeds the simulated {simulated:?}"
     );
