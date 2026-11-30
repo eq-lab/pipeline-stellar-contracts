@@ -18,14 +18,18 @@ const LOAN: u32 = 3;
 /// the claim maths reads in PLUSD.
 const VAULT_DECIMALS_OFFSET: u32 = 0;
 
-/// The minter as the vault sees it: every vault entry and exit asks it to
-/// release the vested yield, and here there is none.
+/// The minter as the vault sees it: every vault entry and exit, and every
+/// carve-out, asks it to release the yield it holds, and here there is none.
 #[contract]
 pub struct MockMinter;
 
 #[contractimpl]
 impl MockMinter {
     pub fn release_yield() -> i128 {
+        0
+    }
+
+    pub fn release_for_carve_out(_caller: Address, _amount: i128) -> i128 {
         0
     }
 }

@@ -219,6 +219,8 @@ pub fn yield_schedule(e: &Env) -> YieldSchedule {
             accruing: 0,
             vesting: 0,
             released: 0,
+            accruing_booked: 0,
+            vesting_booked: 0,
         })
 }
 pub fn set_yield_schedule(e: &Env, v: &YieldSchedule) {

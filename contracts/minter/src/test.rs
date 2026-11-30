@@ -1862,6 +1862,8 @@ fn yield_booked_in_an_epoch_vests_over_the_next() {
             accruing: 900,
             vesting: 900,
             released: 450,
+            accruing_booked: 900,
+            vesting_booked: 900,
         }
     );
 
@@ -1950,7 +1952,7 @@ fn new_shares_are_priced_after_the_vested_yield() {
 }
 
 #[test]
-fn reverse_repay_mid_vesting_pulls_back_only_what_was_released() {
+fn reverse_repay_mid_vesting_burns_what_was_not_released() {
     let s = setup();
     let loan_id = loan_ready_to_repay(&s);
     let vault_before = s.plusd.balance(&s.vault_addr);
@@ -1982,11 +1984,12 @@ fn reverse_repay_mid_vesting_pulls_back_only_what_was_released() {
         ],
     );
 
-    // The 25M of the interest in the vault is pulled back, the other 25M is
-    // burned from the minter; the income keeps vesting.
-    assert_eq!(s.plusd.balance(&s.vault_addr), vault_before + 5_000_000);
-    assert_eq!(s.minter.pending_yield(), 5_000_000);
-    assert_eq!(s.plusd.balance(&s.minter.address), 5_000_000);
+    // The 25M of the interest not released is burned from the minter. The
+    // 25M in the vault is taken back as a loss: from the 5M of the income
+    // still held first (see `absorb`), then 20M from the vault.
+    assert_eq!(s.plusd.balance(&s.vault_addr), vault_before + 10_000_000);
+    assert_eq!(s.minter.pending_yield(), 0);
+    assert_eq!(s.plusd.balance(&s.minter.address), 0);
     assert_eq!(s.minter.unabsorbed_total(), 0);
     at_epoch(&s, epoch + 2, 0);
     s.minter.release_yield();
@@ -2018,13 +2021,15 @@ fn cancel_yield_takes_back_a_mistaken_income() {
         err(MinterError::ExceedsBookedYield)
     );
 
-    // Halfway through vesting: 350 of the 700 is in the vault and is burned,
-    // the other 350 is burned from the minter. The 300 keeps vesting.
+    // Halfway through vesting: the 350 of the 700 not released is burned
+    // from the minter. The 350 in the vault is taken back as a loss: from
+    // the 150 of the 300 still held first (see `absorb`), then 200 from the
+    // vault.
     at_epoch(&s, 1, YIELD_EPOCH / 2);
     ops(&s, "cancel_yield", args(700, 0, 3));
-    assert_eq!(s.plusd.balance(&s.vault_addr), 150);
-    assert_eq!(s.minter.pending_yield(), 150);
-    assert_eq!(s.plusd.balance(&s.minter.address), 150);
+    assert_eq!(s.plusd.balance(&s.vault_addr), 300);
+    assert_eq!(s.minter.pending_yield(), 0);
+    assert_eq!(s.plusd.balance(&s.minter.address), 0);
     // Cash is left to `record_correction`.
     assert_eq!(s.minter.bank_cash(), 1_000);
 
@@ -2032,6 +2037,314 @@ fn cancel_yield_takes_back_a_mistaken_income() {
     at_epoch(&s, 3, 0);
     ops(&s, "cancel_yield", args(300, 0, 4));
     assert_eq!(s.plusd.balance(&s.vault_addr), 0);
+    assert_eq!(s.minter.pending_yield(), 0);
+    assert_eq!(s.plusd.balance(&s.minter.address), 0);
+    assert_eq!(s.minter.unabsorbed_total(), 0);
+}
+
+// ################## HELD YIELD TAKES LOSSES ##################
+// Certora's pending-yield finding: the yield held here for the vault is the
+// share holders' too. A loss takes it before the vault's PLUSD (see
+// `release_for_loss`); a carve-out takes the same share of it as of the
+// vault (see `release_for_carve_out`).
+
+fn expense(s: &Setup, amount: i128, ref_n: u8) {
+    let e = &s.env;
+    ops(
+        s,
+        "record_expense",
+        vec![
+            e,
+            amount.into_val(e),
+            0u64.into_val(e),
+            h(e, ref_n).into_val(e),
+        ],
+    );
+}
+
+fn correct_vault_mint(s: &Setup, amount: i128, ref_n: u8) {
+    let e = &s.env;
+    ops(
+        s,
+        "correct_vault_mint",
+        vec![e, amount.into_val(e), h(e, ref_n).into_val(e)],
+    );
+}
+
+fn cancel_yield_args(s: &Setup, amount: i128, epoch: u64, ref_n: u8) -> Vec<Val> {
+    let e = &s.env;
+    vec![
+        e,
+        amount.into_val(e),
+        epoch.into_val(e),
+        h(e, ref_n).into_val(e),
+    ]
+}
+
+/// 1_000 staked, and 300 of income booked on day 10 of epoch 0: it vests
+/// over epoch 1.
+fn staked_with_held_yield(s: &Setup) {
+    wire_in_lp(s, 1_000, 1);
+    s.env.ledger().set_timestamp(10 * DAY);
+    s.minter
+        .record_income(&s.mint_caller, &300, &0, &h(&s.env, 2));
+}
+
+#[test]
+fn a_loss_the_held_yield_covers_leaves_the_vault_alone() {
+    let s = setup();
+    staked_with_held_yield(&s);
+    // 3 days into epoch 1: 30 vested, 270 held. The 100 comes out of the
+    // 270.
+    at_epoch(&s, 1, 3 * DAY);
+    expense(&s, 100, 3);
+
+    assert_eq!(s.plusd.balance(&s.vault_addr), 1_030);
+    assert_eq!(s.minter.pending_yield(), 170);
+    assert_eq!(s.minter.unabsorbed_total(), 0);
+    // The 300 shrunk to 188 (by 100 / 270): 18 of it counts as vested, and
+    // the 170 left vests over the other 27 days.
+    assert_eq!(
+        s.minter.yield_schedule(),
+        YieldSchedule {
+            epoch: 1,
+            accruing: 0,
+            vesting: 188,
+            released: 18,
+            accruing_booked: 0,
+            vesting_booked: 300,
+        }
+    );
+    at_epoch(&s, 1, 33 * DAY / 2);
+    assert_eq!(s.minter.release_yield(), 85);
+    at_epoch(&s, 2, 0);
+    assert_eq!(s.minter.release_yield(), 85);
+    assert_eq!(s.plusd.balance(&s.vault_addr), 1_200);
+}
+
+/// Certora's case 2: without the 270 held, 170 of the loss would have been
+/// unabsorbed while the 270 went on vesting.
+#[test]
+fn a_loss_beyond_the_held_yield_takes_the_rest_from_the_vault() {
+    let s = setup();
+    staked_with_held_yield(&s);
+    at_epoch(&s, 1, 3 * DAY);
+    expense(&s, 1_200, 3);
+
+    assert_eq!(s.plusd.balance(&s.vault_addr), 100);
+    assert_eq!(s.minter.unabsorbed_total(), 0);
+    assert_eq!(s.minter.pending_yield(), 0);
+    assert_eq!(s.plusd.balance(&s.minter.address), 0);
+    assert_eq!(
+        s.minter.yield_schedule(),
+        YieldSchedule {
+            epoch: 1,
+            accruing: 0,
+            vesting: 0,
+            released: 0,
+            accruing_booked: 0,
+            vesting_booked: 300,
+        }
+    );
+    at_epoch(&s, 3, 0);
+    assert_eq!(s.minter.release_yield(), 0);
+}
+
+#[test]
+fn a_loss_beyond_the_vault_and_its_yield_falls_to_the_pockets_then_unabsorbed() {
+    let s = setup();
+    staked_with_held_yield(&s);
+    s.pocket.set_coverable(&30);
+
+    // Still epoch 0, nothing vested: 300 + 1_000 pulled, 30 from the
+    // pockets, 70 unabsorbed.
+    correct_vault_mint(&s, 1_400, 3);
+
+    assert_eq!(s.plusd.balance(&s.vault_addr), 0);
+    assert_eq!(s.minter.pending_yield(), 0);
+    assert_eq!(s.minter.unabsorbed_total(), 70);
+}
+
+#[test]
+fn a_loss_shrinks_every_booking_held_by_the_same_share() {
+    let s = setup();
+    staked_with_held_yield(&s);
+    // 100 booked in epoch 1 (after releasing the 30 vested): 370 held.
+    at_epoch(&s, 1, 3 * DAY);
+    s.minter
+        .record_income(&s.mint_caller, &100, &0, &h(&s.env, 3));
+    expense(&s, 185, 4);
+
+    // Half of each is left: 150 vesting (15 of it vested), 50 accruing.
+    assert_eq!(
+        s.minter.yield_schedule(),
+        YieldSchedule {
+            epoch: 1,
+            accruing: 50,
+            vesting: 150,
+            released: 15,
+            accruing_booked: 100,
+            vesting_booked: 300,
+        }
+    );
+    assert_eq!(s.plusd.balance(&s.vault_addr), 1_030);
+    at_epoch(&s, 2, 0);
+    assert_eq!(s.minter.release_yield(), 135);
+    at_epoch(&s, 3, 0);
+    assert_eq!(s.minter.release_yield(), 50);
+    assert_eq!(s.plusd.balance(&s.vault_addr), 1_215);
+}
+
+/// Half of a booking taken back after a loss took half of each: half of
+/// what the loss left of it (25) is burned, and the 25 the loss took of it
+/// is taken again, from all the yield still held.
+#[test]
+fn cancel_yield_after_a_loss_burns_its_share_of_what_the_loss_left() {
+    let s = setup();
+    staked_with_held_yield(&s);
+    at_epoch(&s, 1, 3 * DAY);
+    s.minter
+        .record_income(&s.mint_caller, &100, &0, &h(&s.env, 3));
+    expense(&s, 185, 4);
+
+    ops(&s, "cancel_yield", cancel_yield_args(&s, 50, 1, 5));
+
+    // 25 + 135 held, less the 25 absorbed: each shrunk by 135 / 160.
+    assert_eq!(
+        s.minter.yield_schedule(),
+        YieldSchedule {
+            epoch: 1,
+            accruing: 21,
+            vesting: 126,
+            released: 12,
+            accruing_booked: 50,
+            vesting_booked: 300,
+        }
+    );
+    assert_eq!(s.minter.pending_yield(), 135);
+    assert_eq!(s.plusd.balance(&s.vault_addr), 1_030);
+}
+
+#[test]
+fn release_for_carve_out_releases_the_carve_outs_share_of_the_held_yield() {
+    let s = setup();
+    staked_with_held_yield(&s);
+    at_epoch(&s, 1, YIELD_EPOCH / 2);
+    // Only sPLUSD may ask.
+    assert_eq!(
+        s.minter
+            .try_release_for_carve_out(&s.registry.address, &920)
+            .err(),
+        err(MinterError::Unauthorized)
+    );
+
+    // 920 is four fifths of the 1_000 and the 150 vested: 120 of the 150
+    // held goes in with the 150.
+    assert_eq!(s.minter.release_for_carve_out(&s.vault_addr, &920), 270);
+    assert_eq!(s.plusd.balance(&s.vault_addr), 1_270);
+    assert_eq!(s.minter.pending_yield(), 30);
+
+    // All of the vault takes all of it, paused or not.
+    ops(&s, "pause", vec![&s.env, s.ops.clone().into_val(&s.env)]);
+    assert_eq!(s.minter.release_for_carve_out(&s.vault_addr, &1_270), 30);
+    assert_eq!(s.plusd.balance(&s.vault_addr), 1_300);
+    assert_eq!(s.minter.pending_yield(), 0);
+}
+
+/// A mistaken income a loss took, then cancelled: what it covered of the
+/// loss comes back on the vault, and past it is unabsorbed.
+#[test]
+fn cancel_yield_after_a_loss_took_the_yield_takes_it_from_the_vault() {
+    let s = setup();
+    wire_in_lp(&s, 1_000, 1);
+    s.minter
+        .record_income(&s.mint_caller, &700, &0, &h(&s.env, 2));
+    // The 700 takes 700 of the 1_200, the vault the other 500.
+    correct_vault_mint(&s, 1_200, 3);
+    assert_eq!(s.plusd.balance(&s.vault_addr), 500);
+    assert_eq!(s.minter.pending_yield(), 0);
+
+    // Without the 700, the 1_000 staked leaves 200 of the loss unabsorbed.
+    ops(&s, "cancel_yield", cancel_yield_args(&s, 700, 0, 4));
+    assert_eq!(s.plusd.balance(&s.vault_addr), 0);
+    assert_eq!(s.minter.unabsorbed_total(), 200);
+    // Nothing more was booked in epoch 0.
+    assert_eq!(
+        ops_err(&s, "cancel_yield", cancel_yield_args(&s, 1, 0, 5)),
+        err(MinterError::ExceedsBookedYield)
+    );
+}
+
+/// As above, with real yield booked in the same epoch after the loss.
+#[test]
+fn cancel_yield_after_a_loss_with_later_yield_booked_in_the_epoch() {
+    let s = setup();
+    wire_in_lp(&s, 1_000, 1);
+    s.env.ledger().set_timestamp(10 * DAY);
+    s.minter
+        .record_income(&s.mint_caller, &300, &0, &h(&s.env, 2));
+    s.env.ledger().set_timestamp(20 * DAY);
+    correct_vault_mint(&s, 1_200, 3);
+    assert_eq!(s.plusd.balance(&s.vault_addr), 100);
+    // A real 200, booked after the loss: it vests over epoch 1 with what
+    // the loss left of the 300 (nothing).
+    s.env.ledger().set_timestamp(25 * DAY);
+    s.minter
+        .record_income(&s.mint_caller, &200, &0, &h(&s.env, 4));
+
+    // Half way through epoch 1 the 300 turns out a mistake. Every amount
+    // booked in epoch 0 counts as having lost the same share: 60 of the 100
+    // held is burned, and the other 240 is absorbed, the last 40 held first.
+    at_epoch(&s, 1, YIELD_EPOCH / 2);
+    ops(&s, "cancel_yield", cancel_yield_args(&s, 300, 0, 5));
+
+    // Either way the real 1_000 and 200 took the 1_200 loss in full.
+    assert_eq!(s.plusd.balance(&s.vault_addr), 0);
+    assert_eq!(s.minter.pending_yield(), 0);
+    assert_eq!(s.plusd.balance(&s.minter.address), 0);
+    assert_eq!(s.minter.unabsorbed_total(), 0);
+    // Only the real 200 is left to take back from epoch 0.
+    assert_eq!(
+        ops_err(&s, "cancel_yield", cancel_yield_args(&s, 201, 0, 6)),
+        err(MinterError::ExceedsBookedYield)
+    );
+}
+
+/// A reversal after a loss took part of the interest: the interest never
+/// was, so the part of the loss it took falls on the vault.
+#[test]
+fn reverse_repay_after_a_loss_took_part_of_its_interest() {
+    let s = setup();
+    let loan_id = loan_ready_to_repay(&s);
+    // Bank cash for the expense and the reversal both.
+    wire_in_lp(&s, 30_000_000, 6);
+    let vault_before = s.plusd.balance(&s.vault_addr);
+    let repayment_id = s.minter.repay(
+        &s.mint_caller,
+        &loan_id,
+        &repayment_without_fees(),
+        &0,
+        &h(&s.env, 3),
+        &0,
+    );
+    // 30M of the 50M of interest held takes a 30M loss.
+    expense(&s, 30_000_000, 4);
+    assert_eq!(s.plusd.balance(&s.vault_addr), vault_before);
+    assert_eq!(s.minter.pending_yield(), 20_000_000);
+
+    ops(
+        &s,
+        "reverse_repay",
+        vec![
+            &s.env,
+            loan_id.into_val(&s.env),
+            repayment_id.into_val(&s.env),
+            h(&s.env, 5).into_val(&s.env),
+        ],
+    );
+
+    // The 20M held is burned; the 30M the loss took comes from the vault.
+    assert_eq!(s.plusd.balance(&s.vault_addr), vault_before - 30_000_000);
     assert_eq!(s.minter.pending_yield(), 0);
     assert_eq!(s.plusd.balance(&s.minter.address), 0);
     assert_eq!(s.minter.unabsorbed_total(), 0);
@@ -2076,17 +2389,23 @@ fn owner_calls_release_due_yield_inside_the_manager() {
             vec![e, wire_id.into_val(e), lp.into_val(e)],
         ),
     ];
+    let vault = || s.plusd.balance(&s.vault_addr);
     for (i, (function, args)) in calls.into_iter().enumerate() {
         at_epoch(&s, 1, (i as u64 + 1) * 3 * DAY);
-        assert_eq!(s.minter.releasable_yield(), 300);
+        let due = s.minter.releasable_yield();
+        assert!(due > 0, "{function}");
+        let before = vault();
         ops(&s, function, args);
-        assert_eq!(s.minter.releasable_yield(), 0);
+        assert_eq!(s.minter.releasable_yield(), 0, "{function}");
+        // Each loss came out of the yield still held: the vault gained what
+        // vested, and lost nothing.
+        assert!(vault() >= before + due, "{function}");
     }
 
-    // 1_000 + 4 × 300 released, - 40 - 50 - 50 absorbed, + 100 staked.
-    assert_eq!(s.plusd.balance(&s.vault_addr), 2_160);
-    assert_eq!(s.minter.pending_yield(), 1_800);
-    assert_eq!(s.plusd.balance(&s.minter.address), 1_800);
+    // 1_000 + 3_000 of yield, - 40 - 50 - 50 absorbed, + 100 staked.
+    assert_eq!(vault(), 2_268);
+    assert_eq!(s.minter.pending_yield(), 1_692);
+    assert_eq!(s.plusd.balance(&s.minter.address), 1_692);
 }
 
 // ################## VIEWS / PAUSE ##################

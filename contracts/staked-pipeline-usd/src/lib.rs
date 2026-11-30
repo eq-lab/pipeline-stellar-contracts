@@ -54,10 +54,13 @@ impl StakedPipelineUSD {
     /// they are exactly the holders at the moment of the carve-out: whoever
     /// exited earlier in the ledger took pre-carve NAV and is out of the
     /// snapshot. The snapshot supply is passed to the pocket rather than read
-    /// back by it (Soroban forbids re-entry). With no shares outstanding it
-    /// moves nothing: the pocket would have nobody to release to, and the
-    /// loan is repaid like a live one (see the minter's `repay`). Works while
-    /// paused. Returns what was moved.
+    /// back by it (Soroban forbids re-entry). The minter first moves in the
+    /// vested yield it holds for the share holders, and the carve-out's
+    /// share of the rest, so the pocket takes that too: see
+    /// `release_for_carve_out`. With no shares outstanding it moves nothing
+    /// (and has nothing released): the pocket would have nobody to release
+    /// to, and the loan is repaid like a live one (see the minter's
+    /// `repay`). Works while paused. Returns what was moved.
     pub fn carve_out(e: &Env, caller: Address, loan_id: u32, amount: i128) -> i128 {
         let reporters = store::reporters(e);
         Self::require_reporter(e, &caller, &reporters.loan_registry);
@@ -65,6 +68,7 @@ impl StakedPipelineUSD {
 
         let supply_at_snapshot = Base::total_supply(e);
         let moved = if supply_at_snapshot > 0 {
+            Self::release_for_carve_out(e, &reporters.minter, amount);
             Self::send_assets(e, &reporters.pocket, amount)
         } else {
             0
@@ -169,6 +173,26 @@ impl StakedPipelineUSD {
         if *operator != minter {
             e.invoke_contract::<i128>(&minter, &Symbol::new(e, "release_yield"), vec![e]);
         }
+    }
+
+    /// Has the minter move into the vault, before a carve-out of `amount`,
+    /// the vested yield it holds for the share holders and the share of the
+    /// rest the carve-out takes of the vault (all of it if it takes the
+    /// whole vault). Without it, a default larger than the vault would leave
+    /// that yield vesting to the share holders after the default while the
+    /// shortfall fell on PLUSD outside the vault. Unlike
+    /// `release_vested_yield`, works while the minter is paused, as the
+    /// carve-out does.
+    fn release_for_carve_out(e: &Env, minter: &Address, amount: i128) {
+        e.invoke_contract::<i128>(
+            minter,
+            &Symbol::new(e, "release_for_carve_out"),
+            vec![
+                e,
+                e.current_contract_address().into_val(e),
+                amount.into_val(e),
+            ],
+        );
     }
 
     /// Whether any shares exist. With none, whatever the vault holds (yield
