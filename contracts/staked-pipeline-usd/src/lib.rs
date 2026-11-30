@@ -1,7 +1,6 @@
 #![no_std]
 use soroban_sdk::{
-    contract, contractimpl, panic_with_error, token::TokenClient, vec, Address, BytesN, Env,
-    IntoVal, MuxedAddress, String, Symbol,
+    contract, contractimpl, panic_with_error, Address, BytesN, Env, MuxedAddress, String,
 };
 use stellar_access::ownable::{self as ownable, Ownable};
 use stellar_contract_utils::{
@@ -19,11 +18,13 @@ use stellar_tokens::{
 
 mod error;
 mod event;
+mod external;
 mod storage;
 
 pub use error::StakedPlusdError;
 pub use storage::Reporters;
 
+use external as ext;
 use storage as store;
 
 #[contract]
@@ -75,16 +76,13 @@ impl StakedPipelineUSD {
         };
         let snapshot_ledger = e.ledger().sequence();
         store::add_carve_out(e, snapshot_ledger);
-        e.invoke_contract::<()>(
+        ext::pocket_open(
+            e,
             &reporters.pocket,
-            &Symbol::new(e, "open"),
-            vec![
-                e,
-                loan_id.into_val(e),
-                moved.into_val(e),
-                snapshot_ledger.into_val(e),
-                supply_at_snapshot.into_val(e),
-            ],
+            loan_id,
+            moved,
+            snapshot_ledger,
+            supply_at_snapshot,
         );
 
         event::CarvedOut {
@@ -97,8 +95,8 @@ impl StakedPipelineUSD {
         moved
     }
 
-    /// Moves up to `amount` of the vault's PLUSD to the minter, which burns
-    /// it (a loss absorbed by every share holder). Works while paused.
+    /// Moves up to `amount` of the PLUSD the vault holds to the minter, which
+    /// burns it (a loss absorbed by every share holder). Works while paused.
     /// Returns what was moved.
     pub fn pull(e: &Env, caller: Address, amount: i128) -> i128 {
         let reporters = store::reporters(e);
@@ -127,6 +125,31 @@ impl StakedPipelineUSD {
             pocket,
         }
         .publish(e);
+    }
+
+    // ################## BOUNDED MINT ##################
+
+    /// `mint` with a cap on the PLUSD it takes (ERC-5143's `mint` with
+    /// `maxAmount`), and the way to mint from a wallet: `from` pays
+    /// `max_assets`, an amount the signer chose, and the vault sends back
+    /// what it is above the cost of `shares`, priced as `mint` prices them.
+    /// A signed `mint` names the cost found at simulation instead, which
+    /// vesting yield has raised by the time it applies. Through an
+    /// operator, the operator's PLUSD allowance from `from` goes down by
+    /// all of `max_assets`. Returns the PLUSD the shares cost.
+    ///
+    /// Fails with `MaxAssetsExceeded` if that cost is above `max_assets`,
+    /// and as `mint` does otherwise.
+    #[when_not_paused]
+    pub fn mint_with_max(
+        e: &Env,
+        shares: i128,
+        max_assets: i128,
+        receiver: Address,
+        from: Address,
+        operator: Address,
+    ) -> i128 {
+        Self::mint_shares(e, shares, Some(max_assets), &receiver, &from, &operator)
     }
 
     // ################## VIEWS ##################
@@ -171,7 +194,7 @@ impl StakedPipelineUSD {
     fn release_vested_yield(e: &Env, operator: &Address) {
         let minter = store::reporters(e).minter;
         if *operator != minter {
-            e.invoke_contract::<i128>(&minter, &Symbol::new(e, "release_yield"), vec![e]);
+            ext::minter_release_yield(e, &minter);
         }
     }
 
@@ -184,35 +207,56 @@ impl StakedPipelineUSD {
     /// `release_vested_yield`, works while the minter is paused, as the
     /// carve-out does.
     fn release_for_carve_out(e: &Env, minter: &Address, amount: i128) {
-        e.invoke_contract::<i128>(
-            minter,
-            &Symbol::new(e, "release_for_carve_out"),
-            vec![
-                e,
-                e.current_contract_address().into_val(e),
-                amount.into_val(e),
-            ],
-        );
+        ext::minter_release_for_carve_out(e, minter, amount);
     }
 
-    /// Whether any shares exist. With none, whatever the vault holds (yield
-    /// that vested in after the last exit, rounding dust, PLUSD a carve-out
-    /// left) has no owner. OZ's pricing would hand it to the virtual shares,
-    /// where nobody could ever claim it, and inflate the share price for
-    /// every later deposit. Instead `to_shares` and `to_assets` price at
-    /// 10^offset shares per PLUSD unit, and the next depositor takes it.
-    fn has_shares(e: &Env) -> bool {
-        Base::total_supply(e) > 0
+    /// `mint` (`max_assets` `None`: `from` pays the cost) and
+    /// `mint_with_max` (`from` pays `max_assets`, and the rest is sent back):
+    /// mints `shares` to `receiver` for the PLUSD they cost after the
+    /// release. Returns that cost.
+    fn mint_shares(
+        e: &Env,
+        shares: i128,
+        max_assets: Option<i128>,
+        receiver: &Address,
+        from: &Address,
+        operator: &Address,
+    ) -> i128 {
+        extend_instance(e);
+        operator.require_auth();
+        if shares > Self::max_mint(e, receiver.clone()) {
+            panic_with_error!(e, VaultTokenError::VaultExceededMaxMint);
+        }
+        Self::tracked(e, receiver, None, || {
+            Self::release_vested_yield(e, operator);
+            let assets = Self::to_assets(e, shares, ext::plusd_held(e), Rounding::Ceil);
+            let paid = max_assets.unwrap_or(assets);
+            if assets > paid {
+                panic_with_error!(e, StakedPlusdError::MaxAssetsExceeded);
+            }
+            Self::enter(e, paid, assets, shares, receiver, from, operator);
+            if max_assets.is_some() {
+                // Sent even when it is 0, so the transaction touches the same
+                // keys and emits the same events whatever the cost turns out
+                // to be when it applies: it may touch only the keys its
+                // simulation found, and its fee was set from that.
+                ext::plusd_send(e, from, paid - assets);
+            }
+            assets
+        })
     }
 
     /// OZ 0.7.1's `Vault::deposit` and `Vault::mint` after the price is set:
-    /// takes `assets` from `from` and mints `shares` to `receiver`. This
-    /// contract's `deposit` and `mint` can't call OZ's: those price with
-    /// `Vault::preview_*` and would skip this contract's `preview_*`. The
-    /// caller has authorized `operator` and checked `max_deposit` or
-    /// `max_mint`. Refuses to mint zero shares.
+    /// takes `paid` from `from`, mints `shares` to `receiver`, and emits the
+    /// deposit of `assets` for them. `paid` is `assets` except in
+    /// `mint_with_max`, which sends the rest back itself. This contract's
+    /// `deposit` and `mint` can't call OZ's: those price with
+    /// `Vault::preview_*` and would skip this contract's pricing. The caller
+    /// has authorized `operator` and checked `max_deposit` or `max_mint`.
+    /// Refuses to mint zero shares.
     fn enter(
         e: &Env,
+        paid: i128,
         assets: i128,
         shares: i128,
         receiver: &Address,
@@ -222,34 +266,58 @@ impl StakedPipelineUSD {
         if shares == 0 {
             panic_with_error!(e, StakedPlusdError::ZeroShares);
         }
-        Vault::deposit_internal(e, receiver, assets, shares, from, operator);
+        Vault::deposit_internal(e, receiver, paid, shares, from, operator);
         emit_deposit(e, operator, from, receiver, assets, shares);
     }
 
-    /// OZ's `Vault::convert_to_shares_with_rounding`, except with no shares
-    /// outstanding: then 10^offset shares per PLUSD unit (see `has_shares`).
-    /// Same errors as OZ's in both cases.
-    fn to_shares(e: &Env, assets: i128, rounding: Rounding) -> i128 {
-        if Self::has_shares(e) {
-            return Vault::convert_to_shares_with_rounding(e, assets, rounding);
-        }
+    /// The shares `assets` PLUSD buys with the vault priced at `vault_assets`
+    /// (see `price`): OZ's `Vault::convert_to_shares_with_rounding` with the
+    /// vault's PLUSD passed in. Same errors as OZ's.
+    fn to_shares(e: &Env, assets: i128, vault_assets: i128, rounding: Rounding) -> i128 {
         if assets < 0 {
             panic_with_error!(e, VaultTokenError::VaultInvalidAssetsAmount);
         }
-        mul_div_with_rounding(e, assets, Self::virtual_shares(e), 1, rounding)
+        let (supply, plusd) = Self::price(e, vault_assets);
+        mul_div_with_rounding(e, assets, supply, plusd, rounding)
     }
 
     /// The inverse of `to_shares`: OZ's
-    /// `Vault::convert_to_assets_with_rounding`, except with no shares
-    /// outstanding: then one PLUSD unit per 10^offset shares.
-    fn to_assets(e: &Env, shares: i128, rounding: Rounding) -> i128 {
-        if Self::has_shares(e) {
-            return Vault::convert_to_assets_with_rounding(e, shares, rounding);
-        }
+    /// `Vault::convert_to_assets_with_rounding` with the vault's PLUSD
+    /// passed in.
+    fn to_assets(e: &Env, shares: i128, vault_assets: i128, rounding: Rounding) -> i128 {
         if shares < 0 {
             panic_with_error!(e, VaultTokenError::VaultInvalidSharesAmount);
         }
-        mul_div_with_rounding(e, shares, 1, Self::virtual_shares(e), rounding)
+        let (supply, plusd) = Self::price(e, vault_assets);
+        mul_div_with_rounding(e, shares, plusd, supply, rounding)
+    }
+
+    /// The share price as (shares, PLUSD) with the vault priced at
+    /// `vault_assets`: the PLUSD it holds (`ext::plusd_held`) in the entry
+    /// points, after their release, and that plus the minter's releasable
+    /// yield (the `total_assets` view) in the views.
+    ///
+    /// With shares outstanding, OZ's `total_supply + 10^offset` and
+    /// `vault_assets + 1`, so OZ's `Vault::withdraw` and `Vault::redeem`
+    /// price the same way. With none, 10^offset and 1, whatever the vault
+    /// holds: then that PLUSD (yield that vested in after the last exit,
+    /// rounding dust, PLUSD a carve-out left) has no owner. OZ's pricing
+    /// would hand it to the virtual shares, where nobody could ever claim
+    /// it, and inflate the share price for every later deposit. Instead the
+    /// next depositor takes it.
+    fn price(e: &Env, vault_assets: i128) -> (i128, i128) {
+        let virtual_shares = Self::virtual_shares(e);
+        let supply = Base::total_supply(e);
+        if supply == 0 {
+            return (virtual_shares, 1);
+        }
+        let shares = supply
+            .checked_add(virtual_shares)
+            .unwrap_or_else(|| panic_with_error!(e, VaultTokenError::MathOverflow));
+        let plusd = vault_assets
+            .checked_add(1)
+            .unwrap_or_else(|| panic_with_error!(e, VaultTokenError::MathOverflow));
+        (shares, plusd)
     }
 
     /// The virtual shares OZ's pricing adds: 10^offset. OZ's
@@ -258,18 +326,14 @@ impl StakedPipelineUSD {
         10i128.pow(Vault::get_decimals_offset(e))
     }
 
-    /// Transfers `min(amount, total_assets)` of the vault's PLUSD to `to`.
+    /// Transfers `min(amount, PLUSD the vault holds)` to `to`.
     fn send_assets(e: &Env, to: &Address, amount: i128) -> i128 {
         if amount < 0 {
             panic_with_error!(e, StakedPlusdError::InvalidAmount);
         }
-        let sent = amount.min(Vault::total_assets(e));
+        let sent = amount.min(ext::plusd_held(e));
         if sent > 0 {
-            TokenClient::new(e, &Vault::query_asset(e)).transfer(
-                &e.current_contract_address(),
-                to,
-                &sent,
-            );
+            ext::plusd_send(e, to, sent);
         }
         sent
     }
@@ -326,16 +390,50 @@ impl FungibleToken for StakedPipelineUSD {
 
 #[contractimpl(contracttrait)]
 impl FungibleVault for StakedPipelineUSD {
-    /// OZ's rate, except with no shares outstanding: then 10^offset shares
-    /// per PLUSD unit, whatever the vault holds (see `preview_deposit`).
-    fn convert_to_shares(e: &Env, assets: i128) -> i128 {
-        Self::to_shares(e, assets, Rounding::Floor)
+    // The views below price with `total_assets`, so they quote what the
+    // entry points would do in this ledger.
+
+    /// The PLUSD the vault holds plus the minter's `releasable_yield`: what a
+    /// deposit, mint, withdraw or redeem would price shares with now, after
+    /// releasing it. Before `set_reporters`, what the vault holds alone.
+    ///
+    /// Not the PLUSD the vault holds: the minter's `pending_yield` counts the
+    /// releasable yield too. Fails, as every view built on it, when the
+    /// minter can't answer: inside a minter call, or on a minter build
+    /// without `releasable_yield`.
+    fn total_assets(e: &Env) -> i128 {
+        // The entry points never call this: they price after their own
+        // release, with nothing left to add, from the PLUSD the vault holds
+        // (`ext::plusd_held`), and from the minter's `stake_for` the minter
+        // is on the stack (Soroban forbids re-entry). For the same reason no
+        // contract may call the views from inside a minter call.
+        let held = ext::plusd_held(e);
+        let Some(reporters) = store::try_reporters(e) else {
+            return held;
+        };
+        held.checked_add(ext::minter_releasable_yield(e, &reporters.minter))
+            .unwrap_or_else(|| panic_with_error!(e, VaultTokenError::MathOverflow))
     }
 
-    /// OZ's rate, except with no shares outstanding: then one PLUSD unit per
+    /// OZ's rate at `total_assets`, so with the minter's releasable yield
+    /// included, except with no shares outstanding: then 10^offset shares
+    /// per PLUSD unit, whatever the vault holds (see `preview_deposit`).
+    fn convert_to_shares(e: &Env, assets: i128) -> i128 {
+        Self::to_shares(e, assets, Self::total_assets(e), Rounding::Floor)
+    }
+
+    /// OZ's rate at `total_assets`, so with the minter's releasable yield
+    /// included, except with no shares outstanding: then one PLUSD unit per
     /// 10^offset shares, whatever the vault holds (see `preview_deposit`).
     fn convert_to_assets(e: &Env, shares: i128) -> i128 {
-        Self::to_assets(e, shares, Rounding::Floor)
+        Self::to_assets(e, shares, Self::total_assets(e), Rounding::Floor)
+    }
+
+    /// The PLUSD `owner`'s shares are worth now, rounded down: the most
+    /// `withdraw` lets it take.
+    fn max_withdraw(e: &Env, owner: Address) -> i128 {
+        let shares = Base::balance(e, &owner);
+        Self::to_assets(e, shares, Self::total_assets(e), Rounding::Floor)
     }
 
     /// The shares `deposit` would mint for `assets` now, rounded down. With
@@ -344,14 +442,24 @@ impl FungibleVault for StakedPipelineUSD {
     /// vested after the last exit, rounding dust), which OZ's pricing would
     /// leave to the virtual shares, out of anyone's reach.
     fn preview_deposit(e: &Env, assets: i128) -> i128 {
-        Self::to_shares(e, assets, Rounding::Floor)
+        Self::to_shares(e, assets, Self::total_assets(e), Rounding::Floor)
     }
 
     /// The PLUSD `mint` would take for `shares` now, rounded up. With no
     /// shares outstanding, one unit per 10^offset shares, whatever the vault
     /// holds (see `preview_deposit`).
     fn preview_mint(e: &Env, shares: i128) -> i128 {
-        Self::to_assets(e, shares, Rounding::Ceil)
+        Self::to_assets(e, shares, Self::total_assets(e), Rounding::Ceil)
+    }
+
+    /// The shares `withdraw` would burn for `assets` now, rounded up.
+    fn preview_withdraw(e: &Env, assets: i128) -> i128 {
+        Self::to_shares(e, assets, Self::total_assets(e), Rounding::Ceil)
+    }
+
+    /// The PLUSD `redeem` would pay for `shares` now, rounded down.
+    fn preview_redeem(e: &Env, shares: i128) -> i128 {
+        Self::to_assets(e, shares, Self::total_assets(e), Rounding::Floor)
     }
 
     /// Takes `assets` PLUSD from `from` and mints the shares they buy to
@@ -373,8 +481,8 @@ impl FungibleVault for StakedPipelineUSD {
         }
         Self::tracked(e, &receiver, None, || {
             Self::release_vested_yield(e, &operator);
-            let shares = Self::preview_deposit(e, assets);
-            Self::enter(e, assets, shares, &receiver, &from, &operator);
+            let shares = Self::to_shares(e, assets, ext::plusd_held(e), Rounding::Floor);
+            Self::enter(e, assets, assets, shares, &receiver, &from, &operator);
             shares
         })
     }
@@ -388,19 +496,15 @@ impl FungibleVault for StakedPipelineUSD {
     /// price includes it. Fails with `NotConfigured` before `set_reporters`,
     /// `CarveOutLedger` in a carve-out ledger, `EnforcedPause` while this
     /// vault or the minter is paused, and `ZeroShares` if `shares` is 0.
+    ///
+    /// Not for wallets: while yield vests, the cost rises every second, and
+    /// a transaction signed for the cost found at simulation fails when it
+    /// applies. Use `deposit` or `mint_with_max` instead. A contract can
+    /// call it: `preview_mint` in the same transaction gives the cost to
+    /// authorize.
     #[when_not_paused]
     fn mint(e: &Env, shares: i128, receiver: Address, from: Address, operator: Address) -> i128 {
-        extend_instance(e);
-        operator.require_auth();
-        if shares > Self::max_mint(e, receiver.clone()) {
-            panic_with_error!(e, VaultTokenError::VaultExceededMaxMint);
-        }
-        Self::tracked(e, &receiver, None, || {
-            Self::release_vested_yield(e, &operator);
-            let assets = Self::preview_mint(e, shares);
-            Self::enter(e, assets, shares, &receiver, &from, &operator);
-            assets
-        })
+        Self::mint_shares(e, shares, None, &receiver, &from, &operator)
     }
 
     /// Burns as many of `owner`'s shares as `assets` PLUSD is worth and

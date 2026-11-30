@@ -6,9 +6,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use access_manager::AccessManager;
 use soroban_sdk::{
     contract, contractimpl, symbol_short,
-    testutils::{Address as _, Ledger as _, MockAuth, MockAuthInvoke},
+    testutils::{
+        Address as _, AuthorizedFunction, AuthorizedInvocation, Events as _, Ledger as _, MockAuth,
+        MockAuthInvoke,
+    },
+    token::TokenClient,
     xdr::{LedgerEntry, LedgerKey, ScVal},
-    Address, BytesN, Env, MuxedAddress, String,
+    Address, BytesN, Env, IntoVal, MuxedAddress, String, Symbol,
 };
 use stellar_contract_utils::pausable::PausableError;
 use stellar_tokens::fungible::{Base, FungibleToken};
@@ -86,6 +90,15 @@ impl MockMinter {
             store.set(&symbol_short!("due"), &0i128);
         }
         due
+    }
+
+    /// What `release_yield` would move into the vault now. Works while
+    /// paused, as the minter's view does.
+    pub fn releasable_yield(e: &Env) -> i128 {
+        e.storage()
+            .instance()
+            .get(&symbol_short!("due"))
+            .unwrap_or(0)
     }
 
     pub fn calls(e: &Env) -> u32 {
@@ -265,6 +278,10 @@ fn pause_blocks_mutations_and_unpause_restores_them() {
         Err(Ok(PausableError::EnforcedPause.into()))
     );
     assert_eq!(
+        staked_pl_usd.try_mint_with_max(&shares, &amount, &user, &user, &user),
+        Err(Ok(PausableError::EnforcedPause.into()))
+    );
+    assert_eq!(
         staked_pl_usd.try_withdraw(&amount, &user, &user, &user),
         Err(Ok(PausableError::EnforcedPause.into()))
     );
@@ -336,6 +353,11 @@ fn staker(r: &Reported, amount: i128) -> Address {
 }
 
 const UNIT: i128 = 10i128.pow(ASSET_DECIMALS);
+
+/// The shares `plusd` PLUSD buys at a price of 1: 10^offset per unit.
+fn shares_at_par(plusd: i128) -> i128 {
+    plusd * 10i128.pow(DECIMALS_OFFSET)
+}
 
 /// Carves out an empty pocket for `loan_id` at `ledger`.
 fn carve_at(r: &Reported, ledger: u32, loan_id: u32) {
@@ -574,6 +596,12 @@ fn share_balances_are_frozen_for_the_rest_of_the_carve_out_ledger() {
         r.vault.try_deposit(&UNIT, &other, &other, &other).err(),
         frozen
     );
+    assert_eq!(
+        r.vault
+            .try_mint_with_max(&UNIT, &UNIT, &other, &other, &other)
+            .err(),
+        frozen
+    );
     // Another loan can still default in the same ledger, with the minter
     // paused.
     r.vault.carve_out(&r.loan_registry, &8, &UNIT);
@@ -713,6 +741,10 @@ fn reporter_functions_and_vault_entries_refused_until_configured() {
     // No minter to release the vested yield through: no price.
     assert_eq!(vault.try_deposit(&1, &caller, &caller, &caller), err);
     assert_eq!(vault.try_mint(&1, &caller, &caller, &caller), err);
+    assert_eq!(
+        vault.try_mint_with_max(&1, &1, &caller, &caller, &caller),
+        err
+    );
     assert_eq!(vault.try_withdraw(&1, &caller, &caller, &caller), err);
     assert_eq!(vault.try_redeem(&1, &caller, &caller, &caller), err);
 }
@@ -828,6 +860,10 @@ fn a_mint_of_no_shares_is_refused() {
         r.vault.try_mint(&0, &lp, &lp, &lp),
         Err(Ok(StakedPlusdError::ZeroShares.into()))
     );
+    assert_eq!(
+        r.vault.try_mint_with_max(&0, &0, &lp, &lp, &lp),
+        Err(Ok(StakedPlusdError::ZeroShares.into()))
+    );
 }
 
 #[test]
@@ -927,4 +963,207 @@ fn skipping_the_release_as_the_minter_needs_the_minter_s_auth() {
         },
     }]);
     r.vault.deposit(&amount, &attacker, &r.minter, &r.minter);
+}
+
+// ################## VIEWS WITH UNRELEASED YIELD ##################
+
+/// `holder` staked 1,000 PLUSD, and 30 PLUSD vested in the minter since,
+/// not released yet. `lp` holds 2,000 PLUSD.
+fn with_unreleased_yield<'a>() -> (Reported<'a>, Address, Address) {
+    let r = setup_reported();
+    let holder = staker(&r, 1_000 * UNIT);
+    vest(&r, 30 * UNIT);
+    let lp = Address::generate(&r.e);
+    r.pl_usd.transfer(&r.funder, &lp, &(2_000 * UNIT));
+    (r, holder, lp)
+}
+
+#[test]
+fn views_price_with_the_yield_the_call_would_release() {
+    let (r, holder, _) = with_unreleased_yield();
+    let minter = MockMinterClient::new(&r.e, &r.minter);
+    let shares = r.vault.balance(&holder);
+
+    assert_eq!(r.pl_usd.balance(&r.vault.address), 1_000 * UNIT);
+    assert_eq!(r.vault.total_assets(), 1_030 * UNIT);
+    assert_rounded_down(r.vault.convert_to_assets(&shares), 1_030 * UNIT);
+    assert_rounded_down(r.vault.max_withdraw(&holder), 1_030 * UNIT);
+    assert_eq!(
+        r.vault.preview_redeem(&shares),
+        r.vault.convert_to_assets(&shares)
+    );
+    assert_eq!(
+        r.vault.preview_deposit(&(103 * UNIT)),
+        r.vault.convert_to_shares(&(103 * UNIT))
+    );
+    // Reading them released nothing.
+    assert_eq!((minter.calls(), minter.releasable_yield()), (1, 30 * UNIT));
+}
+
+#[test]
+fn preview_deposit_and_preview_mint_match_the_call() {
+    let (r, _, lp) = with_unreleased_yield();
+
+    let quoted = r.vault.preview_deposit(&(100 * UNIT));
+    assert_eq!(r.vault.deposit(&(100 * UNIT), &lp, &lp, &lp), quoted);
+
+    vest(&r, 30 * UNIT);
+    let shares = shares_at_par(100 * UNIT);
+    let cost = r.vault.preview_mint(&shares);
+    let before = r.pl_usd.balance(&lp);
+    assert_eq!(r.vault.mint(&shares, &lp, &lp, &lp), cost);
+    assert_eq!(r.pl_usd.balance(&lp), before - cost);
+}
+
+#[test]
+fn preview_redeem_preview_withdraw_and_max_withdraw_match_the_call() {
+    let (r, holder, _) = with_unreleased_yield();
+
+    let half = r.vault.balance(&holder) / 2;
+    let quoted = r.vault.preview_redeem(&half);
+    assert_eq!(r.vault.redeem(&half, &holder, &holder, &holder), quoted);
+
+    vest(&r, 30 * UNIT);
+    let quoted = r.vault.preview_withdraw(&(100 * UNIT));
+    assert_eq!(
+        r.vault.withdraw(&(100 * UNIT), &holder, &holder, &holder),
+        quoted
+    );
+
+    vest(&r, 30 * UNIT);
+    let max = r.vault.max_withdraw(&holder);
+    let before = r.pl_usd.balance(&holder);
+    r.vault.withdraw(&max, &holder, &holder, &holder);
+    assert_eq!(r.pl_usd.balance(&holder), before + max);
+    assert_eq!(
+        r.vault.try_withdraw(&1, &holder, &holder, &holder),
+        Err(Ok(VaultTokenError::VaultExceededMaxWithdraw.into()))
+    );
+}
+
+#[test]
+fn views_price_with_what_the_vault_holds_before_set_reporters() {
+    let (_e, _owner, funder, pl_usd, vault) = setup_unconfigured();
+    pl_usd.transfer(&funder, &vault.address, &(5 * UNIT));
+    let per_unit = 10i128.pow(DECIMALS_OFFSET);
+
+    assert_eq!(vault.total_assets(), 5 * UNIT);
+    assert_eq!(vault.preview_deposit(&UNIT), UNIT * per_unit);
+    assert_eq!(vault.preview_mint(&(UNIT * per_unit)), UNIT);
+}
+
+// ################## MINT WITH MAX ##################
+
+/// The tree a signer authorizes for `mint_with_max(call)`: the call itself,
+/// and the PLUSD `payment` (function and arguments) the vault makes for it.
+fn mint_with_max_auth(
+    r: &Reported,
+    call: impl IntoVal<Env, soroban_sdk::Vec<soroban_sdk::Val>>,
+    payment: (&str, impl IntoVal<Env, soroban_sdk::Vec<soroban_sdk::Val>>),
+) -> AuthorizedInvocation {
+    let contract_call =
+        |contract: &Address, name: &str, args: soroban_sdk::Vec<soroban_sdk::Val>| {
+            AuthorizedFunction::Contract((contract.clone(), Symbol::new(&r.e, name), args))
+        };
+    AuthorizedInvocation {
+        function: contract_call(&r.vault.address, "mint_with_max", call.into_val(&r.e)),
+        sub_invocations: std::vec![AuthorizedInvocation {
+            function: contract_call(&r.pl_usd.address, payment.0, payment.1.into_val(&r.e)),
+            sub_invocations: std::vec![],
+        }],
+    }
+}
+
+#[test]
+fn mint_with_max_takes_the_cost_and_sends_the_rest_back() {
+    let (r, _, lp) = with_unreleased_yield();
+    let shares = shares_at_par(100 * UNIT);
+    let cost = r.vault.preview_mint(&shares);
+    assert!(cost > 100 * UNIT, "priced with the unreleased yield");
+
+    let max = cost + 5 * UNIT;
+
+    let paid = r.vault.mint_with_max(&shares, &max, &lp, &lp, &lp);
+
+    // `lp` signs the call and a PLUSD payment of `max`, its own input.
+    let call = (shares, max, lp.clone(), lp.clone(), lp.clone());
+    let payment = ("transfer", (lp.clone(), r.vault.address.clone(), max));
+    assert_eq!(
+        r.e.auths(),
+        std::vec![(lp.clone(), mint_with_max_auth(&r, call, payment))]
+    );
+    assert_eq!(paid, cost);
+    assert_eq!(r.vault.balance(&lp), shares);
+    assert_eq!(r.pl_usd.balance(&lp), 2_000 * UNIT - cost);
+    assert_eq!(r.pl_usd.balance(&r.vault.address), 1_030 * UNIT + cost);
+}
+
+#[test]
+fn mint_with_max_refuses_a_cost_above_max() {
+    let (r, _, lp) = with_unreleased_yield();
+    let shares = shares_at_par(100 * UNIT);
+    let cost = r.vault.preview_mint(&shares);
+
+    assert_eq!(
+        r.vault
+            .try_mint_with_max(&shares, &(cost - 1), &lp, &lp, &lp),
+        Err(Ok(StakedPlusdError::MaxAssetsExceeded.into()))
+    );
+    assert_eq!(r.vault.balance(&lp), 0);
+    assert_eq!(r.pl_usd.balance(&lp), 2_000 * UNIT);
+
+    assert_eq!(r.vault.mint_with_max(&shares, &cost, &lp, &lp, &lp), cost);
+    assert_eq!(r.pl_usd.balance(&lp), 2_000 * UNIT - cost);
+}
+
+#[test]
+fn mint_with_max_through_an_operator_spends_max_of_the_allowance() {
+    let (r, _, lp) = with_unreleased_yield();
+    let operator = Address::generate(&r.e);
+    r.pl_usd.approve(&lp, &operator, &(500 * UNIT), &1_000);
+    let shares = shares_at_par(100 * UNIT);
+    let cost = r.vault.preview_mint(&shares);
+    let max = cost + 5 * UNIT;
+
+    assert_eq!(
+        r.vault.mint_with_max(&shares, &max, &lp, &lp, &operator),
+        cost
+    );
+
+    // The operator signs the call and a `transfer_from` of `max`.
+    let call = (shares, max, lp.clone(), lp.clone(), operator.clone());
+    let payment = (
+        "transfer_from",
+        (operator.clone(), lp.clone(), r.vault.address.clone(), max),
+    );
+    assert_eq!(
+        r.e.auths(),
+        std::vec![(operator.clone(), mint_with_max_auth(&r, call, payment))]
+    );
+    assert_eq!(r.vault.balance(&lp), shares);
+    assert_eq!(r.pl_usd.balance(&lp), 2_000 * UNIT - cost);
+    assert_eq!(r.pl_usd.balance(&operator), 0);
+    assert_eq!(r.pl_usd.allowance(&lp, &operator), 500 * UNIT - max);
+}
+
+/// The refund is sent even when it is 0, so the transaction's keys and
+/// events don't depend on the cost at apply (a transaction may touch only
+/// the keys its simulation found, and its event fee is bounded by it).
+#[test]
+fn mint_with_max_emits_the_same_events_with_nothing_to_send_back() {
+    let (r, _, lp) = with_unreleased_yield();
+    let shares = shares_at_par(10 * UNIT);
+
+    let cost = r.vault.preview_mint(&shares);
+    r.vault
+        .mint_with_max(&shares, &(cost + 3 * UNIT), &lp, &lp, &lp);
+    let with_refund = r.e.events().all().events().len();
+
+    // Something to release again, so only the refund differs.
+    vest(&r, UNIT);
+    let cost = r.vault.preview_mint(&shares);
+    r.vault.mint_with_max(&shares, &cost, &lp, &lp, &lp);
+    let without_refund = r.e.events().all().events().len();
+
+    assert_eq!(with_refund, without_refund);
 }
