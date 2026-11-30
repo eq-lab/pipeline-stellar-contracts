@@ -37,10 +37,12 @@ pub enum DataKey {
 // ################## REPORTERS ##################
 
 pub fn reporters(e: &Env) -> Reporters {
-    e.storage()
-        .instance()
-        .get(&DataKey::Reporters)
-        .unwrap_or_else(|| panic_with_error!(e, StakedPlusdError::NotConfigured))
+    try_reporters(e).unwrap_or_else(|| panic_with_error!(e, StakedPlusdError::NotConfigured))
+}
+
+/// The reporters, or `None` before `set_reporters`.
+pub fn try_reporters(e: &Env) -> Option<Reporters> {
+    e.storage().instance().get(&DataKey::Reporters)
 }
 
 pub fn set_reporters(e: &Env, reporters: &Reporters) {

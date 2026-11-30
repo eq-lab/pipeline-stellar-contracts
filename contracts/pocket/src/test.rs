@@ -19,7 +19,8 @@ const LOAN: u32 = 3;
 const VAULT_DECIMALS_OFFSET: u32 = 0;
 
 /// The minter as the vault sees it: every vault entry and exit, and every
-/// carve-out, asks it to release the yield it holds, and here there is none.
+/// carve-out, asks it to release the yield it holds, and every vault view
+/// what it would release. Here there is none.
 #[contract]
 pub struct MockMinter;
 
@@ -30,6 +31,10 @@ impl MockMinter {
     }
 
     pub fn release_for_carve_out(_caller: Address, _amount: i128) -> i128 {
+        0
+    }
+
+    pub fn releasable_yield() -> i128 {
         0
     }
 }

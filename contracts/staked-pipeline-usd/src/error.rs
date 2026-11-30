@@ -18,4 +18,6 @@ pub enum StakedPlusdError {
     /// `balance_at` was asked about a ledger with no carve-out: share
     /// balances are kept only for carve-out ledgers.
     NotCarveOutLedger = 6,
+    /// `mint_with_max`: the shares cost more PLUSD than `max_assets`.
+    MaxAssetsExceeded = 7,
 }
