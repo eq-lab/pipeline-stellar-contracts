@@ -1167,3 +1167,181 @@ fn mint_with_max_emits_the_same_events_with_nothing_to_send_back() {
 
     assert_eq!(with_refund, without_refund);
 }
+
+// ################## IMPAIRED VAULT ##################
+
+/// `lp` staked 1,000 PLUSD, then a loss pulled `loss` of it. `newcomer`
+/// holds 2,000 PLUSD outside the vault.
+fn after_loss<'a>(loss: i128) -> (Reported<'a>, Address, Address) {
+    let r = setup_reported();
+    let lp = staker(&r, 1_000 * UNIT);
+    r.vault.pull(&r.minter, &loss);
+    let newcomer = Address::generate(&r.e);
+    r.pl_usd.transfer(&r.funder, &newcomer, &(2_000 * UNIT));
+    (r, lp, newcomer)
+}
+
+/// `max_deposit` and `max_mint` are 0, and every entry by `who`, dust or
+/// not, fails with `VaultImpaired`.
+fn assert_entries_refused(r: &Reported, who: &Address) {
+    let err = Err(Ok(StakedPlusdError::VaultImpaired.into()));
+    assert_eq!((r.vault.max_deposit(who), r.vault.max_mint(who)), (0, 0));
+    assert_eq!(r.vault.try_deposit(&100, who, who, who), err);
+    assert_eq!(r.vault.try_deposit(&(1_000 * UNIT), who, who, who), err);
+    let shares = shares_at_par(UNIT);
+    assert_eq!(r.vault.try_mint(&shares, who, who, who), err);
+    assert_eq!(
+        r.vault
+            .try_mint_with_max(&shares, &(2 * UNIT), who, who, who),
+        err
+    );
+    assert_eq!(r.vault.balance(who), 0);
+}
+
+#[test]
+fn a_loss_that_empties_the_vault_refuses_entries() {
+    // Certora's case: the stake would buy almost all of the supply, and the
+    // income that vests in next.
+    let (r, lp, x) = after_loss(1_000 * UNIT);
+    assert_eq!(r.vault.total_assets(), 0);
+    assert!(r.vault.balance(&lp) > 0);
+
+    assert_entries_refused(&r, &x);
+    // The minter's `stake_for` too (a wire-in or a fee for the treasury).
+    r.pl_usd.transfer(&r.funder, &r.minter, &(10 * UNIT));
+    assert_eq!(
+        r.vault.try_deposit(&(10 * UNIT), &x, &r.minter, &r.minter),
+        Err(Ok(StakedPlusdError::VaultImpaired.into()))
+    );
+}
+
+#[test]
+fn a_default_that_empties_the_vault_refuses_entries_after_its_ledger() {
+    let r = setup_reported();
+    staker(&r, 1_000 * UNIT);
+    let x = Address::generate(&r.e);
+    r.pl_usd.transfer(&r.funder, &x, &(2_000 * UNIT));
+    r.e.ledger().set_sequence_number(150);
+    assert_eq!(
+        r.vault.carve_out(&r.loan_registry, &1, &(1_000 * UNIT)),
+        1_000 * UNIT
+    );
+
+    r.e.ledger().set_sequence_number(151);
+    assert_entries_refused(&r, &x);
+}
+
+#[test]
+fn the_floor_is_one_percent_of_par() {
+    // One unit below 1% of the 1,000 staked at par: impaired.
+    let (r, _lp, x) = after_loss(990 * UNIT + 1);
+    assert_eq!(r.vault.total_assets(), 10 * UNIT - 1);
+    assert_entries_refused(&r, &x);
+
+    // PLUSD sent to the vault lifts it to the floor (also the way out when
+    // no income is coming): entries reopen.
+    r.pl_usd.transfer(&r.funder, &r.vault.address, &1);
+    assert_eq!(r.vault.max_deposit(&x), i128::MAX);
+    assert_eq!(r.vault.max_mint(&x), i128::MAX);
+    // At the floor, 99% of the supply costs 99% of par.
+    r.vault.deposit(&(990 * UNIT), &x, &x, &x);
+    assert_rounded_down(r.vault.convert_to_assets(&r.vault.balance(&x)), 990 * UNIT);
+    let pct = r.vault.balance(&x) * 100 / r.vault.total_supply();
+    assert_eq!(pct, 98); // 98.99...%
+}
+
+#[test]
+fn yield_the_entry_would_release_counts_towards_the_floor() {
+    let (r, _lp, x) = after_loss(1_000 * UNIT);
+    vest(&r, 10 * UNIT - 1);
+    // The entry releases first and is still below the floor.
+    assert_entries_refused(&r, &x);
+
+    vest(&r, 1);
+    // Nothing released yet, but the views count it, as the entry would.
+    assert_eq!(r.pl_usd.balance(&r.vault.address), 0);
+    assert_eq!(r.vault.max_deposit(&x), i128::MAX);
+    assert_eq!(r.vault.max_mint(&x), i128::MAX);
+    r.vault.deposit(&(100 * UNIT), &x, &x, &x);
+    assert_eq!(r.pl_usd.balance(&r.vault.address), 110 * UNIT);
+}
+
+#[test]
+fn exits_stay_open_while_impaired() {
+    let r = setup_reported();
+    let a = staker(&r, 500 * UNIT);
+    let b = staker(&r, 500 * UNIT);
+    r.vault.pull(&r.minter, &(995 * UNIT));
+    assert_eq!(r.vault.max_deposit(&a), 0);
+
+    let out = r.vault.redeem(&r.vault.balance(&a), &a, &a, &a);
+    assert_rounded_down(out, 5 * UNIT / 2);
+    let max = r.vault.max_withdraw(&b);
+    assert_rounded_down(max, 5 * UNIT / 2);
+    r.vault.withdraw(&max, &b, &b, &b);
+}
+
+#[test]
+fn an_empty_vault_with_no_shares_is_not_impaired() {
+    let r = setup_reported();
+    let x = Address::generate(&r.e);
+    assert_eq!(r.vault.max_deposit(&x), i128::MAX);
+    assert_eq!(r.vault.max_mint(&x), i128::MAX);
+    staker(&r, 100);
+}
+
+/// `supply` shares minted at par, then a loss took all of the vault's
+/// PLUSD. Returns `x`, holding 2,000 PLUSD outside the vault.
+fn emptied_with_supply<'a>(supply: i128) -> (Reported<'a>, Address) {
+    let r = setup_reported();
+    let lp = Address::generate(&r.e);
+    r.pl_usd.transfer(&r.funder, &lp, &UNIT);
+    r.vault.mint(&supply, &lp, &lp, &lp);
+    r.vault.pull(&r.minter, &UNIT);
+    assert_eq!(
+        (r.vault.total_supply(), r.vault.total_assets()),
+        (supply, 0)
+    );
+    let x = Address::generate(&r.e);
+    r.pl_usd.transfer(&r.funder, &x, &(2_000 * UNIT));
+    (r, x)
+}
+
+#[test]
+fn the_floor_applies_from_one_plusd_unit() {
+    // Shares worth 100 units at par: a floor of one unit. Empty, the vault
+    // is impaired, and one unit sent to it reopens it.
+    let unit_floor = shares_at_par(IMPAIRED_FLOOR_DIVISOR);
+    let (r, x) = emptied_with_supply(unit_floor);
+    assert_entries_refused(&r, &x);
+    r.pl_usd.transfer(&r.funder, &r.vault.address, &1);
+    assert_eq!(r.vault.max_deposit(&x), i128::MAX);
+    r.vault.deposit(&100, &x, &x, &x);
+
+    // One share fewer: the floor is under a unit. Open with nothing in it.
+    let (r, x) = emptied_with_supply(unit_floor - 1);
+    assert_eq!(r.vault.max_deposit(&x), i128::MAX);
+    assert_eq!(r.vault.max_mint(&x), i128::MAX);
+    r.vault.deposit(&100, &x, &x, &x);
+}
+
+#[test]
+fn exits_below_par_that_leave_a_few_shares_and_no_plusd_keep_it_open() {
+    // Below par each exit is paid a fraction of a unit over its share, so
+    // the last exits take the last units and leave B's share with nothing.
+    let r = setup_reported();
+    let a = staker(&r, 500 * UNIT);
+    let b = staker(&r, 500 * UNIT);
+    r.vault.pull(&r.minter, &(500 * UNIT));
+    r.vault.redeem(&r.vault.balance(&a), &a, &a, &a);
+    r.vault.redeem(&(r.vault.balance(&b) - 1), &b, &b, &b);
+    assert_eq!((r.vault.total_supply(), r.vault.total_assets()), (1, 0));
+
+    assert_eq!(r.vault.max_deposit(&b), i128::MAX);
+    assert_eq!(r.vault.max_mint(&b), i128::MAX);
+    let x = staker(&r, 1_000 * UNIT);
+    assert_rounded_down(
+        r.vault.convert_to_assets(&r.vault.balance(&x)),
+        1_000 * UNIT,
+    );
+}

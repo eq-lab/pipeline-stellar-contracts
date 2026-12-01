@@ -528,7 +528,10 @@ fn a_write_down_is_not_burned_from_younger_pockets() {
     let s = setup();
     staker(&s, 100);
     assert_eq!(default_at(&s, 3, 500, 200), 100);
+    // The empty vault refuses stakes until something lifts it to 1% of par
+    // (1 of the 100 shares at offset 0): yield vesting into it, or this.
     s.e.ledger().set_sequence_number(201);
+    s.plusd_admin.mint(&s.vault.address, &1);
     staker(&s, 1_000);
     assert_eq!(default_at(&s, 4, 500, 202), 500);
 
