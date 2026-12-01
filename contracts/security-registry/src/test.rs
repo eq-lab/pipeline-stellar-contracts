@@ -2646,9 +2646,62 @@ fn variances_round_half_away_from_zero_and_saturate() {
     // Just under half.
     assert_eq!(variance_bps(200_009, 200_000), 0);
     assert_eq!(variance_bps(0, 1_000), -10_000);
-    // Nothing to compare against, and too much to fit.
-    assert_eq!(variance_bps(5, 0), 0);
+    // After a count of nothing: anything found saturates, nothing stays 0.
+    assert_eq!(variance_bps(5, 0), i32::MAX);
+    assert_eq!(variance_bps(-5, 0), -i32::MAX);
+    assert_eq!(variance_bps(0, 0), 0);
+    // Too much to fit.
     assert_eq!(variance_bps(i128::MAX, 1), i32::MAX);
+    // Nothing to compare against.
+    assert_eq!(variance_bps(5, -1), 0);
+}
+
+/// Goods that reappear after an approved count of nothing are flagged against
+/// that count: the variance saturates.
+#[test]
+fn a_count_after_a_count_of_nothing_is_compared_with_it() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let record_id = active(&s, loan_id, &bl(e, 10_000));
+    revalue(&s, record_id, 10_000);
+
+    let empty = inspect(
+        &s,
+        record_id,
+        &certificate(&s, InspectionKind::StockCount, 0),
+    );
+    assert_eq!(s.registry.record(&record_id).flagged_by, empty);
+    s.registry
+        .resolve_flag(&record_id, &empty, &FlagOutcome::TopUpRequired, &h(e, 19));
+    assert_eq!(s.registry.collateral_value(&loan_id), 0);
+
+    // Still nothing: no change against the last count.
+    let still_empty = inspect(
+        &s,
+        record_id,
+        &certificate(&s, InspectionKind::StockCount, 0),
+    );
+    assert_eq!(s.registry.inspection(&still_empty).variance_previous_bps, 0);
+    s.registry.resolve_flag(
+        &record_id,
+        &still_empty,
+        &FlagOutcome::TopUpRequired,
+        &h(e, 19),
+    );
+
+    // The paper's full quantity is back: within tolerance of the paper, not
+    // of the last count.
+    let full = inspect(
+        &s,
+        record_id,
+        &certificate(&s, InspectionKind::StockCount, 10_000),
+    );
+    let inspection = s.registry.inspection(&full);
+    assert_eq!(inspection.variance_reference_bps, 0);
+    assert_eq!(inspection.variance_previous_bps, i32::MAX);
+    assert_eq!(s.registry.record(&record_id).flagged_by, full);
+    assert_eq!(s.registry.collateral_value(&loan_id), 10_000_000 * UNIT);
 }
 
 /// The doc's warehouse count: 970 t instead of 998.4 t, -2.8 % against a 0.5 %
@@ -3076,6 +3129,60 @@ fn a_count_for_a_pending_paper_flags_the_counted_one_too() {
         s.registry.coverage_detail(&loan_id).flagged_value,
         6_000_000 * UNIT
     );
+}
+
+/// Goods found again after a count of nothing, by a count entered for the
+/// pending paper, flag the counted one too, which blocks the handover until
+/// the Risk Council settles it.
+#[test]
+fn goods_found_after_a_count_of_nothing_block_the_handover() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let (bl_id, warehouse) = lot_before_handover(&s, loan_id);
+
+    let empty = inspect(&s, bl_id, &certificate(&s, InspectionKind::StockCount, 0));
+    s.registry
+        .resolve_flag(&bl_id, &empty, &FlagOutcome::TopUpRequired, &h(e, 19));
+    assert_eq!(s.registry.record(&bl_id).flagged_by, 0);
+    assert_eq!(s.registry.collateral_value(&loan_id), 0);
+
+    let found = inspect(
+        &s,
+        warehouse,
+        &certificate(&s, InspectionKind::StockCount, 10_000),
+    );
+    assert!(emitted(
+        &s,
+        event::InspectionApproved {
+            loan_id,
+            record_id: warehouse,
+            inspection_id: found,
+            approved_by: s.second_operator.clone(),
+            variance_reference_bps: 0,
+            variance_previous_bps: i32::MAX,
+            variance_grade_bps: 0,
+            out_of_tolerance: true,
+        }
+    ));
+    assert!(emitted(&s, record_flagged(loan_id, bl_id, found)));
+    assert!(emitted(&s, record_flagged(loan_id, warehouse, found)));
+    assert_eq!(s.registry.record(&bl_id).flagged_by, found);
+    assert_eq!(s.registry.record(&warehouse).flagged_by, found);
+    assert_eq!(s.registry.collateral_value(&loan_id), 10_000_000 * UNIT);
+    assert_eq!(
+        s.registry
+            .try_handover(&s.agent, &bl_id, &warehouse, &h(e, 12)),
+        Err(Ok(err(SecurityRegistryError::Flagged)))
+    );
+
+    // Settled: the paper's reference stands, and the handover goes through.
+    s.registry
+        .resolve_flag(&bl_id, &found, &FlagOutcome::Accepted, &h(e, 19));
+    assert_eq!(s.registry.record(&bl_id).reference_quantity, 1_000 * UNIT);
+    handover(&s, bl_id, warehouse);
+    // The receipt keeps its own flag, for the Risk Council to settle.
+    assert_eq!(s.registry.record(&warehouse).flagged_by, found);
 }
 
 /// Papers of one lot can state different quantities: the counted one is

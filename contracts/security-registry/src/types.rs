@@ -308,7 +308,8 @@ pub struct Inspection {
     pub approved_at: u64,
     /// Against the record's `reference_quantity`, in bps.
     pub variance_reference_bps: i32,
-    /// Against the lot's latest inspection at approval, in bps; 0 if none.
+    /// Against the lot's latest inspection at approval, in bps; 0 if none,
+    /// `i32::MAX` when that one counted nothing and this one finds goods.
     pub variance_previous_bps: i32,
     /// Against the record's `reference_grade`, in bps; 0 when either grade is 0.
     pub variance_grade_bps: i32,
