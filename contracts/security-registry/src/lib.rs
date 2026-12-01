@@ -318,6 +318,48 @@ impl SecurityRegistry {
         Self::release_record(e, record, reason_hash, false);
     }
 
+    /// Lowers an `Active` USD record's face to `new_quantity` once part of
+    /// its money has been collected or applied to the debt: a receivable paid
+    /// down, cash cover applied. `new_quantity` is the face left, not the
+    /// amount paid; it must be below the current face, so a resubmitted call
+    /// cannot apply twice, and 0 closes the record as `Released`. No LTV
+    /// check: this records money that left the security rather than freeing
+    /// any, and `handover` already lets the agent replace a USD paper with a
+    /// smaller one. Book it before the repayment the money funds, so the same
+    /// money never counts both as collateral and as lower debt.
+    #[when_not_paused]
+    pub fn pay_down(
+        e: &Env,
+        caller: Address,
+        record_id: u32,
+        new_quantity: i128,
+        evidence_hash: BytesN<32>,
+    ) {
+        Self::ensure_can_call(e, &caller, "pay_down");
+        extend_instance(e);
+        let mut record = store::get_record(e, record_id);
+        Self::ensure_can_pay_down(e, &record, new_quantity);
+
+        let previous_quantity = record.reference_quantity;
+        record.reference_quantity = new_quantity;
+        // Published before the write so that, at 0, it precedes the
+        // `RecordReleased` that `release_record` emits.
+        event::RecordPaidDown {
+            loan_id: record.loan_id,
+            record_id,
+            previous_quantity,
+            new_quantity,
+            evidence_hash: evidence_hash.clone(),
+        }
+        .publish(e);
+        if new_quantity == 0 {
+            Self::release_record(e, record, evidence_hash, false);
+        } else {
+            store::set_record(e, &record);
+            Self::update_margin_call(e, record.loan_id);
+        }
+    }
+
     /// The agent reports a breach of the security mandate on a loan that is
     /// not `Closed`. Records nothing but the event.
     #[when_not_paused]
@@ -1384,6 +1426,23 @@ impl SecurityRegistry {
         }
         if from.flagged_by != 0 {
             panic_with_error!(e, SecurityRegistryError::Flagged);
+        }
+    }
+
+    /// The agent may pay down an `Active`, counting USD record to a new face
+    /// that is not negative and below the current one. The kind comes first:
+    /// a goods or insurance record can never be paid down, whatever its
+    /// status.
+    fn ensure_can_pay_down(e: &Env, record: &Record, new_quantity: i128) {
+        if record.protection.is_goods() {
+            panic_with_error!(e, SecurityRegistryError::NotUsdRecord);
+        }
+        if !record.protection.counts() {
+            panic_with_error!(e, SecurityRegistryError::NotCounting);
+        }
+        Self::ensure_status(e, record, RecordStatus::Active);
+        if new_quantity < 0 || new_quantity >= record.reference_quantity {
+            panic_with_error!(e, SecurityRegistryError::InvalidQuantity);
         }
     }
 

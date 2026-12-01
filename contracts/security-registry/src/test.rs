@@ -42,13 +42,14 @@ struct Setup<'a> {
     registry: SecurityRegistryClient<'a>,
 }
 
-const AGENT_FUNCTIONS: [&str; 9] = [
+const AGENT_FUNCTIONS: [&str; 10] = [
     "register",
     "perfect",
     "handover",
     "attest",
     "add_doc",
     "release",
+    "pay_down",
     "report_mandate_breach",
     "start_enforcement",
     "mark_enforced",
@@ -314,9 +315,19 @@ fn set_default(s: &Setup, loan_id: u32) {
     loan_call(s, "set_default", vec![&s.env, loan_id.into_val(&s.env)]);
 }
 
-/// Repays the loan's principal and interest in full, as the minter would.
+/// Repays `dollars` of principal and all the interest accrued.
+fn repay_principal(s: &Setup, loan_id: u32, dollars: u128) {
+    repay(s, loan_id, dollars * UNIT as u128);
+}
+
+/// Repays the loan's principal and interest in full.
 fn repay_all(s: &Setup, loan_id: u32) {
-    let principal = s.loan_registry.outstanding(&loan_id);
+    repay(s, loan_id, s.loan_registry.outstanding(&loan_id));
+}
+
+/// Repays `principal` (7dp) and all the interest accrued, as the minter
+/// would.
+fn repay(s: &Setup, loan_id: u32, principal: u128) {
     let interest = s.loan_registry.accrued_interest(&loan_id);
     s.loan_registry.record_payment(
         &loan_id,
@@ -329,6 +340,16 @@ fn repay_all(s: &Setup, loan_id: u32) {
             perf_fee: 0,
             oet_alloc: 0,
         },
+    );
+}
+
+/// Pays a USD record down to a face of `new_face_dollars`.
+fn pay_down(s: &Setup, record_id: u32, new_face_dollars: i128) {
+    s.registry.pay_down(
+        &s.agent,
+        &record_id,
+        &(new_face_dollars * UNIT),
+        &h(&s.env, 15),
     );
 }
 
@@ -693,6 +714,10 @@ fn agent_calls_need_the_role_without_delay() {
         );
         assert_eq!(
             r.try_release(caller, &record_id, &h(e, 1)).err(),
+            unauthorized
+        );
+        assert_eq!(
+            r.try_pay_down(caller, &record_id, &0, &h(e, 1)).err(),
             unauthorized
         );
         assert_eq!(
@@ -1322,11 +1347,256 @@ fn agent_writes_stop_while_paused() {
     let s = setup();
     let e = &s.env;
     let loan_id = loan_with_terms(&s);
+    let cash = active(&s, loan_id, &usd_record(e, Protection::CashCover, 1_000));
     s.registry.pause(&s.admin);
     assert_eq!(
         s.registry.try_register(&s.agent, &loan_id, &0, &bl(e, 10)),
         Err(Ok(PausableError::EnforcedPause.into()))
     );
+    assert_eq!(
+        s.registry.try_pay_down(&s.agent, &cash, &0, &h(e, 15)),
+        Err(Ok(PausableError::EnforcedPause.into()))
+    );
+}
+
+// ################## PAY DOWN ##################
+
+#[test]
+fn pay_down_lowers_a_usd_face_and_closes_it_at_zero() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let holder = s.loan_registry.owner_of(&loan_id);
+    let bl_id = active(&s, loan_id, &bl(e, 10_000));
+    revalue(&s, bl_id, 10_000);
+    let cash = active(
+        &s,
+        loan_id,
+        &usd_record(e, Protection::CashCover, 1_000_000),
+    );
+    assert_eq!(s.registry.collateral_value(&loan_id), 11_000_000 * UNIT);
+
+    pay_down(&s, cash, 400_000);
+    assert!(emitted(
+        &s,
+        event::RecordPaidDown {
+            loan_id,
+            record_id: cash,
+            previous_quantity: 1_000_000 * UNIT,
+            new_quantity: 400_000 * UNIT,
+            evidence_hash: h(e, 15),
+        }
+    ));
+    let record = s.registry.record(&cash);
+    assert_eq!(record.status, RecordStatus::Active);
+    assert_eq!(record.reference_quantity, 400_000 * UNIT);
+    assert_eq!(s.registry.collateral_value(&loan_id), 10_400_000 * UNIT);
+
+    pay_down(&s, cash, 0);
+    assert!(emitted(
+        &s,
+        event::RecordPaidDown {
+            loan_id,
+            record_id: cash,
+            previous_quantity: 400_000 * UNIT,
+            new_quantity: 0,
+            evidence_hash: h(e, 15),
+        }
+    ));
+    assert!(emitted(
+        &s,
+        event::RecordReleased {
+            loan_id,
+            record_id: cash,
+            reason_hash: h(e, 15),
+            by_consent: false,
+        }
+    ));
+    assert!(emitted(
+        &s,
+        Burn {
+            from: holder.clone(),
+            token_id: cash,
+        }
+    ));
+    let record = s.registry.record(&cash);
+    assert_eq!(record.status, RecordStatus::Released);
+    assert_eq!(record.reference_quantity, 0);
+    assert_eq!(s.registry.records(&loan_id).len(), 1);
+    assert_eq!(s.registry.collateral_value(&loan_id), 10_000_000 * UNIT);
+}
+
+#[test]
+fn pay_down_rejections() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let r = &s.registry;
+    let bl_id = active(&s, loan_id, &bl(e, 10_000));
+    let lot_id = r.record(&bl_id).lot_id;
+    let receivable = active(
+        &s,
+        loan_id,
+        &usd_record(e, Protection::AssignedReceivable, 1_000_000),
+    );
+    let pending = register(
+        &s,
+        loan_id,
+        0,
+        &usd_record(e, Protection::CashCover, 1_000_000),
+    );
+    let insurance = register(
+        &s,
+        loan_id,
+        lot_id,
+        &usd_record(e, Protection::InsuranceLossPayee, 1_000_000),
+    );
+    perfect(&s, insurance);
+    let pending_bl = register(&s, loan_id, 0, &bl(e, 10));
+
+    let try_pay_down = |record_id: u32, new_quantity: i128| {
+        r.try_pay_down(&s.agent, &record_id, &new_quantity, &h(e, 15))
+            .err()
+    };
+    let fails = |error| Some(Ok(err(error)));
+    assert_eq!(
+        try_pay_down(bl_id, 0),
+        fails(SecurityRegistryError::NotUsdRecord)
+    );
+    // The kind comes before the status: a B/L can never be paid down, so a
+    // pending one is not told to wait for perfection.
+    assert_eq!(
+        try_pay_down(pending_bl, 0),
+        fails(SecurityRegistryError::NotUsdRecord)
+    );
+    assert_eq!(
+        try_pay_down(insurance, 0),
+        fails(SecurityRegistryError::NotCounting)
+    );
+    assert_eq!(
+        try_pay_down(pending, 0),
+        fails(SecurityRegistryError::WrongRecordStatus)
+    );
+    // The new face must be below the old one and not negative.
+    for new_quantity in [1_000_000 * UNIT, 1_000_001 * UNIT, -1] {
+        assert_eq!(
+            try_pay_down(receivable, new_quantity),
+            fails(SecurityRegistryError::InvalidQuantity)
+        );
+    }
+    // A resubmitted call does not apply twice.
+    pay_down(&s, receivable, 600_000);
+    assert_eq!(
+        try_pay_down(receivable, 600_000 * UNIT),
+        fails(SecurityRegistryError::InvalidQuantity)
+    );
+    pay_down(&s, receivable, 0);
+    assert_eq!(
+        try_pay_down(receivable, 0),
+        fails(SecurityRegistryError::WrongRecordStatus)
+    );
+}
+
+/// The audit finding's first example (Certora, 27 Nov 2026), with the
+/// receivable paid down before the repayment is booked: the margin call keeps
+/// its day-7 deadline.
+#[test]
+fn paying_down_the_receivable_first_keeps_the_call_and_its_deadline() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let receivable = active(
+        &s,
+        loan_id,
+        &usd_record(e, Protection::AssignedReceivable, 6_500_000),
+    );
+    // $6,000,000 / $6,500,000: 92.31 %.
+    assert_eq!(margin_call_at(&s, loan_id), START);
+    assert_eq!(default_breach_at(&s, loan_id), START);
+
+    // Day 1: the buyer pays $850,000.
+    s.env.ledger().set_timestamp(START + DAY);
+    pay_down(&s, receivable, 5_650_000);
+    repay_principal(&s, loan_id, 850_000);
+    s.registry.check_coverage(&loan_id);
+
+    let detail = s.registry.coverage_detail(&loan_id);
+    assert_eq!(detail.value, 5_650_000 * UNIT);
+    assert_eq!(detail.debt, 5_150_000 * UNIT as u128);
+    assert_eq!(detail.ltv_bps, 9_116);
+    assert_eq!(detail.margin_call_at, START);
+    assert_eq!(detail.cure_by, START + 7 * DAY);
+    assert_eq!(default_breach_at(&s, loan_id), START);
+}
+
+/// The audit finding's second example (Certora, 27 Nov 2026), with the cash
+/// cover paid down before the repayment is booked: the agent can no longer
+/// release goods on money that has already paid the debt.
+#[test]
+fn paying_down_spent_cash_first_keeps_the_goods_release_honest() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    // Bills of lading A (500 t) and B (200 t) at $10,000/t and $1,200,000 of
+    // cash cover, each in its own lot: $6,000,000 / $8,200,000 = 73.18 %.
+    let bl_a = active(&s, loan_id, &bl(e, 5_000));
+    let bl_b = active(&s, loan_id, &bl(e, 2_000));
+    revalue(&s, bl_a, 10_000);
+    revalue(&s, bl_b, 10_000);
+    let cash = active(
+        &s,
+        loan_id,
+        &usd_record(e, Protection::CashCover, 1_200_000),
+    );
+    assert_eq!(s.registry.coverage_detail(&loan_id).ltv_bps, 7_318);
+    assert_eq!(margin_call_at(&s, loan_id), 0);
+
+    // In between, the cash is neither security nor repaid: $6,000,000 /
+    // $7,000,000 = 85.72 % opens a margin call, cured once the repayment is
+    // booked and checked.
+    pay_down(&s, cash, 0);
+    assert_eq!(margin_call_at(&s, loan_id), START);
+    repay_principal(&s, loan_id, 1_200_000);
+    s.registry.check_coverage(&loan_id);
+    assert_eq!(margin_call_at(&s, loan_id), 0);
+    assert_eq!(s.registry.coverage_detail(&loan_id).ltv_bps, 6_858);
+
+    // $4,800,000 / $5,000,000 without B: 96 %.
+    assert_eq!(
+        s.registry.try_release(&s.agent, &bl_b, &h(e, 10)),
+        Err(Ok(err(SecurityRegistryError::LtvTooHigh)))
+    );
+}
+
+/// Cash cover applied to a loan that stays under-secured: `release` keeps
+/// the spent record (LTV without it is above the advance ratio), but
+/// `pay_down` retires it at once, without the Risk Council.
+#[test]
+fn pay_down_retires_spent_cash_that_release_cannot() {
+    let s = setup();
+    let e = &s.env;
+    let loan_id = loan_with_terms(&s);
+    let a = active(&s, loan_id, &bl(e, 5_000));
+    revalue(&s, a, 10_000);
+    let c = active(
+        &s,
+        loan_id,
+        &usd_record(e, Protection::CashCover, 1_200_000),
+    );
+    // $6,000,000 / $6,200,000: 96.78 %.
+    assert_eq!(margin_call_at(&s, loan_id), START);
+
+    repay_principal(&s, loan_id, 1_200_000);
+    assert_eq!(
+        s.registry.try_release(&s.agent, &c, &h(e, 10)),
+        Err(Ok(err(SecurityRegistryError::LtvTooHigh)))
+    );
+    pay_down(&s, c, 0);
+    let detail = s.registry.coverage_detail(&loan_id);
+    assert_eq!(detail.value, 5_000_000 * UNIT);
+    assert_eq!(detail.ltv_bps, 9_600);
+    assert_eq!(detail.margin_call_at, START);
+    assert_eq!(default_breach_at(&s, loan_id), START);
 }
 
 // ################## NFT ##################

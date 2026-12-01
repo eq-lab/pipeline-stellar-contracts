@@ -150,7 +150,9 @@ pub struct Record {
     /// Empty for a USD record.
     pub commodity: String,
     pub unit: Unit,
-    /// Quantity on the document, or the face amount in USD. 7dp, > 0.
+    /// Quantity on the document, or the face amount in USD, which `pay_down`
+    /// lowers as the money is used. 7dp, > 0 while the record is open; a
+    /// record paid down to 0 is `Released`.
     pub reference_quantity: i128,
     /// Grade in the contract specification, 7dp. 0 = grade not tracked.
     pub reference_grade: i128,

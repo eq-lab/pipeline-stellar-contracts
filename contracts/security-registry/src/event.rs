@@ -70,7 +70,8 @@ pub struct DocAdded {
 }
 
 /// `by_consent` marks the Risk Council's `release_with_consent`;
-/// `reason_hash` is then the consent hash.
+/// `reason_hash` is then the consent hash. After a `pay_down` to 0 it is
+/// that call's evidence hash, and [`RecordPaidDown`] precedes it.
 ///
 /// * topics - `["record_released", loan_id: u32, record_id: u32]`
 /// * data - `[reason_hash: BytesN<32>, by_consent: bool]`
@@ -83,6 +84,24 @@ pub struct RecordReleased {
     pub record_id: u32,
     pub reason_hash: BytesN<32>,
     pub by_consent: bool,
+}
+
+/// Part of a USD record's money has been collected or applied to the debt:
+/// its face went from `previous_quantity` to `new_quantity`. At 0 the record
+/// is closed, and [`RecordReleased`] follows.
+///
+/// * topics - `["record_paid_down", loan_id: u32, record_id: u32]`
+/// * data - `[previous_quantity: i128, new_quantity: i128, evidence_hash: BytesN<32>]`
+#[contractevent]
+#[derive(Clone)]
+pub struct RecordPaidDown {
+    #[topic]
+    pub loan_id: u32,
+    #[topic]
+    pub record_id: u32,
+    pub previous_quantity: i128,
+    pub new_quantity: i128,
+    pub evidence_hash: BytesN<32>,
 }
 
 /// * topics - `["mandate_breach", loan_id: u32]`
