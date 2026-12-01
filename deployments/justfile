@@ -710,7 +710,7 @@ setup-access:
 
     # SECURITY_AGENT and INSPECTION_OPERATOR methods check `can_call` themselves
     # and require immediate execution, so their holders must have delay 0.
-    map_role "$security"   '["register","perfect","handover","attest","add_doc","release","report_mandate_breach","start_enforcement","mark_enforced"]' SECURITY_AGENT
+    map_role "$security"   '["register","perfect","handover","attest","add_doc","release","pay_down","report_mandate_breach","start_enforcement","mark_enforced"]' SECURITY_AGENT
     map_role "$security"   '["record_inspection","approve_inspection"]'                            INSPECTION_OPERATOR
     map_role "$security"   '["set_terms","resolve_flag","release_with_consent","set_inspectors"]'  RISK_COUNCIL
     # The access-manager keeps one role per function, so revalue can't be both
