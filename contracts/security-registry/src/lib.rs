@@ -57,9 +57,15 @@ fn first_mark(v: &Vec<Mark>) -> Option<Mark> {
 }
 
 /// `(found - base) / base`, in bps, rounded half away from zero and saturating
-/// at `i32`. 0 for a base that is not positive: nothing to compare against.
+/// at `i32`, so anything found against a base of 0 saturates (0 against 0 is
+/// 0). 0 for a negative base: nothing to compare against.
 fn variance_bps(found: i128, base: i128) -> i32 {
-    if base <= 0 {
+    // Callers skip a base they don't have (no earlier count, no grade), so a
+    // base of 0 is a real count of nothing.
+    if base == 0 {
+        return found.signum() as i32 * i32::MAX;
+    }
+    if base < 0 {
         return 0;
     }
     let bps = found
