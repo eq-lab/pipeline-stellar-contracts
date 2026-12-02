@@ -337,51 +337,6 @@ fn total_queued_and_claimed_track_shares_under_non_par_rate() {
 }
 
 #[test]
-fn queued_request_pays_rate_in_force_at_claim() {
-    let s = setup();
-    s.share.mock_all_auths().mint(&s.user, &USER_SHARES);
-
-    let sink = Address::generate(&s.env);
-    s.asset
-        .mock_all_auths()
-        .transfer(&s.custodian, &sink, &s.asset.balance(&s.custodian));
-
-    // Queued at par.
-    let shares = 100 * ONE_TOKEN;
-    let (request_id, _) = s
-        .client
-        .mock_all_auths()
-        .request_withdrawal(&s.user, &shares);
-    let sig = sign(&s, request_id, shares);
-
-    // Half the assets cover the request only once the rate is cut to half.
-    s.asset.mock_all_auths().mint(&s.custodian, &(shares / 2));
-    assert!(!s.client.claimable(&request_id));
-
-    s.client.mock_all_auths().set_rate(&(RATE_ONE / 2));
-    assert!(s.client.claimable(&request_id));
-
-    // Raising the rate again makes the same funding insufficient.
-    s.client.mock_all_auths().set_rate(&RATE_ONE);
-    assert!(!s.client.claimable(&request_id));
-    assert_eq!(
-        s.client.try_claim_request(&request_id, &sig, &MAX_DEADLINE),
-        Err(Ok(WithdrawalQueueError::TooEarly.into()))
-    );
-
-    // A further cut lowers the payout of the request already queued.
-    s.client.mock_all_auths().set_rate(&(RATE_ONE / 4));
-    assert_eq!(
-        s.client.claim_request(&request_id, &sig, &MAX_DEADLINE),
-        shares / 4
-    );
-    assert_eq!(s.asset.balance(&s.user), shares / 4);
-    assert_eq!(s.asset.balance(&s.custodian), shares / 4);
-    assert_eq!(s.client.total_claimed(), shares);
-    assert_eq!(s.share.balance(&s.client.address), 0);
-}
-
-#[test]
 fn claimable_view() {
     let s = setup();
     s.share.mock_all_auths().mint(&s.user, &USER_SHARES);
@@ -618,6 +573,10 @@ fn set_rate_invalid_rates() {
     let s = setup();
 
     assert_eq!(
+        s.client.mock_all_auths().try_set_rate(&RATE_ONE),
+        Err(Ok(WithdrawalQueueError::InvalidRate.into()))
+    );
+    assert_eq!(
         s.client.mock_all_auths().try_set_rate(&(RATE_ONE + 1)),
         Err(Ok(WithdrawalQueueError::InvalidRate.into()))
     );
@@ -632,27 +591,18 @@ fn set_rate_invalid_rates() {
 }
 
 #[test]
-fn set_rate_can_be_called_repeatedly() {
+fn set_rate_rejects_repeated_shutdown() {
     let s = setup();
+    let new_rate = RATE_ONE / 4;
 
-    // Down, up, back to par (ends shutdown), then into shutdown again.
-    for rate in [
-        RATE_ONE / 4,
-        RATE_ONE / 8,
-        RATE_ONE / 2,
-        RATE_ONE,
-        RATE_ONE / 3,
-    ] {
-        s.client.mock_all_auths().set_rate(&rate);
-        assert_eq!(s.client.rate(), rate);
-    }
+    s.client.mock_all_auths().set_rate(&new_rate);
+    assert_eq!(s.client.rate(), new_rate);
 
-    // Above par is still rejected after earlier calls.
     assert_eq!(
-        s.client.mock_all_auths().try_set_rate(&(RATE_ONE + 1)),
-        Err(Ok(WithdrawalQueueError::InvalidRate.into()))
+        s.client.mock_all_auths().try_set_rate(&(new_rate / 2)),
+        Err(Ok(WithdrawalQueueError::AlreadyInShutdown.into()))
     );
-    assert_eq!(s.client.rate(), RATE_ONE / 3);
+    assert_eq!(s.client.rate(), new_rate);
 }
 
 #[test]

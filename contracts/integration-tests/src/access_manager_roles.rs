@@ -27,9 +27,7 @@ use soroban_sdk::{
     vec, Address, BytesN, Env, IntoVal, String, Symbol, Val, Vec,
 };
 
-use crate::constants::{
-    EXECUTION_DELAY, MIN_DEPOSIT, SHIFT, TX_LIMIT, VAULT_DECIMALS_OFFSET, WINDOW, WINDOW_LIMIT,
-};
+use crate::constants::{EXECUTION_DELAY, MIN_DEPOSIT, SHIFT, TX_LIMIT, WINDOW, WINDOW_LIMIT};
 
 /// A contract governed by the access-manager: its dedicated role over its full
 /// privileged-method list, plus the two accounts holding that role.
@@ -169,7 +167,7 @@ fn setup<'a>() -> Setup<'a> {
                 String::from_str(&env, "V"),
                 String::from_str(&env, "V"),
                 plusd,
-                VAULT_DECIMALS_OFFSET,
+                0u32,
             ),
         ),
     );
@@ -423,23 +421,27 @@ fn deposit_manager_role_governs_execution() {
 #[test]
 fn withdrawal_queue_role_governs_execution() {
     let s = setup();
-    let function = into_symbol(&s.env, "set_rate");
 
+    // `set_rate` shuts the queue down permanently once called, so the immediate
+    // and delayed paths are each exercised through a distinct governed call.
+    let set_rate = into_symbol(&s.env, "set_rate");
     s.access_manager.execute(
         &s.withdrawal_queue_role_setup.target,
-        &function,
+        &set_rate,
         &into_args(&s.env, &[100i128]),
         &s.withdrawal_queue_role_setup.immediate,
     );
     assert_eq!(s.withdrawal_queue.rate(), 100);
 
+    let set_custodian = into_symbol(&s.env, "set_custodian");
+    let new_custodian = Address::generate(&s.env);
     schedule_and_execute(
         &s,
         &s.withdrawal_queue_role_setup,
-        &function,
-        &into_args(&s.env, &[200i128]),
+        &set_custodian,
+        &into_args(&s.env, core::slice::from_ref(&new_custodian)),
     );
-    assert_eq!(s.withdrawal_queue.rate(), 200);
+    assert_eq!(s.withdrawal_queue.custodian(), new_custodian);
 }
 
 #[test]

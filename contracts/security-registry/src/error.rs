@@ -10,10 +10,7 @@ pub enum SecurityRegistryError {
     NonExistentLot = 2,
     /// A loan already carries 32 open records.
     TooManyRecords = 3,
-    /// A quantity is out of range: a new record's reference and an accepted
-    /// count must be above zero, an inspection's quantity and grade not
-    /// negative, and `pay_down`'s new face not negative and below the
-    /// current one.
+    /// A reference quantity must be greater than zero.
     InvalidQuantity = 4,
     /// A goods record's unit must not be `Usd`; any other record's must.
     InvalidUnit = 5,
@@ -40,7 +37,7 @@ pub enum SecurityRegistryError {
     InvalidRatio = 15,
     /// The lot already has an `Active` counting record: hand it over instead.
     LotAlreadyCounted = 16,
-    /// The call applies to counting records only: `handover`, `pay_down`.
+    /// A handover is between counting records only.
     NotCounting = 17,
     /// A flagged record cannot be handed over.
     Flagged = 18,
@@ -73,14 +70,4 @@ pub enum SecurityRegistryError {
     SameOperator = 31,
     /// The record has no flag to resolve.
     NotFlagged = 32,
-    /// `inspection_id` is not the inspection that flags the record: a later
-    /// breach has taken the flag over (decide again on that one), or it never
-    /// flagged it.
-    FlagChanged = 33,
-    /// Enforcement has started on a counting record of the lot: its goods are
-    /// being sold, or have been, so no other record of the lot may count.
-    LotEnforcementStarted = 34,
-    /// Only a USD record's face can be paid down: a goods record's quantity
-    /// changes only through an accepted inspection or a `handover`.
-    NotUsdRecord = 35,
 }

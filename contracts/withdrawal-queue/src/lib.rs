@@ -201,16 +201,14 @@ impl WithdrawalQueue {
         CustodianSet { new_custodian }.publish(e);
     }
 
-    /// Sets the redemption rate: assets paid per share, scaled by `RATE_ONE`.
-    /// Accepts any value in `(0, RATE_ONE]`, up or down, any number of times.
-    /// Below `RATE_ONE` the queue is in shutdown; `RATE_ONE` ends it. A claim
-    /// pays at the rate in force when it is claimed, including for requests
-    /// queued earlier. Emits `RateSet`.
     #[only_owner]
     pub fn set_rate(e: &Env, new_rate: i128) {
         extend_instance(e);
-        if new_rate <= 0 || new_rate > RATE_ONE {
+        if new_rate <= 0 || new_rate >= RATE_ONE {
             panic_with_error!(e, WithdrawalQueueError::InvalidRate);
+        }
+        if rate(e) != RATE_ONE {
+            panic_with_error!(e, WithdrawalQueueError::AlreadyInShutdown);
         }
 
         set_rate(e, &new_rate);

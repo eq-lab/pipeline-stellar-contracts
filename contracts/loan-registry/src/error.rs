@@ -41,8 +41,7 @@ pub enum LoanRegistryError {
     NonZeroOnDefault = 19,
     /// This repayment was already reversed via `unrecord_payment`.
     RepaymentAlreadyReversed = 20,
-    /// The loan has defaulted and has a pocket (even one with no holders):
-    /// no more disbursements, and none reversed.
+    /// The loan's PLUSD was carved out to its pocket; no new disbursements.
     CarvedOut = 21,
     /// The loan's outstanding balance must be zero for this call.
     OutstandingNotZero = 22,

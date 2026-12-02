@@ -93,15 +93,6 @@ impl MockPocket {
     pub fn set_cover(e: &Env, amount: i128) {
         e.storage().instance().set(&symbol_short!("cover"), &amount);
     }
-
-    /// True unless `set_no_holders` was called.
-    pub fn has_holders(e: &Env, _loan_id: u32) -> bool {
-        !e.storage().instance().has(&symbol_short!("noh"))
-    }
-
-    pub fn set_no_holders(e: &Env) {
-        e.storage().instance().set(&symbol_short!("noh"), &true);
-    }
 }
 
 fn deploy_mock_staked_plusd(e: &Env, shortfall: i128) -> Address {
@@ -679,9 +670,9 @@ fn record_payment_accrues_and_records() {
         perf_fee: 2_500_000,
         oet_alloc: 0,
     };
-    let (repayment_id, to_pocket) = s.registry.record_payment(&loan_id, &repayment);
+    let (repayment_id, carved_out) = s.registry.record_payment(&loan_id, &repayment);
     assert_eq!(repayment_id, 0);
-    assert!(!to_pocket);
+    assert!(!carved_out);
 
     let cumulative = s.registry.cumulative_repayment_data(&loan_id);
     assert_eq!(cumulative.senior_interest, 50_000_000);
@@ -823,32 +814,12 @@ fn record_payment_on_default_allows_recovery_and_rejects_fees() {
 
     // A pure principal recovery is allowed.
     let recovery = principal_repayment(1_000_000);
-    let (_, to_pocket) = s.registry.record_payment(&loan_id, &recovery);
-    assert!(to_pocket);
+    let (_, carved_out) = s.registry.record_payment(&loan_id, &recovery);
+    assert!(carved_out);
     assert_eq!(
         s.registry.outstanding(&loan_id),
         DEFAULT_SENIOR_TRANCHE - 1_000_000
     );
-}
-
-#[test]
-fn a_recovery_for_a_pocket_with_no_holders_does_not_go_to_it() {
-    let s = setup();
-    let loan_id = draw_default_loan(&s);
-    disburse_full(&s, loan_id);
-    exec_via_access_manager(
-        &s,
-        &s.servicer,
-        "set_default",
-        vec![&s.env, loan_id.into_val(&s.env)],
-    );
-    MockPocketClient::new(&s.env, &s.registry.pocket()).set_no_holders();
-
-    let (_, to_pocket) = s
-        .registry
-        .record_payment(&loan_id, &principal_repayment(1_000_000));
-    assert!(!to_pocket);
-    assert!(s.registry.loan_money(&loan_id).carved_out);
 }
 
 #[test]
@@ -1314,26 +1285,6 @@ fn cure_keeps_pocket_and_redefault_does_not_carve_again() {
         MockStakedPlusdClient::new(e, &s.registry.staked_plusd()).calls(),
         1
     );
-}
-
-#[test]
-fn redefault_carves_again_when_the_pocket_has_no_holders() {
-    // The first default found no shares: the vault took the cured loan's
-    // interest since, so a re-default takes its PLUSD too.
-    let s = setup();
-    let loan_id = draw_default_loan(&s);
-    s.registry.disburse(&loan_id, &(DEFAULT_SENIOR_TRANCHE / 2));
-    let e = &s.env;
-    let vault = MockStakedPlusdClient::new(e, &s.registry.staked_plusd());
-
-    exec_via_access_manager(&s, &s.servicer, "set_default", vec![e, loan_id.into_val(e)]);
-    MockPocketClient::new(e, &s.registry.pocket()).set_no_holders();
-    exec_via_access_manager(&s, &s.servicer, "cure", vec![e, loan_id.into_val(e)]);
-    exec_via_access_manager(&s, &s.servicer, "set_default", vec![e, loan_id.into_val(e)]);
-
-    assert_eq!(s.registry.status(&loan_id), LoanStatus::Default);
-    assert!(s.registry.loan_money(&loan_id).carved_out);
-    assert_eq!(vault.calls(), 2);
 }
 
 #[test]

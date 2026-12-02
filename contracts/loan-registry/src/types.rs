@@ -84,11 +84,8 @@ pub struct MutableLoanData {
     /// `unrecord_payment`.
     pub repaid: u128,
     pub written_down: u128,
-    /// Set by the first `set_default`, which opens the loan's pocket and
-    /// moves the vault's PLUSD for the loan into it (none if no shares
-    /// existed); never cleared. Repayments then go to the pocket, after
-    /// `cure` too, unless it has no holders: then they go to the vault like
-    /// a live loan's, and a re-default carves the loan out again.
+    /// Set by the first `set_default`, when the loan's PLUSD moves to its
+    /// pocket; never cleared (after `cure`, repayments still go to the pocket).
     pub carved_out: bool,
     /// Risk-council adjustment (waivers are negative) layered onto the
     /// epoch-derived accrued interest; see [`crate::LoanRegistry::adjust_interest`].
@@ -140,8 +137,5 @@ pub struct LoanMoney {
     pub written_down: u128,
     pub outstanding: u128,
     pub accrued_interest: u128,
-    /// The loan has a pocket (see `MutableLoanData::carved_out`).
-    /// Repayments go to it only if it also has holders
-    /// (`Pocket.has_holders`).
     pub carved_out: bool,
 }

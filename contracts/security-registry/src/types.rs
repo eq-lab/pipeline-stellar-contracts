@@ -150,9 +150,7 @@ pub struct Record {
     /// Empty for a USD record.
     pub commodity: String,
     pub unit: Unit,
-    /// Quantity on the document, or the face amount in USD, which `pay_down`
-    /// lowers as the money is used. 7dp, > 0 while the record is open; a
-    /// record paid down to 0 is `Released`.
+    /// Quantity on the document, or the face amount in USD. 7dp, > 0.
     pub reference_quantity: i128,
     /// Grade in the contract specification, 7dp. 0 = grade not tracked.
     pub reference_grade: i128,
@@ -195,8 +193,7 @@ pub struct NewRecord {
 }
 
 /// A batch of goods, or the money that stands for it, keyed by `lot_id`. At
-/// most one of its records counts at a time, and none once a counting one
-/// has gone under enforcement. Internal: there is no lot view.
+/// most one of its records counts at a time. Internal: there is no lot view.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Lot {
@@ -308,8 +305,7 @@ pub struct Inspection {
     pub approved_at: u64,
     /// Against the record's `reference_quantity`, in bps.
     pub variance_reference_bps: i32,
-    /// Against the lot's latest inspection at approval, in bps; 0 if none,
-    /// `i32::MAX` when that one counted nothing and this one finds goods.
+    /// Against the lot's latest inspection at approval, in bps; 0 if none.
     pub variance_previous_bps: i32,
     /// Against the record's `reference_grade`, in bps; 0 when either grade is 0.
     pub variance_grade_bps: i32,

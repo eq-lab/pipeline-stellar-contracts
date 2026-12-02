@@ -14,27 +14,15 @@ use stellar_contract_utils::pausable::PausableError;
 use super::*;
 
 const LOAN: u32 = 3;
-/// sPLUSD's decimals offset here: 0, so a share is worth one PLUSD unit and
-/// the claim maths reads in PLUSD.
-const VAULT_DECIMALS_OFFSET: u32 = 0;
 
-/// The minter as the vault sees it: every vault entry and exit, and every
-/// carve-out, asks it to release the yield it holds, and every vault view
-/// what it would release. Here there is none.
+/// The minter as the vault sees it: every vault entry and exit asks it to
+/// release the vested yield, and here there is none.
 #[contract]
 pub struct MockMinter;
 
 #[contractimpl]
 impl MockMinter {
     pub fn release_yield() -> i128 {
-        0
-    }
-
-    pub fn release_for_carve_out(_caller: Address, _amount: i128) -> i128 {
-        0
-    }
-
-    pub fn releasable_yield() -> i128 {
         0
     }
 }
@@ -71,7 +59,7 @@ fn setup<'a>() -> Setup<'a> {
             String::from_str(&e, "Staked Pipeline USD"),
             String::from_str(&e, "sPLUSD"),
             plusd_addr.clone(),
-            VAULT_DECIMALS_OFFSET,
+            0u32,
         ),
     );
     let loan_registry = Address::generate(&e);
@@ -297,76 +285,6 @@ fn unrelease_is_refused_after_a_partial_claim_of_an_earlier_release() {
 }
 
 #[test]
-fn a_pocket_opened_with_no_shares_has_no_holders() {
-    // Certora: every LP redeemed before the default. The pocket opens empty
-    // and refuses releases, which nobody could claim: the minter repays the
-    // loan like a live one instead.
-    let s = setup();
-    let lp = staker(&s, 1_000);
-    s.vault.redeem(&1_000, &lp, &lp, &lp);
-    assert_eq!(default_loan(&s, 1_000), 0);
-
-    let p = s.pocket.pocket(&LOAN);
-    assert_eq!((p.supply_at_snapshot, p.held), (0, 0));
-    assert!(!s.pocket.has_holders(&LOAN));
-    assert_eq!(
-        s.pocket.try_release(&LOAN, &1_000, &100),
-        Err(Ok(PocketError::NoHolders.into()))
-    );
-    assert_eq!(
-        s.pocket.try_release(&LOAN, &1_000, &0),
-        Err(Ok(PocketError::NoHolders.into()))
-    );
-    // It still takes part in write-downs, covered by nothing here.
-    assert_eq!(s.pocket.burn(&LOAN, &1_000), (0, 0));
-    assert_backed(&s);
-}
-
-#[test]
-fn a_pocket_with_no_shares_cannot_be_given_plusd() {
-    let s = setup();
-    assert_eq!(
-        s.pocket.try_open(&LOAN, &1, &200, &0),
-        Err(Ok(PocketError::NoHolders.into()))
-    );
-    s.pocket.open(&LOAN, &0, &200, &0);
-    assert!(!s.pocket.has_holders(&LOAN));
-}
-
-#[test]
-fn a_redefault_replaces_a_pocket_with_no_holders() {
-    let s = setup();
-    let lp = staker(&s, 1_000);
-    s.vault.redeem(&1_000, &lp, &lp, &lp);
-    assert_eq!(default_at(&s, LOAN, 1_000, 200), 0);
-
-    // Cured, a new LP stakes, and the loan defaults again: carved out of
-    // the new LP, who now takes its risk.
-    s.e.ledger().set_sequence_number(201);
-    let b = staker(&s, 1_000);
-    assert_eq!(default_at(&s, LOAN, 1_000, 300), 1_000);
-
-    let p = s.pocket.pocket(&LOAN);
-    assert_eq!(
-        (p.snapshot_ledger, p.supply_at_snapshot, p.held),
-        (300, 1_000, 1_000)
-    );
-    assert!(s.pocket.has_holders(&LOAN));
-    assert_eq!(s.pocket.holding(), vec![&s.e, LOAN]);
-    assert_eq!(recover(&s, 1_000, 10), 1_000);
-    assert_eq!(s.pocket.claim(&b, &LOAN), 1_010);
-    assert_backed(&s);
-}
-
-#[test]
-fn a_pocket_with_shares_has_holders() {
-    let s = setup();
-    staker(&s, 1_000);
-    default_loan(&s, 500);
-    assert!(s.pocket.has_holders(&LOAN));
-}
-
-#[test]
 fn a_loan_has_one_pocket() {
     let s = setup();
     staker(&s, 1_000);
@@ -528,10 +446,7 @@ fn a_write_down_is_not_burned_from_younger_pockets() {
     let s = setup();
     staker(&s, 100);
     assert_eq!(default_at(&s, 3, 500, 200), 100);
-    // The empty vault refuses stakes until something lifts it to 1% of par
-    // (1 of the 100 shares at offset 0): yield vesting into it, or this.
     s.e.ledger().set_sequence_number(201);
-    s.plusd_admin.mint(&s.vault.address, &1);
     staker(&s, 1_000);
     assert_eq!(default_at(&s, 4, 500, 202), 500);
 

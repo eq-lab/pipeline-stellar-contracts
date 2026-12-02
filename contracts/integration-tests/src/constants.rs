@@ -3,10 +3,6 @@
 
 pub(crate) const DEPOSIT: i128 = 10_000_000_000;
 
-// sPLUSD's decimals offset, as in every network config: a PLUSD unit buys
-// 10^6 shares at the first deposit.
-pub(crate) const VAULT_DECIMALS_OFFSET: u32 = 6;
-
 // Deposit-manager rate-limit defaults: generous enough that happy-path flows
 // never trip the limiter.
 pub(crate) const MIN_DEPOSIT: i128 = DEPOSIT;

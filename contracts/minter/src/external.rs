@@ -66,13 +66,6 @@ pub fn plusd_transfer(e: &Env, from: &Address, to: &Address, amount: i128) {
     TokenClient::new(e, &store::plusd(e)).transfer(from, to, &amount);
 }
 
-/// `who`'s PLUSD balance. The vault's is its `total_assets`, read here
-/// without calling the vault, which may be the caller (Soroban forbids
-/// re-entry).
-pub fn plusd_balance(e: &Env, who: &Address) -> i128 {
-    TokenClient::new(e, &store::plusd(e)).balance(who)
-}
-
 /// Traps if `who` has no PLUSD trustline.
 pub fn plusd_authorized(e: &Env, who: &Address) -> bool {
     StellarAssetClient::new(e, &store::plusd(e)).authorized(who)
@@ -151,9 +144,6 @@ pub fn registry_undisburse(e: &Env, loan_id: u32, amount: u128) {
     );
 }
 
-/// `registry.record_payment(loan_id, repayment) -> (repayment_id, to_pocket)`:
-/// `to_pocket` if the loan is carved out to a pocket with holders, so the
-/// repayment goes there; otherwise it is booked like a live loan's.
 pub fn registry_record_payment(
     e: &Env,
     loan_id: u32,

@@ -253,9 +253,7 @@ deploy-withdrawal-queue: build
     save_addr withdrawal_queue "$id"
 
 # Deploy Staked Pipeline USD vault.
-# name/symbol/decimals_offset from config `staked_pl_usd.*`; decimals_offset
-# is required (it is fixed at deploy, and the vault's pricing with no shares
-# outstanding relies on it: 6 on every network). The constructor's
+# name/symbol/decimals_offset from config `staked_pl_usd.*`; the constructor's
 # `access_manager` is the vault owner, so the vault is governed through it.
 [group('core contracts')]
 deploy-staked-pl-usd: build
@@ -267,8 +265,7 @@ deploy-staked-pl-usd: build
     access_manager=$(addr access_manager); [ -z "$access_manager" ] && access_manager=access-manager
     name=$(cfg staked_pl_usd.name "Staked Pipeline USD")
     symbol=$(cfg staked_pl_usd.symbol sPLUSD)
-    offset=$(cfg staked_pl_usd.decimals_offset)
-    [ -n "$offset" ] || { echo "config staked_pl_usd.decimals_offset is required" >&2; exit 1; }
+    offset=$(cfg staked_pl_usd.decimals_offset 0)
     asset=$(addr plusd); [ -z "$asset" ] && asset=$(stellar contract id asset --asset "$code:$issuer" --network "$NETWORK")
     echo "staked-pl-usd: owner(access-manager)=$access_manager name='$name' symbol=$symbol asset(PLUSD)=$asset decimals_offset=$offset"
     id=$(submit stellar contract deploy \
@@ -710,7 +707,7 @@ setup-access:
 
     # SECURITY_AGENT and INSPECTION_OPERATOR methods check `can_call` themselves
     # and require immediate execution, so their holders must have delay 0.
-    map_role "$security"   '["register","perfect","handover","attest","add_doc","release","pay_down","report_mandate_breach","start_enforcement","mark_enforced"]' SECURITY_AGENT
+    map_role "$security"   '["register","perfect","handover","attest","add_doc","release","report_mandate_breach","start_enforcement","mark_enforced"]' SECURITY_AGENT
     map_role "$security"   '["record_inspection","approve_inspection"]'                            INSPECTION_OPERATOR
     map_role "$security"   '["set_terms","resolve_flag","release_with_consent","set_inspectors"]'  RISK_COUNCIL
     # The access-manager keeps one role per function, so revalue can't be both
@@ -894,9 +891,9 @@ decrease-window-limit contract amount:
     submit stellar contract invoke --id "$access_manager" --source-account "$account" --network "$NETWORK" \
         -- execute --target "{{ contract }}" --function decrease_window_limit --args "$args" --caller "$admin"
 
-# Set the withdrawal-queue redemption rate (raw i128; 0 < rate <= RATE_ONE =
-# 1_000_000). Below par puts the queue into shutdown; RATE_ONE ends it. Can be
-# called any number of times, in either direction.
+# Put the withdrawal-queue into shutdown by setting its redemption rate below par
+# (raw i128; 0 < rate < RATE_ONE = 1_000_000). One-way: it can only be set once —
+# any later call fails with AlreadyInShutdown.
 [group('manager admin')]
 set-rate contract rate:
     #!/usr/bin/env bash

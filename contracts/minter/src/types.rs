@@ -130,18 +130,15 @@ pub struct CashEntry {
 pub struct Repayment {
     /// Added to `bank_cash`: `offtaker_received - equity_distributed`.
     pub cash: i128,
-    /// Principal repaid; if `to_pocket`, what the Pocket released.
+    /// Principal repaid; for a carved-out loan, what the Pocket released.
     pub principal: i128,
-    /// Senior interest: minted to the Pocket if `to_pocket`, else booked as
+    /// Senior interest: minted to the Pocket if carved out, else booked as
     /// yield for the vault (in the epoch kept under `YieldEpoch`).
     pub interest_minted: i128,
     /// Vault shares minted to the treasury for the fees by `stake_fee`; 0
     /// until then.
     pub fee_shares: i128,
-    /// Paid to the loan's Pocket: the loan is carved out, and its Pocket has
-    /// holders. A carved-out loan whose Pocket has none is repaid like a
-    /// live one.
-    pub to_pocket: bool,
+    pub carved_out: bool,
     /// Zero = not a sale.
     pub sale_id: u32,
     pub reversed: bool,
@@ -150,34 +147,17 @@ pub struct Repayment {
 /// Yield for the vault that is booked but not yet fully released into it.
 /// What is booked during an epoch (see `YIELD_EPOCH`) is minted to the minter
 /// then and released into the vault linearly over the next one.
-///
-/// A loss takes part of the yield held before it reaches the vault (see the
-/// minter's `release_for_loss`). It shrinks `accruing` and `vesting` by the
-/// same share, so what is left of each vests as before. The `_booked` fields
-/// keep what was booked, which is what `cancel_yield` can take back.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct YieldSchedule {
     /// The epoch the fields below are as of.
     pub epoch: u64,
-    /// Booked during `epoch`, less what losses took; vests over `epoch + 1`.
+    /// Booked during `epoch`; vests over `epoch + 1`.
     pub accruing: i128,
-    /// Booked during `epoch - 1`, less what losses took; vesting over
-    /// `epoch`.
+    /// Booked during `epoch - 1`; vesting over `epoch`.
     pub vesting: i128,
     /// The part of `vesting` already released.
     pub released: i128,
-    /// Booked during `epoch`, less what was taken back.
-    pub accruing_booked: i128,
-    /// Booked during `epoch - 1`, less what was taken back.
-    pub vesting_booked: i128,
-}
-
-impl YieldSchedule {
-    /// The yield held for the vault, not released yet.
-    pub fn held(&self) -> i128 {
-        self.accruing + self.vesting - self.released
-    }
 }
 
 /// A repayment's fees, not minted yet. Until `unlocks_at` the repayment can

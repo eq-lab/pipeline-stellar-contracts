@@ -10,4 +10,3 @@ mod constants;
 mod access_manager_roles;
 mod default_flow;
 mod full_user_flow;
-mod mint_price_drift;

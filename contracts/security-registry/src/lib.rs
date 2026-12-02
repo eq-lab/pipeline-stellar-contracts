@@ -57,15 +57,9 @@ fn first_mark(v: &Vec<Mark>) -> Option<Mark> {
 }
 
 /// `(found - base) / base`, in bps, rounded half away from zero and saturating
-/// at `i32`, so anything found against a base of 0 saturates (0 against 0 is
-/// 0). 0 for a negative base: nothing to compare against.
+/// at `i32`. 0 for a base that is not positive: nothing to compare against.
 fn variance_bps(found: i128, base: i128) -> i32 {
-    // Callers skip a base they don't have (no earlier count, no grade), so a
-    // base of 0 is a real count of nothing.
-    if base == 0 {
-        return found.signum() as i32 * i32::MAX;
-    }
-    if base < 0 {
+    if base <= 0 {
         return 0;
     }
     let bps = found
@@ -203,16 +197,14 @@ impl SecurityRegistry {
     /// `PendingPerfection` -> `Active`: the security is legally effective.
     /// Adds `evidence_hash` as a `Perfection` doc; counts as the agent's
     /// first confirmation. A counting record's lot must have no `Active`
-    /// counting record (replacing one is a `handover`), and must never have
-    /// had one go under enforcement: those goods are being sold, so a
-    /// later paper for them stays `PendingPerfection` until released.
+    /// counting record: replacing one is a `handover`.
     #[when_not_paused]
     pub fn perfect(e: &Env, caller: Address, record_id: u32, evidence_hash: BytesN<32>) {
         Self::ensure_can_call(e, &caller, "perfect");
         extend_instance(e);
         let mut record = store::get_record(e, record_id);
         Self::ensure_status(e, &record, RecordStatus::PendingPerfection);
-        Self::ensure_lot_can_count(e, &record);
+        Self::ensure_lot_uncounted(e, &record);
         Self::activate(e, &mut record, caller, evidence_hash.clone());
         store::set_record(e, &record);
 
@@ -324,48 +316,6 @@ impl SecurityRegistry {
         Self::release_record(e, record, reason_hash, false);
     }
 
-    /// Lowers an `Active` USD record's face to `new_quantity` once part of
-    /// its money has been collected or applied to the debt: a receivable paid
-    /// down, cash cover applied. `new_quantity` is the face left, not the
-    /// amount paid; it must be below the current face, so a resubmitted call
-    /// cannot apply twice, and 0 closes the record as `Released`. No LTV
-    /// check: this records money that left the security rather than freeing
-    /// any, and `handover` already lets the agent replace a USD paper with a
-    /// smaller one. Book it before the repayment the money funds, so the same
-    /// money never counts both as collateral and as lower debt.
-    #[when_not_paused]
-    pub fn pay_down(
-        e: &Env,
-        caller: Address,
-        record_id: u32,
-        new_quantity: i128,
-        evidence_hash: BytesN<32>,
-    ) {
-        Self::ensure_can_call(e, &caller, "pay_down");
-        extend_instance(e);
-        let mut record = store::get_record(e, record_id);
-        Self::ensure_can_pay_down(e, &record, new_quantity);
-
-        let previous_quantity = record.reference_quantity;
-        record.reference_quantity = new_quantity;
-        // Published before the write so that, at 0, it precedes the
-        // `RecordReleased` that `release_record` emits.
-        event::RecordPaidDown {
-            loan_id: record.loan_id,
-            record_id,
-            previous_quantity,
-            new_quantity,
-            evidence_hash: evidence_hash.clone(),
-        }
-        .publish(e);
-        if new_quantity == 0 {
-            Self::release_record(e, record, evidence_hash, false);
-        } else {
-            store::set_record(e, &record);
-            Self::update_margin_call(e, record.loan_id);
-        }
-    }
-
     /// The agent reports a breach of the security mandate on a loan that is
     /// not `Closed`. Records nothing but the event.
     #[when_not_paused]
@@ -385,9 +335,7 @@ impl SecurityRegistry {
         .publish(e);
     }
 
-    /// `Active` -> `UnderEnforcement`, on a `Default` loan. A counting record
-    /// takes its lot out of value for good: no other record of the lot may
-    /// be perfected to count (`LotEnforcementStarted`).
+    /// `Active` -> `UnderEnforcement`, on a `Default` loan.
     #[when_not_paused]
     pub fn start_enforcement(e: &Env, caller: Address, record_id: u32) {
         Self::ensure_can_call(e, &caller, "start_enforcement");
@@ -400,9 +348,6 @@ impl SecurityRegistry {
 
         record.status = RecordStatus::UnderEnforcement;
         store::set_record(e, &record);
-        if record.protection.counts() {
-            store::set_lot_enforcement_started(e, record.lot_id);
-        }
 
         event::EnforcementStarted {
             loan_id: record.loan_id,
@@ -514,9 +459,8 @@ impl SecurityRegistry {
     /// entered it. Computes the variances against the record it was entered
     /// for, and flags that record, while it is open, when one is out of
     /// tolerance; only `resolve_flag` clears a flag, and a later breach takes
-    /// it over, failing any pending decision on the earlier one
-    /// (`FlagChanged`). An inspection that measures quantity becomes the lot's
-    /// latest unless an approved one has a newer `inspected_at`, so
+    /// it over. An inspection that measures quantity becomes the lot's latest
+    /// unless an approved one has a newer `inspected_at`, so
     /// `variance_previous_bps` compares against the latest at approval. The
     /// lot's counted goods record can be flagged too, against its own
     /// references: by a count that becomes the lot's latest, and by any
@@ -609,29 +553,15 @@ impl SecurityRegistry {
     /// inspection measured the record's reference and clears the flag.
     /// `TopUpRequired` clears it and opens a margin call if LTV is above
     /// `advance_ratio_bps`, stale price or not. `Escalated` leaves it in place.
-    ///
-    /// `inspection_id` names the flagging inspection the decision was made
-    /// on, which binds a scheduled call to it: if a later breach takes the
-    /// flag over before the call executes, it fails with `FlagChanged`. Such
-    /// a call can never succeed, because an inspection never regains a flag
-    /// it has lost: cancel it, or let it expire.
     #[only_owner]
     #[when_not_paused]
-    pub fn resolve_flag(
-        e: &Env,
-        record_id: u32,
-        inspection_id: u32,
-        outcome: FlagOutcome,
-        reason_hash: BytesN<32>,
-    ) {
+    pub fn resolve_flag(e: &Env, record_id: u32, outcome: FlagOutcome, reason_hash: BytesN<32>) {
         extend_instance(e);
         let mut record = store::get_record(e, record_id);
         Self::ensure_open(e, &record);
-        if record.flagged_by == 0 {
+        let inspection_id = record.flagged_by;
+        if inspection_id == 0 {
             panic_with_error!(e, SecurityRegistryError::NotFlagged);
-        }
-        if record.flagged_by != inspection_id {
-            panic_with_error!(e, SecurityRegistryError::FlagChanged);
         }
 
         match outcome {
@@ -1405,18 +1335,12 @@ impl SecurityRegistry {
         }
     }
 
-    /// A counting record may become `Active` only in a lot where no counting
-    /// record ever went under enforcement (that record has left
-    /// `counted_records`, so the second check alone would miss it) and no
-    /// other counting record is `Active`.
-    fn ensure_lot_can_count(e: &Env, record: &Record) {
-        if !record.protection.counts() {
-            return;
-        }
-        if store::is_lot_enforcement_started(e, record.lot_id) {
-            panic_with_error!(e, SecurityRegistryError::LotEnforcementStarted);
-        }
-        if Self::counted_record_of_lot(e, record.loan_id, record.lot_id).is_some() {
+    /// A counting record may not become `Active` beside another `Active`
+    /// counting record of its lot.
+    fn ensure_lot_uncounted(e: &Env, record: &Record) {
+        if record.protection.counts()
+            && Self::counted_record_of_lot(e, record.loan_id, record.lot_id).is_some()
+        {
             panic_with_error!(e, SecurityRegistryError::LotAlreadyCounted);
         }
     }
@@ -1432,23 +1356,6 @@ impl SecurityRegistry {
         }
         if from.flagged_by != 0 {
             panic_with_error!(e, SecurityRegistryError::Flagged);
-        }
-    }
-
-    /// The agent may pay down an `Active`, counting USD record to a new face
-    /// that is not negative and below the current one. The kind comes first:
-    /// a goods or insurance record can never be paid down, whatever its
-    /// status.
-    fn ensure_can_pay_down(e: &Env, record: &Record, new_quantity: i128) {
-        if record.protection.is_goods() {
-            panic_with_error!(e, SecurityRegistryError::NotUsdRecord);
-        }
-        if !record.protection.counts() {
-            panic_with_error!(e, SecurityRegistryError::NotCounting);
-        }
-        Self::ensure_status(e, record, RecordStatus::Active);
-        if new_quantity < 0 || new_quantity >= record.reference_quantity {
-            panic_with_error!(e, SecurityRegistryError::InvalidQuantity);
         }
     }
 

@@ -167,13 +167,7 @@ pub struct YieldBooked {
     pub amount: i128,
 }
 
-/// Yield moved from the minter into the vault: what vested since the last
-/// release and, before a loss or a carve-out, the part of the yield still
-/// held that it takes. Emitted by every release: `release_yield` (so every
-/// sPLUSD deposit, mint, withdraw and redeem), and every yield booking or
-/// cancellation, stake (fees, wires in), loss absorption and carve-out.
-/// `amount` is 0 when nothing was released. Each comes with a PLUSD
-/// `transfer` of the same amount from the minter to the vault.
+/// Vested yield moved from the minter into the vault.
 ///
 /// * topics - `["yield_released"]`
 #[contractevent]
@@ -213,8 +207,6 @@ pub struct FeeStaked {
 
 /// Emitted whenever a loss is booked: `pulled` from the vault and burned,
 /// then `covered` from the pockets; the rest went to `unabsorbed_total`.
-/// What the yield held for the vault took of it went into the vault just
-/// before (the `YieldReleased` before this event) and is part of `pulled`.
 ///
 /// * topics - `["loss_absorbed"]`
 /// * data - `[requested: i128, pulled: i128, covered: i128]`
