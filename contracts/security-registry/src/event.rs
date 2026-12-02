@@ -249,8 +249,12 @@ pub struct DefaultBreachCleared {
     pub ltv_bps: u32,
 }
 
+/// The variances are against `record_id`; `out_of_tolerance` marks one above
+/// its tolerance. The records the inspection flagged are the [`RecordFlagged`]
+/// events that follow.
+///
 /// * topics - `["inspection_recorded", loan_id: u32, record_id: u32, inspection_id: u32]`
-/// * data - `[lot_id: u32, inspector: Address, kind: InspectionKind]`
+/// * data - `[lot_id: u32, inspector: Address, kind: InspectionKind, variance_reference_bps: i32, variance_previous_bps: i32, variance_grade_bps: i32, out_of_tolerance: bool]`
 #[contractevent]
 #[derive(Clone)]
 pub struct InspectionRecorded {
@@ -263,31 +267,13 @@ pub struct InspectionRecorded {
     pub lot_id: u32,
     pub inspector: Address,
     pub kind: InspectionKind,
-}
-
-/// The variances are against `record_id`; `out_of_tolerance` marks one above
-/// its tolerance. The records the approval flagged are the [`RecordFlagged`]
-/// events that follow.
-///
-/// * topics - `["inspection_approved", loan_id: u32, record_id: u32, inspection_id: u32]`
-/// * data - `[approved_by: Address, variance_reference_bps: i32, variance_previous_bps: i32, variance_grade_bps: i32, out_of_tolerance: bool]`
-#[contractevent]
-#[derive(Clone)]
-pub struct InspectionApproved {
-    #[topic]
-    pub loan_id: u32,
-    #[topic]
-    pub record_id: u32,
-    #[topic]
-    pub inspection_id: u32,
-    pub approved_by: Address,
     pub variance_reference_bps: i32,
     pub variance_previous_bps: i32,
     pub variance_grade_bps: i32,
     pub out_of_tolerance: bool,
 }
 
-/// The approval of `inspection_id` flagged `record_id`: the record it was
+/// Recording `inspection_id` flagged `record_id`: the record it was
 /// entered for, or the lot's counted goods record. Replaces any earlier flag
 /// on the record. The flag stays until [`FlagResolved`] with `Accepted` or
 /// `TopUpRequired`; a record that closes keeps it, but it can no longer be
