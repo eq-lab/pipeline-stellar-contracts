@@ -27,6 +27,11 @@ pub use storage::Reporters;
 use external as ext;
 use storage as store;
 
+/// The vault is impaired, and refuses entries, while it holds less than
+/// par / `IMPAIRED_FLOOR_DIVISOR` (1%) of the PLUSD its shares were issued
+/// for. A larger divisor lowers the floor. See `impaired`.
+pub const IMPAIRED_FLOOR_DIVISOR: i128 = 100;
+
 #[contract]
 pub struct StakedPipelineUSD;
 
@@ -224,12 +229,9 @@ impl StakedPipelineUSD {
     ) -> i128 {
         extend_instance(e);
         operator.require_auth();
-        if shares > Self::max_mint(e, receiver.clone()) {
-            panic_with_error!(e, VaultTokenError::VaultExceededMaxMint);
-        }
         Self::tracked(e, receiver, None, || {
-            Self::release_vested_yield(e, operator);
-            let assets = Self::to_assets(e, shares, ext::plusd_held(e), Rounding::Ceil);
+            let held = Self::entry_held(e, operator);
+            let assets = Self::to_assets(e, shares, held, Rounding::Ceil);
             let paid = max_assets.unwrap_or(assets);
             if assets > paid {
                 panic_with_error!(e, StakedPlusdError::MaxAssetsExceeded);
@@ -252,8 +254,8 @@ impl StakedPipelineUSD {
     /// `mint_with_max`, which sends the rest back itself. This contract's
     /// `deposit` and `mint` can't call OZ's: those price with
     /// `Vault::preview_*` and would skip this contract's pricing. The caller
-    /// has authorized `operator` and checked `max_deposit` or `max_mint`.
-    /// Refuses to mint zero shares.
+    /// has authorized `operator` and priced with `entry_held`. Refuses to
+    /// mint zero shares.
     fn enter(
         e: &Env,
         paid: i128,
@@ -318,6 +320,65 @@ impl StakedPipelineUSD {
             .checked_add(1)
             .unwrap_or_else(|| panic_with_error!(e, VaultTokenError::MathOverflow));
         (shares, plusd)
+    }
+
+    /// Whether the vault, priced at `vault_assets`, is impaired: shares are
+    /// outstanding and `vault_assets` is less than par (one PLUSD unit per
+    /// 10^offset shares) / `IMPAIRED_FLOOR_DIVISOR`.
+    ///
+    /// A loss (`pull`) or a default (`carve_out`) that takes (nearly) all of
+    /// the vault leaves the shares outstanding with (nearly) nothing behind
+    /// them. Priced at that, a dust entry would buy almost all of the supply,
+    /// and with it the income that vests into the vault next. At the floor,
+    /// buying 99% of the supply takes 99% of par in PLUSD, so the income it
+    /// takes is ordinary yield on capital put in. The vault reopens once
+    /// income vesting into it, or PLUSD sent to it, lifts it to the floor.
+    ///
+    /// Never while the floor is under one PLUSD unit (shares worth under
+    /// `IMPAIRED_FLOOR_DIVISOR` units at par): there it protects nothing, and
+    /// exits alone can leave such a supply with no PLUSD behind it. Below par,
+    /// OZ's virtual asset pays each exit a fraction of a unit over its share,
+    /// so the last exits can take the last units and leave a few shares.
+    fn impaired(e: &Env, vault_assets: i128) -> bool {
+        let supply = Base::total_supply(e);
+        // The shares one PLUSD unit of floor stands for. The offset is at
+        // most 10, so this is at most 10^12.
+        let floor_unit = Self::virtual_shares(e) * IMPAIRED_FLOOR_DIVISOR;
+        // Saturating rounds towards "not impaired", which only a vault
+        // holding over i128::MAX / 10^12 PLUSD units could reach.
+        supply >= floor_unit && vault_assets.saturating_mul(floor_unit) < supply
+    }
+
+    /// The PLUSD an entry (`deposit`, `mint`, `mint_with_max`) prices with:
+    /// has the minter release the vested yield (`release_vested_yield`),
+    /// then refuses an impaired vault with `VaultImpaired` (see `impaired`).
+    /// What the vault holds after the release is what `total_assets` reads
+    /// before it, so the entry fails exactly when `max_deposit` and
+    /// `max_mint` say 0. Reads nothing `price` doesn't: no key is added to
+    /// the entry's footprint.
+    fn entry_held(e: &Env, operator: &Address) -> i128 {
+        Self::release_vested_yield(e, operator);
+        let held = ext::plusd_held(e);
+        if Self::impaired(e, held) {
+            panic_with_error!(e, StakedPlusdError::VaultImpaired);
+        }
+        held
+    }
+
+    /// `max_deposit` and `max_mint`: 0 while the vault is impaired, with the
+    /// minter's releasable yield counted (an entry releases it first), and
+    /// no limit otherwise.
+    ///
+    /// The entry points can't call these views: from the minter's
+    /// `stake_for`, `total_assets` would call back into the minter, which
+    /// Soroban forbids. They run the same check after their release
+    /// instead (`entry_held`).
+    fn entry_limit(e: &Env) -> i128 {
+        if Self::impaired(e, Self::total_assets(e)) {
+            0
+        } else {
+            i128::MAX
+        }
     }
 
     /// The virtual shares OZ's pricing adds: 10^offset. OZ's
@@ -429,6 +490,27 @@ impl FungibleVault for StakedPipelineUSD {
         Self::to_assets(e, shares, Self::total_assets(e), Rounding::Floor)
     }
 
+    /// The most PLUSD `deposit` takes now: no limit (`i128::MAX`), except 0
+    /// while the vault is impaired. It is impaired while shares are
+    /// outstanding and it holds, counting the yield this call would
+    /// release, under 1% of the PLUSD they were issued for at par: a loss or
+    /// a default took (nearly) all of it. `deposit`, `mint` and
+    /// `mint_with_max` then fail with `VaultImpaired` (#50), until income
+    /// vesting into the vault or PLUSD sent to it lifts it back to 1%. Never
+    /// while 1% of par is under one PLUSD unit.
+    ///
+    /// The same for every `receiver`. Doesn't reflect the other ways a
+    /// deposit fails: a pause, or a carve-out in this ledger.
+    fn max_deposit(e: &Env, _receiver: Address) -> i128 {
+        Self::entry_limit(e)
+    }
+
+    /// The most shares `mint` and `mint_with_max` mint now: no limit, except
+    /// 0 while the vault is impaired (see `max_deposit`).
+    fn max_mint(e: &Env, _receiver: Address) -> i128 {
+        Self::entry_limit(e)
+    }
+
     /// The PLUSD `owner`'s shares are worth now, rounded down: the most
     /// `withdraw` lets it take.
     fn max_withdraw(e: &Env, owner: Address) -> i128 {
@@ -470,18 +552,16 @@ impl FungibleVault for StakedPipelineUSD {
     /// Has the minter release the vested yield into the vault first, so the
     /// price includes it. Fails with `NotConfigured` before `set_reporters`,
     /// `CarveOutLedger` in a carve-out ledger, `EnforcedPause` while this
-    /// vault or the minter is paused, and `ZeroShares` if `assets` buys no
+    /// vault or the minter is paused, `VaultImpaired` while the vault is
+    /// impaired (see `max_deposit`), and `ZeroShares` if `assets` buys no
     /// share.
     #[when_not_paused]
     fn deposit(e: &Env, assets: i128, receiver: Address, from: Address, operator: Address) -> i128 {
         extend_instance(e);
         operator.require_auth();
-        if assets > Self::max_deposit(e, receiver.clone()) {
-            panic_with_error!(e, VaultTokenError::VaultExceededMaxDeposit);
-        }
         Self::tracked(e, &receiver, None, || {
-            Self::release_vested_yield(e, &operator);
-            let shares = Self::to_shares(e, assets, ext::plusd_held(e), Rounding::Floor);
+            let held = Self::entry_held(e, &operator);
+            let shares = Self::to_shares(e, assets, held, Rounding::Floor);
             Self::enter(e, assets, assets, shares, &receiver, &from, &operator);
             shares
         })
@@ -495,7 +575,8 @@ impl FungibleVault for StakedPipelineUSD {
     /// Has the minter release the vested yield into the vault first, so the
     /// price includes it. Fails with `NotConfigured` before `set_reporters`,
     /// `CarveOutLedger` in a carve-out ledger, `EnforcedPause` while this
-    /// vault or the minter is paused, and `ZeroShares` if `shares` is 0.
+    /// vault or the minter is paused, `VaultImpaired` while the vault is
+    /// impaired (see `max_deposit`), and `ZeroShares` if `shares` is 0.
     ///
     /// Not for wallets: while yield vests, the cost rises every second, and
     /// a transaction signed for the cost found at simulation fails when it

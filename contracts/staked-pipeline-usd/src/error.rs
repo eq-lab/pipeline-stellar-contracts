@@ -20,4 +20,13 @@ pub enum StakedPlusdError {
     NotCarveOutLedger = 6,
     /// `mint_with_max`: the shares cost more PLUSD than `max_assets`.
     MaxAssetsExceeded = 7,
+    // Numbered clear of the minter's (1-33) and the access manager's (1-11)
+    // codes. A contract error keeps its number through the calls that stake
+    // (`record_wire_in`, `stake_fee`, `assign_wire_in` through `execute`), so
+    // with a number they use, their callers would read it as theirs.
+    /// `deposit`, `mint` or `mint_with_max` while the vault is impaired: a
+    /// loss or a default left it under 1% of the PLUSD its shares were
+    /// issued for at par (see `max_deposit`). `max_deposit` and `max_mint`
+    /// are 0 then.
+    VaultImpaired = 50,
 }

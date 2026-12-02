@@ -19,7 +19,7 @@ use security_registry::{
     Control, ControlKind, NewRecord, PaymentTerm, Perfection, Protection, RecordStatus,
     SecurityRegistry, SecurityRegistryClient, Terms, Unit,
 };
-use staked_pipeline_usd::{StakedPipelineUSD, StakedPipelineUSDClient};
+use staked_pipeline_usd::{StakedPipelineUSD, StakedPipelineUSDClient, StakedPlusdError};
 use stellar_contract_utils::pausable::PausableError;
 
 use crate::constants::{DAY, VAULT_DECIMALS_OFFSET};
@@ -28,7 +28,8 @@ use crate::full_user_flow::{assert_within_simulation, Usage};
 use soroban_sdk::{
     testutils::{Address as _, IssuerFlags, Ledger as _},
     token::{StellarAssetClient, TokenClient},
-    vec, Address, BytesN, Env, IntoVal, MuxedAddress, String, Symbol, TryFromVal, Val, Vec,
+    vec, Address, BytesN, Env, Error, IntoVal, InvokeError, MuxedAddress, String, Symbol,
+    TryFromVal, Val, Vec,
 };
 
 const UNIT: i128 = 10_000_000;
@@ -58,6 +59,19 @@ impl<'a> Setup<'a> {
     fn exec(&self, target: &Address, func: &str, args: Vec<Val>) -> Val {
         self.am
             .execute(target, &Symbol::new(&self.env, func), &args, &self.admin)
+    }
+
+    /// `exec` that returns how the call failed instead of panicking. The
+    /// value is dropped, so results compare with `assert_eq!`.
+    fn try_exec(
+        &self,
+        target: &Address,
+        func: &str,
+        args: Vec<Val>,
+    ) -> Result<(), Result<Error, InvokeError>> {
+        self.am
+            .try_execute(target, &Symbol::new(&self.env, func), &args, &self.admin)
+            .map(|_| ())
     }
 
     fn whitelist(&self, who: &Address) {
@@ -1437,4 +1451,129 @@ fn a_default_needs_the_same_footprint_whatever_it_takes_of_the_held_yield() {
     assert_eq!(held, 0);
     assert_within_simulation(&part, &all);
     assert_within_simulation(&all, &part);
+}
+
+// ################## A VAULT A LOSS OR A DEFAULT EMPTIED ##################
+
+/// Certora's "a loss larger than the vault empties it": A staked 1,000 by
+/// wire-in, then a 1,000 expense took all of it, at ledger 200, 1,000 s
+/// into epoch 12. `x` and `c` hold 1 and 1,000 PLUSD outside the vault.
+fn emptied_by_a_loss(s: &mut Setup) -> (Address, Address, Address) {
+    let a = s.lp();
+    s.wire_in(&a, 1_000 * UNIT, 1);
+    let x = holder_outside_vault(s, UNIT, 2);
+    let c = holder_outside_vault(s, 1_000 * UNIT, 3);
+    s.env.ledger().set_sequence_number(200);
+    s.env.ledger().set_timestamp(12 * YIELD_EPOCH + 1_000);
+    expense(s, 1_000 * UNIT, 5);
+    assert_eq!(s.vault.total_assets(), 0);
+    assert!(s.vault.balance(&a) > 0);
+    assert_eq!(s.minter.unabsorbed_total(), 0);
+    (a, x, c)
+}
+
+#[test]
+fn a_loss_that_empties_the_vault_refuses_stakes() {
+    let mut s = setup();
+    let (_a, x, c) = emptied_by_a_loss(&mut s);
+    let impaired = Err(Ok(StakedPlusdError::VaultImpaired.into()));
+
+    // In the loss's ledger, as in Certora's PoC; real capital too.
+    assert_eq!((s.vault.max_deposit(&x), s.vault.max_mint(&x)), (0, 0));
+    assert_eq!(s.vault.try_deposit(&100, &x, &x, &x), impaired);
+    assert_eq!(s.vault.try_deposit(&(1_000 * UNIT), &c, &c, &c), impaired);
+    assert_eq!(
+        s.vault.try_mint_with_max(&1_000_000, &UNIT, &x, &x, &x),
+        impaired
+    );
+
+    // A wire-in can't be staked for an LP; escrowed, it goes through, and
+    // is assigned once PLUSD sent to the vault lifts it to 1% of par. The
+    // vault's error reaches the minter's and the access manager's callers
+    // with its number, one neither contract uses: not read as theirs.
+    let through_caller = Error::from_contract_error(StakedPlusdError::VaultImpaired as u32);
+    let e = s.env.clone();
+    let lp = s.lp();
+    let minter = s.minter.address.clone();
+    assert_eq!(
+        s.minter
+            .try_record_wire_in(&s.admin, &lp, &UNIT, &0, &h(&e, 6)),
+        Err(Ok(through_caller))
+    );
+    let id = s
+        .minter
+        .record_wire_in(&s.admin, &minter, &UNIT, &0, &h(&e, 7));
+    let assign = vec![&e, id.into_val(&e), lp.into_val(&e)];
+    assert_eq!(
+        s.try_exec(&minter, "assign_wire_in", assign.clone()),
+        Err(Ok(through_caller))
+    );
+
+    s.plusd.transfer(&c, &s.vault.address, &(10 * UNIT));
+    assert_eq!(s.vault.max_deposit(&lp), i128::MAX);
+    assert_eq!(s.try_exec(&minter, "assign_wire_in", assign), Ok(()));
+    assert_about(worth(&s, &lp), UNIT);
+    s.assert_invariant();
+}
+
+#[test]
+fn income_vesting_into_an_emptied_vault_reopens_it() {
+    let mut s = setup();
+    let (a, x, c) = emptied_by_a_loss(&mut s);
+    s.env.ledger().set_sequence_number(201);
+    s.env.ledger().set_timestamp(12 * YIELD_EPOCH + 1_010);
+    s.minter
+        .record_income(&s.admin, &(100 * UNIT), &0, &h(&s.env, 6));
+
+    // It vests over epoch 13: 10, 1% of the 1,000 A staked, after 3 days.
+    let epoch_13 = 13 * YIELD_EPOCH;
+    s.env.ledger().set_sequence_number(300);
+    s.env.ledger().set_timestamp(epoch_13 + 2 * DAY);
+    assert_eq!(s.vault.max_deposit(&x), 0);
+    assert_eq!(
+        s.vault.try_deposit(&100, &x, &x, &x),
+        Err(Ok(StakedPlusdError::VaultImpaired.into()))
+    );
+
+    s.env.ledger().set_sequence_number(301);
+    s.env.ledger().set_timestamp(epoch_13 + 3 * DAY + 60);
+    assert_eq!(s.vault.max_deposit(&c), i128::MAX);
+    let a_at_reopen = worth(&s, &a);
+    s.vault.deposit(&(1_000 * UNIT), &c, &c, &c);
+
+    s.env.ledger().set_sequence_number(400);
+    s.env.ledger().set_timestamp(epoch_13 + YIELD_EPOCH);
+    s.minter.release_yield();
+    let a_out = s.vault.redeem(&s.vault.balance(&a), &a, &a, &a);
+    let c_out = s.vault.redeem(&s.vault.balance(&c), &c, &c, &c);
+    // A keeps the 10.0 that vested before C came back, and ~1% of the 90
+    // after (10.89; without the guard, a dust stake in the loss's ledger
+    // left it 0.99, and C's stake 0.0000001). C's 1,000 earns the rest.
+    assert!(a_at_reopen >= 10 * UNIT);
+    assert!((a_at_reopen..109 * UNIT / 10).contains(&a_out));
+    assert_eq!(a_out + c_out, 1_100 * UNIT);
+    s.assert_invariant();
+}
+
+/// M-07's path: a default carves the whole vault out.
+#[test]
+fn a_default_that_empties_the_vault_refuses_stakes() {
+    let mut s = setup();
+    let e = s.env.clone();
+    let a = s.lp();
+    s.wire_in(&a, 1_000 * UNIT, 1);
+    let c = holder_outside_vault(&mut s, 1_000 * UNIT, 2);
+    let loan_id = draw_and_disburse(&s, 1_000 * UNIT);
+    e.ledger().set_sequence_number(200);
+    e.ledger().set_timestamp(YEAR);
+    loan_call(&s, "set_default", loan_id, None);
+    assert_eq!(s.vault.total_assets(), 0);
+
+    e.ledger().set_sequence_number(201);
+    assert_eq!(s.vault.max_deposit(&c), 0);
+    assert_eq!(
+        s.vault.try_deposit(&100, &c, &c, &c),
+        Err(Ok(StakedPlusdError::VaultImpaired.into()))
+    );
+    s.assert_invariant();
 }
