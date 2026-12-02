@@ -67,10 +67,6 @@ pub enum SecurityRegistryError {
     InvalidInspectionDate = 28,
     /// A record already carries 64 inspections.
     TooManyInspections = 29,
-    /// The inspection has already been approved.
-    AlreadyApproved = 30,
-    /// The operator who entered an inspection may not approve it.
-    SameOperator = 31,
     /// The record has no flag to resolve.
     NotFlagged = 32,
     /// `inspection_id` is not the inspection that flags the record: a later

@@ -711,7 +711,7 @@ setup-access:
     # SECURITY_AGENT and INSPECTION_OPERATOR methods check `can_call` themselves
     # and require immediate execution, so their holders must have delay 0.
     map_role "$security"   '["register","perfect","handover","attest","add_doc","release","pay_down","report_mandate_breach","start_enforcement","mark_enforced"]' SECURITY_AGENT
-    map_role "$security"   '["record_inspection","approve_inspection"]'                            INSPECTION_OPERATOR
+    map_role "$security"   '["record_inspection"]'                                                 INSPECTION_OPERATOR
     map_role "$security"   '["set_terms","resolve_flag","release_with_consent","set_inspectors"]'  RISK_COUNCIL
     # The access-manager keeps one role per function, so revalue can't be both
     # TRUSTEE and RISK_COUNCIL: the price feed needs it without delay. An account
@@ -754,7 +754,7 @@ setup-access:
     grant_all RISK_COUNCIL risk_council          # loan origination + rollovers, risk actions + reversals, time-locked
     grant_all CASH_REPORTER cash_reporter        # books wires in, repayments, income on the minter
     grant_all SECURITY_AGENT security_agent      # writes and attests security records
-    grant_all INSPECTION_OPERATOR inspection_operator  # enters and approves inspections, at least two members
+    grant_all INSPECTION_OPERATOR inspection_operator  # enters inspections
     grant_all PAUSER pauser                      # emergency pause
     grant_all UPGRADER upgrader                  # contract upgrades
 

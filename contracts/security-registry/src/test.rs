@@ -35,7 +35,6 @@ struct Setup<'a> {
     admin: Address,
     agent: Address,
     operator: Address,
-    second_operator: Address,
     inspector: Address,
     access_manager: AccessManagerClient<'a>,
     loan_registry: LoanRegistryClient<'a>,
@@ -55,7 +54,7 @@ const AGENT_FUNCTIONS: [&str; 10] = [
     "mark_enforced",
 ];
 
-const OPERATOR_FUNCTIONS: [&str; 2] = ["record_inspection", "approve_inspection"];
+const OPERATOR_FUNCTIONS: [&str; 1] = ["record_inspection"];
 
 fn setup<'a>() -> Setup<'a> {
     let env = Env::default();
@@ -114,9 +113,7 @@ fn setup<'a>() -> Setup<'a> {
         &admin,
     );
     let operator = Address::generate(e);
-    let second_operator = Address::generate(e);
     access_manager.grant_role(&inspection_operator, &operator, &0, &admin);
-    access_manager.grant_role(&inspection_operator, &second_operator, &0, &admin);
 
     let registry = SecurityRegistryClient::new(e, &registry_addr);
     let inspector = Address::generate(e);
@@ -129,7 +126,6 @@ fn setup<'a>() -> Setup<'a> {
         admin,
         agent,
         operator,
-        second_operator,
         inspector,
         access_manager,
     }
@@ -369,21 +365,10 @@ fn certificate(s: &Setup, kind: InspectionKind, tenths: i128) -> NewInspection {
     }
 }
 
-fn enter(s: &Setup, record_id: u32, inspection: &NewInspection) -> u32 {
+/// Enters an inspection, which applies at once.
+fn inspect(s: &Setup, record_id: u32, inspection: &NewInspection) -> u32 {
     s.registry
         .record_inspection(&s.operator, &record_id, inspection)
-}
-
-fn approve(s: &Setup, inspection_id: u32) {
-    s.registry
-        .approve_inspection(&s.second_operator, &inspection_id);
-}
-
-/// Enters and approves an inspection.
-fn inspect(s: &Setup, record_id: u32, inspection: &NewInspection) -> u32 {
-    let inspection_id = enter(s, record_id, inspection);
-    approve(s, inspection_id);
-    inspection_id
 }
 
 /// `debt / value` in bps, rounded up, with the loan registry's debt now.
@@ -2361,8 +2346,9 @@ fn the_example_deal_inspections() {
     let lot_id = s.registry.record(&bl_id).lot_id;
 
     // Loading: SGS weighs 1,000.2 t. An inspection may come before perfection.
+    // It applies at entry: +2 bps against the B/L, within the 0.5 % tolerance.
     let input = certificate(&s, InspectionKind::LoadingTally, 10_002);
-    let loading = enter(&s, bl_id, &input);
+    let loading = inspect(&s, bl_id, &input);
     assert_eq!(loading, 1);
     assert!(emitted(
         &s,
@@ -2373,11 +2359,14 @@ fn the_example_deal_inspections() {
             lot_id,
             inspector: s.inspector.clone(),
             kind: InspectionKind::LoadingTally,
+            variance_reference_bps: 2,
+            variance_previous_bps: 0,
+            variance_grade_bps: 0,
+            out_of_tolerance: false,
         }
     ));
-    let entered = s.registry.inspection(&loading);
     assert_eq!(
-        entered,
+        s.registry.inspection(&loading),
         Inspection {
             inspection_id: 1,
             record_id: bl_id,
@@ -2393,34 +2382,15 @@ fn the_example_deal_inspections() {
             certificate_no: input.certificate_no,
             entered_by: s.operator.clone(),
             entered_at: START,
-            approved_by: None,
-            approved_at: 0,
-            variance_reference_bps: 0,
+            variance_reference_bps: 2,
             variance_previous_bps: 0,
             variance_grade_bps: 0,
         }
     );
-
-    e.ledger().set_timestamp(START + DAY);
-    approve(&s, loading);
-    assert!(emitted(
-        &s,
-        event::InspectionApproved {
-            loan_id,
-            record_id: bl_id,
-            inspection_id: loading,
-            approved_by: s.second_operator.clone(),
-            variance_reference_bps: 2,
-            variance_previous_bps: 0,
-            variance_grade_bps: 0,
-            out_of_tolerance: false,
-        }
-    ));
-    let approved = s.registry.inspection(&loading);
-    assert_eq!(approved.approved_by, Some(s.second_operator.clone()));
-    assert_eq!(approved.approved_at, START + DAY);
+    assert_eq!(s.registry.record(&bl_id).flagged_by, 0);
 
     // More found than the paper says: the paper counts.
+    e.ledger().set_timestamp(START + DAY);
     s.loan_registry.disburse(&loan_id, &SENIOR);
     perfect(&s, bl_id);
     revalue(&s, bl_id, 10_000);
@@ -2435,11 +2405,13 @@ fn the_example_deal_inspections() {
     );
     assert!(emitted(
         &s,
-        event::InspectionApproved {
+        event::InspectionRecorded {
             loan_id,
             record_id: bl_id,
             inspection_id: discharge,
-            approved_by: s.second_operator.clone(),
+            lot_id,
+            inspector: s.inspector.clone(),
+            kind: InspectionKind::DischargeSurvey,
             variance_reference_bps: -16,
             variance_previous_bps: -18,
             variance_grade_bps: 0,
@@ -2526,6 +2498,12 @@ fn record_inspection_rejections() {
     let released = register(&s, loan_id, 0, &bl(e, 10));
     release(&s, released);
     rejects(released, &valid, SecurityRegistryError::WrongRecordStatus);
+
+    assert_eq!(s.registry.inspections(&record_id).len(), 0);
+    assert_eq!(
+        s.registry.try_inspection(&1),
+        Err(Ok(err(SecurityRegistryError::NonExistentInspection)))
+    );
 }
 
 #[test]
@@ -2536,7 +2514,7 @@ fn inspections_cap_at_sixty_four_per_record() {
     let record_id = register(&s, loan_id, 0, &bl(e, 10_000));
     let input = certificate(&s, InspectionKind::StockCount, 10_000);
     for _ in 0..64 {
-        enter(&s, record_id, &input);
+        inspect(&s, record_id, &input);
     }
     assert_eq!(
         s.registry
@@ -2547,52 +2525,12 @@ fn inspections_cap_at_sixty_four_per_record() {
 }
 
 #[test]
-fn approval_needs_a_second_operator_and_happens_once() {
-    let s = setup();
-    let e = &s.env;
-    let loan_id = loan_with_terms(&s);
-    let record_id = active(&s, loan_id, &bl(e, 10_000));
-    revalue(&s, record_id, 10_000);
-    let inspection_id = enter(
-        &s,
-        record_id,
-        &certificate(&s, InspectionKind::StockCount, 9_000),
-    );
-
-    // Unapproved, it neither counts nor flags.
-    assert_eq!(s.registry.collateral_value(&loan_id), 10_000_000 * UNIT);
-    assert_eq!(s.registry.record(&record_id).flagged_by, 0);
-
-    assert_eq!(
-        s.registry
-            .try_approve_inspection(&s.operator, &inspection_id),
-        Err(Ok(err(SecurityRegistryError::SameOperator)))
-    );
-    assert_eq!(
-        s.registry.try_approve_inspection(&s.second_operator, &99),
-        Err(Ok(err(SecurityRegistryError::NonExistentInspection)))
-    );
-    approve(&s, inspection_id);
-    assert_eq!(s.registry.collateral_value(&loan_id), 9_000_000 * UNIT);
-    assert_eq!(
-        s.registry
-            .try_approve_inspection(&s.second_operator, &inspection_id),
-        Err(Ok(err(SecurityRegistryError::AlreadyApproved)))
-    );
-    assert_eq!(
-        s.registry.try_inspection(&99),
-        Err(Ok(err(SecurityRegistryError::NonExistentInspection)))
-    );
-}
-
-#[test]
 fn operator_calls_need_the_role_without_delay() {
     let s = setup();
     let e = &s.env;
     let loan_id = loan_with_terms(&s);
     let record_id = register(&s, loan_id, 0, &bl(e, 10));
     let input = certificate(&s, InspectionKind::LoadingTally, 10);
-    let inspection_id = enter(&s, record_id, &input);
 
     let stranger = Address::generate(e);
     let delayed = Address::generate(e);
@@ -2608,12 +2546,6 @@ fn operator_calls_need_the_role_without_delay() {
         assert_eq!(
             s.registry
                 .try_record_inspection(caller, &record_id, &input)
-                .err(),
-            unauthorized
-        );
-        assert_eq!(
-            s.registry
-                .try_approve_inspection(caller, &inspection_id)
                 .err(),
             unauthorized
         );
@@ -2656,7 +2588,7 @@ fn variances_round_half_away_from_zero_and_saturate() {
     assert_eq!(variance_bps(5, -1), 0);
 }
 
-/// Goods that reappear after an approved count of nothing are flagged against
+/// Goods that reappear after a count of nothing are flagged against
 /// that count: the variance saturates.
 #[test]
 fn a_count_after_a_count_of_nothing_is_compared_with_it() {
@@ -2725,11 +2657,13 @@ fn a_shortfall_flags_the_record_and_counts_at_once() {
     );
     assert!(emitted(
         &s,
-        event::InspectionApproved {
+        event::InspectionRecorded {
             loan_id,
             record_id: warehouse,
             inspection_id: count,
-            approved_by: s.second_operator.clone(),
+            lot_id,
+            inspector: s.inspector.clone(),
+            kind: InspectionKind::StockCount,
             variance_reference_bps: -284,
             variance_previous_bps: 0,
             variance_grade_bps: 0,
@@ -2892,12 +2826,10 @@ fn the_latest_inspection_is_the_newest_by_date() {
         inspected_at: START,
         ..certificate(&s, InspectionKind::StockCount, 9_000)
     };
-    let (newer_id, older_id) = (enter(&s, record_id, &newer), enter(&s, record_id, &older));
-
-    // Approved out of order: the older one doesn't take over, and compares
-    // against what was the latest when it was approved.
-    approve(&s, newer_id);
-    approve(&s, older_id);
+    // Entered out of order: the older one doesn't take over, and compares
+    // against what was the latest when it was entered.
+    inspect(&s, record_id, &newer);
+    let older_id = inspect(&s, record_id, &older);
     assert_eq!(s.registry.collateral_value(&loan_id), 9_500_000 * UNIT);
     let inspection = s.registry.inspection(&older_id);
     assert_eq!(inspection.variance_reference_bps, -1_000);
@@ -2973,7 +2905,7 @@ fn a_shortfall_can_open_a_margin_call_and_block_a_release() {
         Err(Ok(err(SecurityRegistryError::LtvTooHigh)))
     );
 
-    // A count of 800 t: $6,900,000, 87 %: the approval itself opens the call.
+    // A count of 800 t: $6,900,000, 87 %: the count itself opens the call.
     let ltv_bps = expected_ltv(&s, loan_id, 6_900_000 * UNIT);
     let count = inspect(
         &s,
@@ -3011,13 +2943,6 @@ fn lot_before_handover(s: &Setup, loan_id: u32) -> (u32, u32) {
     (bl_id, warehouse)
 }
 
-/// Hands the lot over from the B/L to the receipt, then approves
-/// `inspection_id`, entered for the B/L before.
-fn approve_after_handover(s: &Setup, bl_id: u32, warehouse: u32, inspection_id: u32) {
-    handover(s, bl_id, warehouse);
-    approve(s, inspection_id);
-}
-
 fn record_flagged(loan_id: u32, record_id: u32, inspection_id: u32) -> event::RecordFlagged {
     event::RecordFlagged {
         loan_id,
@@ -3033,70 +2958,6 @@ fn low_grade_assay(s: &Setup) -> NewInspection {
         grade: 980_000_000,
         ..certificate(s, InspectionKind::SamplingAssay, 1)
     }
-}
-
-/// A count entered for the B/L is approved after the papers changed. The count
-/// values the warehouse receipt, so the receipt takes the flag, not the
-/// released B/L.
-#[test]
-fn a_count_approved_after_a_handover_flags_the_new_paper() {
-    let s = setup();
-    let e = &s.env;
-    let loan_id = loan_with_terms(&s);
-    let (bl_id, warehouse) = lot_before_handover(&s, loan_id);
-
-    let count = enter(
-        &s,
-        bl_id,
-        &certificate(&s, InspectionKind::StockCount, 6_000),
-    );
-    approve_after_handover(&s, bl_id, warehouse, count);
-    assert!(emitted(
-        &s,
-        event::InspectionApproved {
-            loan_id,
-            record_id: bl_id,
-            inspection_id: count,
-            approved_by: s.second_operator.clone(),
-            variance_reference_bps: -4_000,
-            variance_previous_bps: 0,
-            variance_grade_bps: 0,
-            out_of_tolerance: true,
-        }
-    ));
-    assert!(emitted(&s, record_flagged(loan_id, warehouse, count)));
-    assert!(!emitted(&s, record_flagged(loan_id, bl_id, count)));
-    assert_eq!(s.registry.record(&bl_id).flagged_by, 0);
-    assert_eq!(s.registry.record(&warehouse).flagged_by, count);
-
-    // 600 t x $10,000: the value, now shown as flagged too.
-    let detail = s.registry.coverage_detail(&loan_id);
-    assert_eq!(detail.value, 6_000_000 * UNIT);
-    assert_eq!(detail.flagged_value, 6_000_000 * UNIT);
-    assert_eq!(margin_call_at(&s, loan_id), START);
-
-    // The papers can't change again until the Risk Council rules on the
-    // record that counts; the released B/L has nothing to resolve.
-    let next = register(
-        &s,
-        loan_id,
-        s.registry.record(&warehouse).lot_id,
-        &goods_record(e, Protection::CollateralManagement, 10_000),
-    );
-    assert_eq!(
-        s.registry
-            .try_handover(&s.agent, &warehouse, &next, &h(e, 12)),
-        Err(Ok(err(SecurityRegistryError::Flagged)))
-    );
-    assert_eq!(
-        s.registry
-            .try_resolve_flag(&bl_id, &count, &FlagOutcome::Accepted, &h(e, 19)),
-        Err(Ok(err(SecurityRegistryError::WrongRecordStatus)))
-    );
-    s.registry
-        .resolve_flag(&warehouse, &count, &FlagOutcome::Accepted, &h(e, 19));
-    assert_eq!(s.registry.record(&warehouse).reference_quantity, 600 * UNIT);
-    handover(&s, warehouse, next);
 }
 
 /// A count entered for the paper still waiting to take over values the paper
@@ -3147,6 +3008,7 @@ fn goods_found_after_a_count_of_nothing_block_the_handover() {
     assert_eq!(s.registry.record(&bl_id).flagged_by, 0);
     assert_eq!(s.registry.collateral_value(&loan_id), 0);
 
+    let lot_id = s.registry.record(&bl_id).lot_id;
     let found = inspect(
         &s,
         warehouse,
@@ -3154,11 +3016,13 @@ fn goods_found_after_a_count_of_nothing_block_the_handover() {
     );
     assert!(emitted(
         &s,
-        event::InspectionApproved {
+        event::InspectionRecorded {
             loan_id,
             record_id: warehouse,
             inspection_id: found,
-            approved_by: s.second_operator.clone(),
+            lot_id,
+            inspector: s.inspector.clone(),
+            kind: InspectionKind::StockCount,
             variance_reference_bps: 0,
             variance_previous_bps: i32::MAX,
             variance_grade_bps: 0,
@@ -3210,11 +3074,13 @@ fn the_counted_paper_is_measured_against_its_own_reference() {
     );
     assert!(emitted(
         &s,
-        event::InspectionApproved {
+        event::InspectionRecorded {
             loan_id,
             record_id: receipt,
             inspection_id: survey,
-            approved_by: s.second_operator.clone(),
+            lot_id,
+            inspector: s.inspector.clone(),
+            kind: InspectionKind::DischargeSurvey,
             variance_reference_bps: 0,
             variance_previous_bps: 0,
             variance_grade_bps: 0,
@@ -3244,8 +3110,8 @@ fn the_counted_paper_is_measured_against_its_own_reference() {
 }
 
 /// A receivable that took the lot over stands at face and never reads a
-/// count, so a count approved late leaves it alone: accepting a flag on it
-/// would make the tonnage its face amount.
+/// count, so a count of another paper of the lot leaves it alone: accepting a
+/// flag on it would make the tonnage its face amount.
 #[test]
 fn a_count_never_flags_a_counted_receivable() {
     let s = setup();
@@ -3265,20 +3131,25 @@ fn a_count_never_flags_a_counted_receivable() {
         &usd_record(e, Protection::AssignedReceivable, 10_500_000),
     );
 
-    let count = enter(
+    handover(&s, warehouse, receivable);
+    let next = register(
         &s,
-        warehouse,
+        loan_id,
+        lot_id,
+        &goods_record(e, Protection::CollateralManagement, 10_000),
+    );
+
+    // 600 t on the paper waiting to take over: the lot's latest count.
+    let count = inspect(
+        &s,
+        next,
         &certificate(&s, InspectionKind::StockCount, 6_000),
     );
-    handover(&s, warehouse, receivable);
-    approve(&s, count);
-    for record_id in [receivable, warehouse] {
-        assert!(!emitted(&s, record_flagged(loan_id, record_id, count)));
-    }
+    assert!(emitted(&s, record_flagged(loan_id, next, count)));
+    assert!(!emitted(&s, record_flagged(loan_id, receivable, count)));
     let record = s.registry.record(&receivable);
     assert_eq!(record.flagged_by, 0);
     assert_eq!(record.reference_quantity, 10_500_000 * UNIT);
-    assert_eq!(s.registry.record(&warehouse).flagged_by, 0);
     assert_eq!(s.registry.collateral_value(&loan_id), 10_500_000 * UNIT);
 }
 
@@ -3312,136 +3183,6 @@ fn only_the_lots_latest_count_flags_the_counted_paper() {
     let assay = inspect(&s, warehouse, &low_grade_assay(&s));
     assert_eq!(s.registry.record(&warehouse).flagged_by, assay);
     assert_eq!(s.registry.record(&bl_id).flagged_by, 0);
-}
-
-/// An assay of a paper closed since entry flags the paper that counts now, as
-/// it would have flagged the closed one before the handover: the papers can't
-/// change again until the Risk Council rules.
-#[test]
-fn an_assay_of_a_paper_closed_since_entry_flags_the_counted_one() {
-    let s = setup();
-    let e = &s.env;
-    let loan_id = loan_with_terms(&s);
-    let (bl_id, warehouse) = lot_before_handover(&s, loan_id);
-
-    let assay = enter(&s, bl_id, &low_grade_assay(&s));
-    approve_after_handover(&s, bl_id, warehouse, assay);
-    assert!(emitted(&s, record_flagged(loan_id, warehouse, assay)));
-    assert!(!emitted(&s, record_flagged(loan_id, bl_id, assay)));
-    assert_eq!(s.registry.record(&warehouse).flagged_by, assay);
-    assert_eq!(s.registry.record(&bl_id).flagged_by, 0);
-
-    let next = register(
-        &s,
-        loan_id,
-        s.registry.record(&warehouse).lot_id,
-        &goods_record(e, Protection::CollateralManagement, 10_000),
-    );
-    assert_eq!(
-        s.registry
-            .try_handover(&s.agent, &warehouse, &next, &h(e, 12)),
-        Err(Ok(err(SecurityRegistryError::Flagged)))
-    );
-}
-
-/// A count of a paper closed since entry, right on quantity and off on grade,
-/// flags the paper that counts now.
-#[test]
-fn an_off_grade_count_of_a_paper_closed_since_entry_flags_the_counted_one() {
-    let s = setup();
-    let loan_id = loan_with_terms(&s);
-    let (bl_id, warehouse) = lot_before_handover(&s, loan_id);
-
-    let count = enter(
-        &s,
-        bl_id,
-        &NewInspection {
-            grade: 980_000_000,
-            ..certificate(&s, InspectionKind::StockCount, 10_000)
-        },
-    );
-    approve_after_handover(&s, bl_id, warehouse, count);
-    assert!(emitted(&s, record_flagged(loan_id, warehouse, count)));
-    assert!(!emitted(&s, record_flagged(loan_id, bl_id, count)));
-    assert_eq!(s.registry.record(&warehouse).flagged_by, count);
-}
-
-/// A 600 t count of a paper closed since entry, dated before the lot's latest
-/// 1,000 t: it values nothing, and still flags the paper that counts now.
-#[test]
-fn an_older_count_of_a_paper_closed_since_entry_flags_the_counted_one() {
-    let s = setup();
-    let e = &s.env;
-    let loan_id = loan_with_terms(&s);
-    let (bl_id, warehouse) = lot_before_handover(&s, loan_id);
-
-    e.ledger().set_timestamp(START + DAY);
-    inspect(
-        &s,
-        bl_id,
-        &certificate(&s, InspectionKind::StockCount, 10_000),
-    );
-    let older = enter(
-        &s,
-        bl_id,
-        &NewInspection {
-            inspected_at: START,
-            ..certificate(&s, InspectionKind::StockCount, 6_000)
-        },
-    );
-    approve_after_handover(&s, bl_id, warehouse, older);
-    assert!(emitted(&s, record_flagged(loan_id, warehouse, older)));
-    assert!(!emitted(&s, record_flagged(loan_id, bl_id, older)));
-    let detail = s.registry.coverage_detail(&loan_id);
-    assert_eq!(detail.value, 10_000_000 * UNIT);
-    assert_eq!(detail.flagged_value, 10_000_000 * UNIT);
-}
-
-/// An inspection of a paper closed since entry that is within tolerance flags
-/// nothing.
-#[test]
-fn a_clean_inspection_of_a_paper_closed_since_entry_flags_nothing() {
-    let s = setup();
-    let loan_id = loan_with_terms(&s);
-    let (bl_id, warehouse) = lot_before_handover(&s, loan_id);
-
-    let clean = enter(
-        &s,
-        bl_id,
-        &NewInspection {
-            grade: 999_000_000,
-            ..certificate(&s, InspectionKind::StockCount, 10_000)
-        },
-    );
-    approve_after_handover(&s, bl_id, warehouse, clean);
-    for record_id in [warehouse, bl_id] {
-        assert!(!emitted(&s, record_flagged(loan_id, record_id, clean)));
-    }
-    assert_eq!(s.registry.record(&warehouse).flagged_by, 0);
-}
-
-/// A paper that states no grade has none to compare an assay against, and an
-/// assay's quantity is never compared.
-#[test]
-fn an_ungraded_counted_paper_takes_no_flag_from_an_assay() {
-    let s = setup();
-    let e = &s.env;
-    let loan_id = loan_with_terms(&s);
-    let bl_id = active(&s, loan_id, &bl(e, 10_000));
-    let ungraded = register(
-        &s,
-        loan_id,
-        s.registry.record(&bl_id).lot_id,
-        &NewRecord {
-            reference_grade: 0,
-            ..goods_record(e, Protection::WarehousePledge, 10_000)
-        },
-    );
-
-    let assay = enter(&s, bl_id, &low_grade_assay(&s));
-    approve_after_handover(&s, bl_id, ungraded, assay);
-    assert!(!emitted(&s, record_flagged(loan_id, ungraded, assay)));
-    assert_eq!(s.registry.record(&ungraded).flagged_by, 0);
 }
 
 /// A later breach takes the flag over, whichever paper of the lot it was
@@ -3650,7 +3391,7 @@ fn top_up_required_keeps_an_open_margin_call() {
     let s = setup();
     let e = &s.env;
     let loan_id = loan_with_terms(&s);
-    // 800 t x $8,000 = $6,400,000: 93.8 %: the approval opened the call.
+    // 800 t x $8,000 = $6,400,000: 93.8 %: the count opened the call.
     let (record_id, count) = flagged_record(&s, loan_id, 8_000);
     assert_eq!(margin_call_at(&s, loan_id), START);
 
@@ -3914,7 +3655,7 @@ fn a_scheduled_decision_stays_bound_to_its_inspection() {
 
 /// A decision on an inspection that lost the flag can never run, even left
 /// scheduled: once the new flag is settled it fails with `NotFlagged`, the
-/// flag can't return to an inspection approved once, and the operation
+/// flag can't return to an inspection already entered, and the operation
 /// expires a week after it became ready.
 #[test]
 fn a_decision_on_an_inspection_that_lost_the_flag_never_runs() {
@@ -3953,11 +3694,6 @@ fn a_decision_on_an_inspection_that_lost_the_flag_never_runs() {
         Some(Ok(err(SecurityRegistryError::NotFlagged)))
     );
     assert_eq!(
-        s.registry
-            .try_approve_inspection(&s.second_operator, &reviewed),
-        Err(Ok(err(SecurityRegistryError::AlreadyApproved)))
-    );
-    assert_eq!(
         s.registry.record(&record_id).reference_quantity,
         1_000 * UNIT
     );
@@ -3976,17 +3712,16 @@ fn a_flag_can_be_resolved_until_the_record_closes() {
     let (released, _) = flagged_record(&s, loan_id, 9_000);
     s.registry.release_with_consent(&released, &h(e, 20));
 
-    // A count entered before enforcement started flags the record under
+    // A record flagged before enforcement started keeps the flag under
     // enforcement, which is still open: the flag can be resolved there.
     let enforced = active(&s, loan_id, &bl(e, 10_000));
-    let count = enter(
+    let count = inspect(
         &s,
         enforced,
         &certificate(&s, InspectionKind::StockCount, 9_000),
     );
     set_default(&s, loan_id);
     s.registry.start_enforcement(&s.agent, &enforced);
-    approve(&s, count);
     assert_eq!(s.registry.record(&enforced).flagged_by, count);
     s.registry
         .resolve_flag(&enforced, &count, &FlagOutcome::Escalated, &h(e, 19));
@@ -4031,7 +3766,7 @@ fn the_inspector_panel_applies_to_new_entries() {
     let record_id = register(&s, loan_id, 0, &bl(e, 10));
     assert_eq!(s.registry.inspectors(), vec![e, s.inspector.clone()]);
     let input = certificate(&s, InspectionKind::StockCount, 10);
-    let entered = enter(&s, record_id, &input);
+    let entered = inspect(&s, record_id, &input);
 
     let replacement = Address::generate(e);
     let panel = vec![e, replacement.clone()];
@@ -4049,7 +3784,7 @@ fn the_inspector_panel_applies_to_new_entries() {
             .try_record_inspection(&s.operator, &record_id, &input),
         Err(Ok(err(SecurityRegistryError::NotInspector)))
     );
-    enter(
+    inspect(
         &s,
         record_id,
         &NewInspection {
@@ -4057,8 +3792,8 @@ fn the_inspector_panel_applies_to_new_entries() {
             ..input
         },
     );
-    // What was entered before the change can still be approved.
-    approve(&s, entered);
+    // What was entered before the change stays.
+    assert_eq!(s.registry.inspection(&entered).inspector, s.inspector);
 
     s.env.mock_auths(&[]);
     assert!(s.registry.try_set_inspectors(&panel).is_err());
@@ -4302,11 +4037,19 @@ fn records_go_stale_without_attestation_or_inspection() {
     assert!(records.get(1).unwrap().stale);
     assert!(!records.get(2).unwrap().stale);
 
-    // A count dated today resets it. The date counts, not the entry.
+    // A count resets it by its date, not its entry: one dated at perfection
+    // leaves it stale, one dated today resets it.
     let count = certificate(&s, InspectionKind::StockCount, 5_000);
-    let inspection_id = enter(&s, warehouse, &count);
+    inspect(
+        &s,
+        warehouse,
+        &NewInspection {
+            inspected_at: START,
+            ..count.clone()
+        },
+    );
     assert_eq!(stale_value(), 5_000_000 * UNIT);
-    approve(&s, inspection_id);
+    inspect(&s, warehouse, &count);
     assert_eq!(stale_value(), 0);
 
     // An assay is no count.
@@ -4345,7 +4088,6 @@ fn inspection_writes_stop_while_paused() {
     let record_id = active(&s, loan_id, &bl(e, 10_000));
     revalue(&s, record_id, 8_000);
     let input = certificate(&s, InspectionKind::StockCount, 9_000);
-    let inspection_id = enter(&s, record_id, &input);
     let flagged = inspect(&s, record_id, &input);
     assert_eq!(s.registry.record(&record_id).flagged_by, flagged);
 
@@ -4354,12 +4096,6 @@ fn inspection_writes_stop_while_paused() {
     assert_eq!(
         s.registry
             .try_record_inspection(&s.operator, &record_id, &input)
-            .err(),
-        paused
-    );
-    assert_eq!(
-        s.registry
-            .try_approve_inspection(&s.second_operator, &inspection_id)
             .err(),
         paused
     );
@@ -4382,6 +4118,6 @@ fn inspection_writes_stop_while_paused() {
         paused
     );
     // Reads go on.
-    assert_eq!(s.registry.inspections(&record_id).len(), 2);
+    assert_eq!(s.registry.inspections(&record_id).len(), 1);
     assert_eq!(s.registry.coverage_detail(&loan_id).value, 7_200_000 * UNIT);
 }

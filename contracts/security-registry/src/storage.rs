@@ -28,7 +28,7 @@ pub enum DataKey {
     Inspection(u32),
     /// record_id -> its inspection ids, oldest first.
     RecordInspections(u32),
-    /// lot_id -> its latest approved inspection, `SamplingAssay` excluded.
+    /// lot_id -> its latest inspection by date, `SamplingAssay` excluded.
     LotLatestInspection(u32),
     /// lot_id -> `true` once a counting record of the lot has gone under
     /// enforcement; never cleared.

@@ -278,8 +278,7 @@ impl InspectionKind {
 }
 
 /// An inspector's certificate, keyed by `inspection_id`, entered against a goods
-/// record. Append-only: approval fills `approved_by`, `approved_at` and the
-/// variances, and nothing changes after that.
+/// record and applied at entry. Nothing changes after that.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Inspection {
@@ -304,11 +303,9 @@ pub struct Inspection {
     pub certificate_no: String,
     pub entered_by: Address,
     pub entered_at: u64,
-    pub approved_by: Option<Address>,
-    pub approved_at: u64,
     /// Against the record's `reference_quantity`, in bps.
     pub variance_reference_bps: i32,
-    /// Against the lot's latest inspection at approval, in bps; 0 if none,
+    /// Against the lot's latest inspection at entry, in bps; 0 if none,
     /// `i32::MAX` when that one counted nothing and this one finds goods.
     pub variance_previous_bps: i32,
     /// Against the record's `reference_grade`, in bps; 0 when either grade is 0.
