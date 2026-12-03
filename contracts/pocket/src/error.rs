@@ -14,7 +14,8 @@ pub enum PocketError {
     AlreadyClaimed = 4,
     /// `PLUSD.authorized(holder)` is false.
     HolderNotAuthorized = 5,
-    /// `unrelease` exceeds what was released.
+    /// `unrelease` exceeds the principal repaid (released, reserved, or
+    /// burned since) or the interest released.
     ExceedsReleased = 6,
     /// The pocket opened with no shares outstanding: nobody could claim
     /// PLUSD put in it or released from it.

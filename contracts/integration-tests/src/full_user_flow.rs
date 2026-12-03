@@ -521,8 +521,8 @@ const RELEASE_LEDGER: u32 = 100;
 /// its event bytes.
 #[derive(Debug)]
 pub(crate) struct Usage {
-    entries: u32,
-    written: u32,
+    pub(crate) entries: u32,
+    pub(crate) written: u32,
     write_bytes: u32,
     event_bytes: u32,
 }
