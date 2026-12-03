@@ -977,6 +977,468 @@ fn a_write_down_beyond_its_pocket_is_taken_from_the_older_pocket() {
     s.assert_invariant();
 }
 
+/// Certora M-03, case 2 in the report's order: the older loan is recovered
+/// before the younger one is written off. Its pocket keeps back the 400 the
+/// younger pocket lacks, the write-down burns it, and the end is the same
+/// as above: `a` gets 100, nothing is unabsorbed, and PLUSD supply equals
+/// the minter's assets, so `b` can still withdraw in full.
+#[test]
+fn a_recovery_before_the_write_down_keeps_back_what_the_younger_pocket_lacks() {
+    let mut s = setup();
+    let e = s.env.clone();
+    let a = s.lp();
+    s.wire_in(&a, 600 * UNIT, 1);
+    let b = holder_outside_vault(&mut s, 400 * UNIT, 2);
+    let recovered = draw_and_disburse(&s, 500 * UNIT);
+    let written_off = draw_and_disburse(&s, 500 * UNIT);
+
+    e.ledger().set_timestamp(YEAR);
+    e.ledger().set_sequence_number(200);
+    loan_call(&s, "set_default", recovered, None);
+    e.ledger().set_sequence_number(201);
+    loan_call(&s, "set_default", written_off, None);
+    assert_eq!(s.pocket.exposure(&recovered), 400 * UNIT);
+
+    e.ledger().set_sequence_number(300);
+    s.minter.repay(
+        &s.admin,
+        &recovered,
+        &recovery(500 * UNIT, 0),
+        &0,
+        &h(&e, 6),
+        &0,
+    );
+    let p = s.pocket.pocket(&recovered);
+    assert_eq!((p.held, p.reserved), (0, 400 * UNIT));
+    assert_eq!(s.pocket.claimable(&a, &recovered), 100 * UNIT);
+    s.assert_invariant();
+
+    e.ledger().set_sequence_number(301);
+    loan_call(
+        &s,
+        "write_down",
+        written_off,
+        Some((500 * UNIT as u128).into_val(&e)),
+    );
+    assert_eq!(s.registry.unabsorbed_total(), 0);
+    assert_eq!(s.pocket.pocket(&recovered).reserved, 0);
+    assert_eq!(s.pocket.claim(&a, &recovered), 100 * UNIT);
+    assert_eq!(s.plusd.balance(&b), 400 * UNIT);
+    assert_eq!(s.minter.unabsorbed_total(), 0);
+    s.assert_invariant();
+
+    // Both loans closed: `settle` stops tracking them.
+    for loan_id in [recovered, written_off] {
+        loan_call(
+            &s,
+            "close_defaulted",
+            loan_id,
+            Some(ClosureReason::Default.into_val(&e)),
+        );
+        s.pocket.settle(&loan_id);
+    }
+    assert_eq!(s.pocket.carved_out().len(), 0);
+}
+
+/// A write-down of a younger loan charged the older pocket, then the older
+/// loan is half recovered and the rest written off. The recovery refills the
+/// charge before `a` is paid, so `a`'s 1_000 takes both losses (900) and the
+/// PLUSD outside the vault keeps its backing.
+#[test]
+fn a_partial_recovery_refills_a_charge_for_another_loan_first() {
+    let mut s = setup();
+    let e = s.env.clone();
+    let a = s.lp();
+    s.wire_in(&a, 1_000 * UNIT, 1);
+    let b = holder_outside_vault(&mut s, 200 * UNIT, 2);
+    let older = draw_and_disburse(&s, 600 * UNIT);
+    let younger = draw_and_disburse(&s, 600 * UNIT);
+
+    e.ledger().set_timestamp(YEAR);
+    e.ledger().set_sequence_number(200);
+    loan_call(&s, "set_default", older, None);
+    e.ledger().set_sequence_number(201);
+    loan_call(&s, "set_default", younger, None);
+    assert_eq!(s.pocket.pocket(&younger).held, 400 * UNIT);
+
+    e.ledger().set_sequence_number(300);
+    loan_call(
+        &s,
+        "write_down",
+        younger,
+        Some((600 * UNIT as u128).into_val(&e)),
+    );
+    assert_eq!(s.pocket.pocket(&older).held, 400 * UNIT);
+
+    s.minter.repay(
+        &s.admin,
+        &older,
+        &recovery(300 * UNIT, 0),
+        &0,
+        &h(&e, 6),
+        &0,
+    );
+    loan_call(
+        &s,
+        "write_down",
+        older,
+        Some((300 * UNIT as u128).into_val(&e)),
+    );
+    assert_eq!(s.registry.unabsorbed_total(), 0);
+    assert_eq!(s.pocket.claim(&a, &older), 100 * UNIT);
+    assert_eq!(s.plusd.balance(&b), 200 * UNIT);
+    s.assert_invariant();
+}
+
+/// Reversing a recovery whose kept-back principal was burned meanwhile:
+/// only what is left goes back to the pocket, and PLUSD supply still
+/// equals the minter's assets.
+#[test]
+fn reversing_a_recovery_after_its_kept_back_principal_was_burned() {
+    let mut s = setup();
+    let e = s.env.clone();
+    let a = s.lp();
+    s.wire_in(&a, 600 * UNIT, 1);
+    holder_outside_vault(&mut s, 400 * UNIT, 2);
+    let recovered = draw_and_disburse(&s, 500 * UNIT);
+    let written_off = draw_and_disburse(&s, 500 * UNIT);
+
+    e.ledger().set_timestamp(YEAR);
+    e.ledger().set_sequence_number(200);
+    loan_call(&s, "set_default", recovered, None);
+    e.ledger().set_sequence_number(201);
+    loan_call(&s, "set_default", written_off, None);
+
+    e.ledger().set_sequence_number(300);
+    let repayment_id = s.minter.repay(
+        &s.admin,
+        &recovered,
+        &recovery(500 * UNIT, 10 * UNIT),
+        &0,
+        &h(&e, 6),
+        &0,
+    );
+    loan_call(
+        &s,
+        "write_down",
+        written_off,
+        Some((500 * UNIT as u128).into_val(&e)),
+    );
+    reverse_repay(&s, recovered, repayment_id, h(&e, 7));
+
+    let p = s.pocket.pocket(&recovered);
+    assert_eq!((p.held, p.reserved, p.released_total), (100 * UNIT, 0, 0));
+    assert_eq!(s.registry.outstanding(&recovered), 500 * UNIT as u128);
+    assert_eq!(s.pocket.claimable(&a, &recovered), 0);
+    s.assert_invariant();
+    s.assert_debt_mirrors(recovered);
+}
+
+/// PLUSD (with the fees booked but not minted yet) beyond the minter's
+/// assets: the losses left to the PLUSD outside the vault.
+fn backing_gap(s: &Setup) -> i128 {
+    let supply: i128 = s.holders.iter().map(|a| s.plusd.balance(a)).sum();
+    supply + s.minter.pending_fees() - s.minter.total_assets()
+}
+
+/// What the registry and the minter counted as unabsorbed.
+fn unabsorbed(s: &Setup) -> i128 {
+    s.registry.unabsorbed_total() as i128 + s.minter.unabsorbed_total()
+}
+
+/// `a` stakes 150; `b` holds 50 outside the vault and `c` 20 (the bank cash
+/// the expense spends). Loans of 100 default at ledgers 200 (100 held) and
+/// 201 (50 held, 50 lacking). The older loan is recovered in full and the
+/// younger one by 30, so 30 of the 50 the older pocket keeps back is no
+/// longer needed. A 20 expense is booked: the vault is empty, so the pockets
+/// take it. With `expense_first` it comes before the recoveries; otherwise
+/// after them, with or without a `settle` of the older pocket just before.
+/// Last, the rest of the younger loan is written off. Returns what `a`
+/// claims from the older pocket and what is left unabsorbed.
+fn expense_and_recoveries(expense_first: bool, settle_first: bool) -> (i128, i128) {
+    let mut s = setup();
+    let e = s.env.clone();
+    let a = s.lp();
+    s.wire_in(&a, 150 * UNIT, 1);
+    holder_outside_vault(&mut s, 50 * UNIT, 2);
+    holder_outside_vault(&mut s, 20 * UNIT, 3);
+    let older = draw_and_disburse(&s, 100 * UNIT);
+    let younger = draw_and_disburse(&s, 100 * UNIT);
+
+    e.ledger().set_timestamp(YEAR);
+    e.ledger().set_sequence_number(200);
+    loan_call(&s, "set_default", older, None);
+    e.ledger().set_sequence_number(201);
+    loan_call(&s, "set_default", younger, None);
+    assert_eq!(s.pocket.pocket(&younger).held, 50 * UNIT);
+
+    e.ledger().set_sequence_number(300);
+    if expense_first {
+        expense(&s, 20 * UNIT, 5);
+    }
+    let repay = |loan_id: u32, principal: i128, ref_n: u32| {
+        s.minter.repay(
+            &s.admin,
+            &loan_id,
+            &recovery(principal, 0),
+            &0,
+            &h(&e, ref_n),
+            &0,
+        );
+    };
+    repay(older, 100 * UNIT, 6);
+    repay(younger, 30 * UNIT, 7);
+    if !expense_first {
+        assert_eq!(s.pocket.releasable(&older), 30 * UNIT);
+        if settle_first {
+            assert_eq!(s.pocket.settle(&older), 30 * UNIT);
+        }
+        expense(&s, 20 * UNIT, 5);
+    }
+    loan_call(
+        &s,
+        "write_down",
+        younger,
+        Some((70 * UNIT as u128).into_val(&e)),
+    );
+    s.pocket.settle(&older);
+    assert_eq!(backing_gap(&s), unabsorbed(&s));
+    (s.pocket.claim(&a, &older), unabsorbed(&s))
+}
+
+/// The expense settles the pockets before it charges them, so it makes no
+/// difference whether anyone called `settle` first. The 80 released before
+/// the expense (50 at the older loan's recovery, 30 once the younger one
+/// needed less) is out of its reach, like a stake redeemed before a loss:
+/// the pockets hold 50 for the younger loan's 70 when it is written off,
+/// and 20 is left unabsorbed.
+#[test]
+fn an_expense_after_the_recoveries_does_not_depend_on_who_settled_before() {
+    let settled = expense_and_recoveries(false, true);
+    assert_eq!(expense_and_recoveries(false, false), settled);
+    assert_eq!(settled, (80 * UNIT, 20 * UNIT));
+}
+
+/// The same expense booked before the recoveries: nothing is released yet,
+/// so the stakers take both losses and nothing is left unabsorbed.
+#[test]
+fn an_expense_before_the_recoveries_is_taken_from_the_stakers() {
+    let (claimed, unabsorbed) = expense_and_recoveries(true, false);
+    assert_eq!(unabsorbed, 0);
+    assert_about(claimed, 60 * UNIT);
+}
+
+// ################## FOOTPRINT: CARVED-OUT LOANS ##################
+//
+// A recovery reads each carved-out loan younger than it: that loan's
+// outstanding in the registry, one entry (the PLUSD its pocket holds is kept
+// in the pocket's own list). So do `settle`, and an expense the pockets with
+// kept-back principal cover. A claim reads none of them.
+
+/// An older loan of 100, all held, and `n` younger loans of 10 with nothing
+/// held, all in default: what the older loan's full recovery, `a`'s claim on
+/// it, its `settle` and a 5 expense the pockets cover use.
+fn usage_with_younger_defaults(n: u32) -> [Usage; 4] {
+    let mut s = setup();
+    let e = s.env.clone();
+    let a = s.lp();
+    s.wire_in(&a, 100 * UNIT, 1);
+    holder_outside_vault(&mut s, 10 * UNIT * n as i128 + 20 * UNIT, 2);
+    let older = draw_and_disburse(&s, 100 * UNIT);
+    // Dozens of loans exceed the env's default budget, which every call
+    // here shares. Each call is still checked against mainnet's
+    // per-invocation limits, which stay enforced.
+    let younger: std::vec::Vec<u32> = (0..n)
+        .map(|_| {
+            e.cost_estimate().budget().reset_unlimited();
+            draw_and_disburse(&s, 10 * UNIT)
+        })
+        .collect();
+    e.ledger().set_timestamp(YEAR);
+    e.ledger().set_sequence_number(200);
+    loan_call(&s, "set_default", older, None);
+    for (i, loan_id) in younger.iter().enumerate() {
+        e.ledger().set_sequence_number(201 + i as u32);
+        e.cost_estimate().budget().reset_unlimited();
+        loan_call(&s, "set_default", *loan_id, None);
+    }
+
+    e.ledger().set_sequence_number(1_000);
+    let mut used = std::vec::Vec::new();
+    let mut measure = |call: &dyn Fn()| {
+        e.cost_estimate().budget().reset_unlimited();
+        call();
+        used.push(Usage::of_last_call(&e));
+    };
+    measure(&|| {
+        s.minter.repay(
+            &s.admin,
+            &older,
+            &recovery(100 * UNIT, UNIT),
+            &0,
+            &h(&e, 6),
+            &0,
+        );
+    });
+    measure(&|| assert!(s.pocket.claim(&a, &older) > 0));
+    measure(&|| {
+        s.pocket.settle(&older);
+    });
+    measure(&|| expense(&s, 5 * UNIT, 7));
+    used.try_into().unwrap()
+}
+
+#[test]
+fn a_recovery_reads_one_entry_per_younger_default_and_a_claim_none() {
+    let [repay_1, claim_1, settle_1, expense_1] = usage_with_younger_defaults(1);
+    let [repay_3, claim_3, settle_3, expense_3] = usage_with_younger_defaults(3);
+    for (one, three) in [
+        (&repay_1, &repay_3),
+        (&settle_1, &settle_3),
+        (&expense_1, &expense_3),
+    ] {
+        assert_eq!(
+            (three.entries, three.written),
+            (one.entries + 2, one.written),
+            "{one:?} vs {three:?}"
+        );
+    }
+    assert_eq!(
+        (claim_3.entries, claim_3.written),
+        (claim_1.entries, claim_1.written)
+    );
+}
+
+/// Mainnet allows 100 footprint entries, read and written: a recovery with
+/// 55 younger defaults open at once needs exactly 100. Each more adds one
+/// (see above), so 56 would exceed the limit.
+#[test]
+fn a_recovery_fits_55_younger_defaults_open_at_once() {
+    let [repay, ..] = usage_with_younger_defaults(55);
+    assert_eq!(repay.entries + repay.written, 100, "{repay:?}");
+}
+
+/// The older of two loans of 500 is recovered first and keeps back the 400
+/// the younger pocket lacks; then the younger loan is recovered too.
+fn both_recovered(s: &mut Setup) -> (Address, u32, u32) {
+    let e = s.env.clone();
+    let a = s.lp();
+    s.wire_in(&a, 600 * UNIT, 1);
+    holder_outside_vault(s, 400 * UNIT, 2);
+    let older = draw_and_disburse(s, 500 * UNIT);
+    let younger = draw_and_disburse(s, 500 * UNIT);
+    e.ledger().set_timestamp(YEAR);
+    e.ledger().set_sequence_number(200);
+    loan_call(s, "set_default", older, None);
+    e.ledger().set_sequence_number(201);
+    loan_call(s, "set_default", younger, None);
+    e.ledger().set_sequence_number(300);
+    s.minter.repay(
+        &s.admin,
+        &older,
+        &recovery(500 * UNIT, 0),
+        &0,
+        &h(&e, 6),
+        &0,
+    );
+    (a, older, younger)
+}
+
+/// What `a`'s claim on the older pocket uses once the younger loan is
+/// recovered in full, with or without a `settle` landing first.
+fn claim_usage(settled: bool) -> (Usage, i128) {
+    let mut s = setup();
+    let (a, older, younger) = both_recovered(&mut s);
+    s.minter.repay(
+        &s.admin,
+        &younger,
+        &recovery(500 * UNIT, 0),
+        &0,
+        &h(&s.env, 7),
+        &0,
+    );
+    if settled {
+        assert_eq!(s.pocket.settle(&older), 400 * UNIT);
+    }
+    let paid = s.pocket.claim(&a, &older);
+    (Usage::of_last_call(&s.env), paid)
+}
+
+/// A claim pays only what is released, so a `settle` landing between its
+/// simulation and its apply changes what it pays, not its footprint.
+#[test]
+fn a_claim_needs_the_same_footprint_whether_or_not_settle_ran_first() {
+    let (unsettled, paid) = claim_usage(false);
+    assert_eq!(paid, 100 * UNIT);
+    let (settled, paid) = claim_usage(true);
+    assert_eq!(paid, 500 * UNIT);
+    assert_within_simulation(&unsettled, &settled);
+    assert_within_simulation(&settled, &unsettled);
+}
+
+/// What a 20 expense uses once the younger loan is recovered by 300 (so the
+/// older pocket keeps back 100, and 300 is free), with or without a `settle`
+/// landing first. The vault is empty, so the pockets cover it.
+fn expense_after_recoveries_usage(settled: bool) -> Usage {
+    let mut s = setup();
+    let (_, older, younger) = both_recovered(&mut s);
+    s.minter.repay(
+        &s.admin,
+        &younger,
+        &recovery(300 * UNIT, 0),
+        &0,
+        &h(&s.env, 7),
+        &0,
+    );
+    if settled {
+        assert_eq!(s.pocket.settle(&older), 300 * UNIT);
+    }
+    expense(&s, 20 * UNIT, 8);
+    let used = Usage::of_last_call(&s.env);
+    assert_eq!(s.pocket.pocket(&older).reserved, 90 * UNIT);
+    assert_eq!(unabsorbed(&s), 0);
+    used
+}
+
+/// The expense settles first; a `settle` landing between its simulation and
+/// its apply only leaves it less to do.
+#[test]
+fn an_expense_stays_within_its_simulation_if_settle_lands_first() {
+    let unsettled = expense_after_recoveries_usage(false);
+    let settled = expense_after_recoveries_usage(true);
+    assert_within_simulation(&unsettled, &settled);
+}
+
+/// What a recovery of `principal` of the younger loan uses (see
+/// `both_recovered`), and the principal it freed: its pocket holds 100 of its
+/// 500, so the first 400 repaid frees nothing.
+fn younger_recovery_usage(principal: i128) -> (Usage, i128) {
+    let mut s = setup();
+    let (_, _, younger) = both_recovered(&mut s);
+    s.minter.repay(
+        &s.admin,
+        &younger,
+        &recovery(principal, 0),
+        &0,
+        &h(&s.env, 7),
+        &0,
+    );
+    let used = Usage::of_last_call(&s.env);
+    (used, 100 * UNIT - s.pocket.pocket(&younger).held)
+}
+
+/// Another repayment landing between a recovery's simulation and its apply
+/// can make it free principal it did not free when simulated: the pocket
+/// writes the instance either way.
+#[test]
+fn a_recovery_stays_within_its_simulation_whether_or_not_it_frees_principal() {
+    let (frees_nothing, freed) = younger_recovery_usage(300 * UNIT);
+    assert_eq!(freed, 0);
+    let (frees_some, freed) = younger_recovery_usage(450 * UNIT);
+    assert_eq!(freed, 50 * UNIT);
+    assert_within_simulation(&frees_nothing, &frees_some);
+}
+
 /// Certora: every LP redeemed before the default, so the pocket opens with
 /// no holders. The recovery is paid like a live loan's: the interest vests
 /// into the vault for whoever stakes next, instead of being minted to a

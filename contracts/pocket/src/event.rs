@@ -12,29 +12,58 @@ pub struct PocketOpened {
     pub supply_at_snapshot: i128,
 }
 
-/// A recovery: `released` of the requested `principal` (capped at what the
-/// pocket held) plus `interest` became claimable by the snapshot holders.
+/// A recovery of `principal` and `interest`. `freed` of the principal left
+/// `held` (the rest filled the loan's uncovered part first); `released` of
+/// the pocket's repaid principal and the `interest` became claimable by the
+/// snapshot holders, and `reserved` stays reserved for younger defaults.
 ///
 /// * topics - `["released", loan_id: u32]`
-/// * data - `[principal: i128, released: i128, interest: i128]`
+/// * data - `[principal: i128, freed: i128, released: i128, reserved: i128,
+///   interest: i128]`
 #[contractevent]
 #[derive(Clone)]
 pub struct Released {
     #[topic]
     pub loan_id: u32,
     pub principal: i128,
+    pub freed: i128,
     pub released: i128,
+    pub reserved: i128,
     pub interest: i128,
 }
 
+/// `settle` (or `cover`, which settles first): `released` of the pocket's
+/// `reserved` became claimable, as the younger defaults no longer need it.
+/// `reserved` is what is left.
+///
+/// * topics - `["settled", loan_id: u32]`
+/// * data - `[released: i128, reserved: i128]`
+#[contractevent]
+#[derive(Clone)]
+pub struct Settled {
+    #[topic]
+    pub loan_id: u32,
+    pub released: i128,
+    pub reserved: i128,
+}
+
+/// A reversed recovery: `restored` of its `principal` went back to `held`
+/// (the rest was burned for other losses while reserved), the `interest`
+/// was burned, and the repaid principal left was split again: `released`
+/// of it is claimable again, `reserved` stays reserved.
+///
 /// * topics - `["unreleased", loan_id: u32]`
-/// * data - `[principal: i128, interest: i128]`
+/// * data - `[principal: i128, restored: i128, released: i128, reserved:
+///   i128, interest: i128]`
 #[contractevent]
 #[derive(Clone)]
 pub struct Unreleased {
     #[topic]
     pub loan_id: u32,
     pub principal: i128,
+    pub restored: i128,
+    pub released: i128,
+    pub reserved: i128,
     pub interest: i128,
 }
 
